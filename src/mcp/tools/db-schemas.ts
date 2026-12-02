@@ -58,6 +58,7 @@ export function registerDbSchemasTool(server: McpServer, apiClient: ApiClient): 
         ? MYSQL_SCHEMA_QUERY
         : PG_SCHEMA_QUERY
 
+      // Schema reads share the READ ONLY transaction and single-statement guards (§17.7).
       const rows = await executeQueryWithTunnel(apiClient, credentials, query)
 
       return mcpJsonResponse(rows)

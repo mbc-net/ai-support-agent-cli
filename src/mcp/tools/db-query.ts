@@ -32,6 +32,7 @@ const TIME_BASED_PATTERNS: Array<{ pattern: RegExp; name: string }> = [
 
 /** エンコーディングバイパス検出パターン */
 const ENCODING_BYPASS_PATTERNS: Array<{ pattern: RegExp; name: string }> = [
+  { pattern: /(?<![A-Za-z0-9_$])U&["']/i, name: 'Unicode escape' },
   { pattern: /\b0x[0-9a-fA-F]+\b/, name: 'hex literal' },
   { pattern: /\bCONVERT\s*\(/i, name: 'CONVERT' },
   { pattern: /\bUNHEX\s*\(/i, name: 'UNHEX' },
@@ -50,10 +51,76 @@ const FILE_SYSTEM_PATTERNS: Array<{ pattern: RegExp; name: string }> = [
 /** サブクエリ最大ネスト深度 */
 const MAX_SUBQUERY_DEPTH = 3
 
-/** SQL文を検証する。writePermissions で INSERT/UPDATE/DELETE の許可を制御 */
+/** Classify the first keyword after leading whitespace, parentheses and comments. */
+export function isWriteStatement(sql: string): boolean {
+  const statement = sql.replace(/^(?:[\s(]+|\/\*[\s\S]*?\*\/|--[^\r\n]*(?:\r?\n|$)|#[^\r\n]*(?:\r?\n|$))*/, '')
+  return /^(?:INSERT|UPDATE|DELETE)\b/i.test(statement)
+}
+
+/** Remove literals and comments for structural checks; raw guards remain separate. */
+function normalizeSqlForStructure(sql: string, backslashEscapes: boolean, dollarQuotes: boolean): { text: string; unterminatedQuote: boolean } {
+  let normalized = ''
+  let index = 0
+  while (index < sql.length) {
+    const start = index
+    const quote = sql[index]
+    if (quote === "'" || quote === '"' || quote === '`') {
+      let closed = false
+      index++
+      while (index < sql.length) {
+        if (backslashEscapes && sql[index] === '\\') {
+          index += 2
+        } else if (sql[index] === quote) {
+          index++
+          if (sql[index] !== quote) {
+            closed = true
+            break
+          }
+          index++
+        } else {
+          index++
+        }
+      }
+      // Preserve the tail so an unterminated quote cannot conceal an INTO clause.
+      if (!closed) return { text: normalized + sql.slice(start), unterminatedQuote: true }
+    } else if (sql.startsWith('--', index) || quote === '#') {
+      while (index < sql.length && !/[\r\n]/.test(sql[index])) index++
+    } else if (sql.startsWith('/*', index)) {
+      let depth = 1
+      index += 2
+      while (index < sql.length && depth > 0) {
+        if (sql.startsWith('/*', index)) {
+          depth++
+          index += 2
+        } else if (sql.startsWith('*/', index)) {
+          depth--
+          index += 2
+        } else {
+          index++
+        }
+      }
+    } else if (dollarQuotes && quote === '$' && (index === 0 || !/[A-Za-z0-9_$\u0080-\uFFFF]/.test(sql[index - 1]))) {
+      // Only PostgreSQL supports dollar quotes; MySQL treats dollar signs as identifier characters.
+      const delimiter = sql.slice(index).match(/^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/)?.[0]
+      if (delimiter) {
+        const end = sql.indexOf(delimiter, index + delimiter.length)
+        if (end !== -1) index = end + delimiter.length
+      }
+    }
+    if (index > start) {
+      normalized += ' '
+    } else {
+      normalized += sql[index++]
+    }
+  }
+  return { text: normalized, unterminatedQuote: false }
+}
+
+/** Validate SQL with write permissions and the connection engine's quoting rules. */
 export function validateSql(
   sql: string,
   writePermissions?: { insert: boolean; update: boolean; delete: boolean },
+  engine?: DbCredentials['engine'],
 ): { valid: boolean; error?: string } {
   const trimmed = sql.trim()
   if (!trimmed) {
@@ -86,7 +153,18 @@ export function validateSql(
     }
   }
 
-  // DML書き込み操作は writePermissions に基づいて許可/拒否
+  const normalizedStatements = [false, true].map((backslashEscapes) =>
+    normalizeSqlForStructure(trimmed, backslashEscapes, engine === 'postgresql'),
+  )
+  const writeStatement = isWriteStatement(trimmed)
+  if (!writeStatement && normalizedStatements.some(({ text }) => /\b(?:INSERT|UPDATE|DELETE)\b/i.test(text))) {
+    return {
+      valid: false,
+      error: 'Data-modifying statements (including SELECT ... FOR UPDATE and CTE writes) must start with INSERT, UPDATE or DELETE',
+    }
+  }
+
+  // Check permissions for first-keyword writes; literals do not classify reads as writes.
   const dmlChecks: Array<{ keyword: string; permission: boolean }> = [
     { keyword: 'INSERT', permission: writePermissions?.insert === true },
     { keyword: 'UPDATE', permission: writePermissions?.update === true },
@@ -94,7 +172,7 @@ export function validateSql(
   ]
   for (const { keyword, permission } of dmlChecks) {
     const regex = new RegExp(`(?<![A-Z_])${keyword}(?![A-Z_])`)
-    if (regex.test(upper) && !permission) {
+    if (writeStatement && regex.test(upper) && !permission) {
       return { valid: false, error: `Forbidden SQL operation: ${keyword}` }
     }
   }
@@ -118,6 +196,26 @@ export function validateSql(
     if (pattern.test(trimmed)) {
       return { valid: false, error: `Dangerous operation detected: ${name}` }
     }
+  }
+
+  // Check both escape interpretations so neither can hide an INTO clause (§17.7).
+  const hasIntoClause = normalizedStatements.some(({ text }) => {
+    const withoutInsertInto = text.replace(
+      /\b(?:INSERT|REPLACE)\s+(?:(?:LOW_PRIORITY|DELAYED|HIGH_PRIORITY|IGNORE)\s+)*INTO\b/gi,
+      ' ',
+    )
+    return /\bINTO\b/i.test(withoutInsertInto)
+  })
+  if (hasIntoClause) {
+    return { valid: false, error: 'Forbidden SQL operation: SELECT INTO' }
+  }
+  // Reject unclosed quotes only when neither escape interpretation closes them.
+  if (normalizedStatements.every(({ unterminatedQuote }) => unterminatedQuote)) {
+    return { valid: false, error: 'Unterminated SQL quote' }
+  }
+  // Keep checking raw SQL, including literals, for dblink and other guards (J25).
+  if (/dblink/i.test(trimmed)) {
+    return { valid: false, error: 'Dangerous function detected: dblink' }
   }
 
   // サブクエリ深度制限
@@ -182,6 +280,8 @@ export async function executeQuery(
   credentials: DbCredentials,
   sql: string,
 ): Promise<unknown[]> {
+  // Phase 0 preserves autocommit for existing permitted DML writes.
+  const readOnly = !isWriteStatement(sql)
   if (credentials.engine === 'mysql') {
     const mysql2 = await import('mysql2/promise')
     const sslConfig = buildMysqlSslConfig(credentials)
@@ -192,14 +292,26 @@ export async function executeQuery(
       password: credentials.password,
       database: credentials.database,
       connectTimeout: DB_CONNECT_TIMEOUT_MS,
+      multipleStatements: false,
     }
     if (sslConfig) {
       connectionOptions.ssl = sslConfig
     }
     const connection = await mysql2.createConnection(connectionOptions)
     try {
-      const [rows] = await connection.query(sql)
-      return rows as unknown[]
+      try {
+        if (readOnly) await connection.query('START TRANSACTION READ ONLY')
+        const [rows] = await connection.query(sql)
+        return rows as unknown[]
+      } finally {
+        if (readOnly) {
+          try {
+            await connection.query('ROLLBACK')
+          } catch {
+            // The dedicated connection is closed below; preserve the query outcome.
+          }
+        }
+      }
     } finally {
       await connection.end()
     }
@@ -219,8 +331,25 @@ export async function executeQuery(
     })
     try {
       await client.connect()
-      const result = await client.query(sql)
-      return result.rows
+      try {
+        if (readOnly) {
+          await client.query('BEGIN READ ONLY')
+        }
+        // pg supports queryMode at runtime; @types/pg omits it from QueryConfig.
+        const readQuery = { text: sql, queryMode: 'extended' } as const
+        const result = readOnly
+          ? await client.query(readQuery)
+          : await client.query(sql)
+        return result.rows
+      } finally {
+        if (readOnly) {
+          try {
+            await client.query('ROLLBACK')
+          } catch {
+            // The dedicated connection is closed below; preserve the query outcome.
+          }
+        }
+      }
     } finally {
       await client.end()
     }
@@ -327,8 +456,8 @@ export function registerDbQueryTool(server: McpServer, apiClient: ApiClient): vo
       // Get credentials from API (includes writePermissions)
       const credentials = await apiClient.getDbCredentials(name)
 
-      // Validate SQL with write permissions
-      const validation = validateSql(sql, credentials.writePermissions)
+      // Validate SQL with write permissions and the connection engine.
+      const validation = validateSql(sql, credentials.writePermissions, credentials.engine)
       if (!validation.valid) {
         return mcpErrorResponse(validation.error!)
       }

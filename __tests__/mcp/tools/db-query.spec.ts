@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 
 import { ApiClient } from '../../../src/api-client'
-import { validateSql, executeQuery, executeQueryWithTunnel, registerDbQueryTool } from '../../../src/mcp/tools/db-query'
+import { isWriteStatement, validateSql, executeQuery, executeQueryWithTunnel, registerDbQueryTool } from '../../../src/mcp/tools/db-query'
 import { openSshTunnel } from '../../../src/mcp/tools/db-tunnel'
 import { openSsmTunnel } from '../../../src/mcp/tools/db-ssm-tunnel'
 
@@ -24,7 +24,151 @@ const mockOpenSshTunnel = openSshTunnel as jest.MockedFunction<typeof openSshTun
 const mockOpenSsmTunnel = openSsmTunnel as jest.MockedFunction<typeof openSsmTunnel>
 
 describe('db-query tool', () => {
+  describe('isWriteStatement', () => {
+    it.each([
+      ['/* c */ UPDATE users SET id = 1', true],
+      ['-- c\nDELETE FROM users', true],
+      ['# c\n /* c */ insert into users values (1)', true],
+      ['  insert into users values (1)', true],
+      [' ( ( UPDATE users SET id = 1))', true],
+      ['/* c */ ( -- c\n DELETE FROM users)', true],
+      ['with x as (select 1) select * from x', false],
+      ["SELECT 'update'", false],
+      ['SELECT * FROM users FOR UPDATE', false],
+      ['INSERTED', false],
+      ['', false],
+      ['/* unterminated', false],
+    ])('classifies %s as %s', (sql, expected) => {
+      expect(isWriteStatement(sql)).toBe(expected)
+    })
+  })
+
   describe('validateSql', () => {
+    it.each(['SELECT $a$ INTO @v FROM (SELECT 1 AS $a$) s', 'SELECT $$ INTO @v FROM (SELECT 1 AS $$) s'])('rejects MySQL INTO after dollar identifiers: %s', (sql) => {
+      expect(validateSql(sql, undefined, 'mysql')).toEqual({
+        valid: false, error: 'Forbidden SQL operation: SELECT INTO',
+      })
+    })
+
+    it.each(['SELECT $$ into $$', 'SELECT $tag$ into $tag$'])('allows PostgreSQL dollar literals: %s', (sql) => {
+      expect(validateSql(sql, undefined, 'postgresql')).toEqual({ valid: true })
+    })
+
+    it('allows a quote closed under the standard string interpretation', () => {
+      expect(validateSql("SELECT 1 WHERE p = 'C:\\'", undefined, 'postgresql')).toEqual({ valid: true })
+    })
+
+    it('distinguishes unterminated quotes from INTO clauses', () => {
+      expect(validateSql("SELECT 'abc")).toEqual({ valid: false, error: 'Unterminated SQL quote' })
+      expect(validateSql("SELECT 'a\\' INTO @v, '")).toEqual({
+        valid: false, error: 'Forbidden SQL operation: SELECT INTO',
+      })
+    })
+
+    it.each(['menu', '_u', '1u', '$u'])('allows ampersands after an identifier ending in u: %s', (identifier) => {
+      expect(validateSql(`SELECT ${identifier}&'3'`)).toEqual({ valid: true })
+    })
+
+    it.each(["SELECT U&'x'", 'SELECT u&"x"', "SELECT (U&'x')"])('rejects Unicode escapes at token boundaries: %s', (sql) => {
+      expect(validateSql(sql)).toEqual({ valid: false, error: 'Encoding bypass detected: Unicode escape' })
+    })
+
+    it.each([
+      `SELECT "dblink"('remote', 'SELECT 1')`,
+      `SELECT public."dblink_exec"('remote', 'query')`,
+      `SELECT U&"dbl\\0069nk"('remote', 'SELECT 1')`,
+      `SELECT dblink_connect('x')`,
+      `SELECT u&"x"`,
+      `SELECT U&'\\0041'`,
+      `SELECT 'prefixDBLINKsuffix'`,
+    ])('rejects raw dblink and Unicode escape bypasses: %s', (sql) => {
+      expect(validateSql(sql).valid).toBe(false)
+    })
+
+    it('allows ordinary ampersands and DML words in literals', () => {
+      expect(validateSql("SELECT 'u & x'")).toEqual({ valid: true })
+      expect(validateSql("SELECT 'insert'")).toEqual({ valid: true })
+    })
+
+    it.each([
+      'WITH s AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM s',
+      'WITH s AS (SELECT 1) UPDATE t SET a = 1',
+      'WITH s AS (SELECT 1) DELETE FROM t',
+      'WITH s AS (DELETE FROM t RETURNING a) SELECT a FROM s',
+      'SELECT * FROM users FOR UPDATE',
+    ])('rejects non-leading DML even with write permissions: %s', (sql) => {
+      expect(validateSql(sql, { insert: true, update: true, delete: true })).toEqual({
+        valid: false,
+        error: 'Data-modifying statements (including SELECT ... FOR UPDATE and CTE writes) must start with INSERT, UPDATE or DELETE',
+      })
+    })
+
+    it.each(["SELECT 'abc", 'SELECT "abc', "SELECT 'abc INTO @v", 'SELECT "abc INTO @v'])('rejects unterminated quotes: %s', (sql) => {
+      expect(validateSql(sql).valid).toBe(false)
+    })
+
+    it.each([
+      'SELECT id INTO new_table FROM users',
+      'SELECT id INTO @value FROM users',
+      'SELECT dblink(\'remote\', \'SELECT 1\')',
+      'SELECT dblink_exec(\'remote\', \'query\')',
+      "SELECT 'dblink('",
+      "SELECT 'DROP'",
+    ])('rejects forbidden operations in raw SQL: %s', (sql) => {
+      expect(validateSql(sql).valid).toBe(false)
+    })
+
+    it('allows INSERT INTO SELECT with insert permission', () => {
+      expect(validateSql('INSERT INTO target SELECT * FROM source', {
+        insert: true, update: false, delete: false,
+      }).valid).toBe(true)
+      expect(validateSql("SELECT 'into'").valid).toBe(true)
+    })
+
+    it.each([
+      "SELECT * FROM t WHERE note LIKE '%into%'",
+      'SELECT 1 AS "into"',
+      'SELECT 1 AS `into`',
+      'SELECT $$ into $$',
+      'SELECT $tag$ into $tag$',
+      'SELECT intox FROM t',
+      "SELECT 'it''s into'",
+      "SELECT 'SELECT x INTO t'",
+      'SELECT 1 AS "a""into"',
+      'SELECT 1 AS `a``into`',
+    ])('allows INTO inside literals and identifiers: %s', (sql) => {
+      expect(validateSql(sql, undefined, 'postgresql')).toEqual({ valid: true })
+    })
+
+    it.each([
+      "INSERT INTO log SELECT 'went into', id FROM t",
+      'INSERT IGNORE INTO t SELECT * FROM u',
+      'INSERT LOW_PRIORITY IGNORE INTO t SELECT * FROM u',
+      'INSERT DELAYED INTO t SELECT * FROM u',
+      'INSERT HIGH_PRIORITY INTO t SELECT * FROM u',
+      'INSERT INTO t (a) VALUES ((SELECT 1))',
+    ])('allows INSERT INTO with insert permission: %s', (sql) => {
+      expect(validateSql(sql, { insert: true, update: false, delete: false })).toEqual({ valid: true })
+    })
+
+    it.each([
+      'SELECT a INTO b FROM c',
+      'SELECT a FROM c INTO @v',
+      'WITH s AS (SELECT 1) SELECT * INTO t2 FROM s',
+      "SELECT 'a\\' INTO t",
+      "SELECT 'a\\' x' INTO t 'tail'",
+      'INSERT INTO t SELECT a INTO b FROM c',
+      'SELECT foo$tag$ INTO target FROM t',
+      'SELECT foo$$ INTO target FROM t',
+      'SELECT 名$tag$ INTO target FROM t',
+      'SELECT 1 $$ INTO @v',
+      'SELECT 1 $tag$ INTO @v',
+    ])('rejects real INTO clauses under either escape interpretation: %s', (sql) => {
+      expect(validateSql(sql, { insert: true, update: false, delete: false })).toEqual({
+        valid: false, error: 'Forbidden SQL operation: SELECT INTO',
+      })
+    })
+
     it('should allow valid SELECT queries', () => {
       expect(validateSql('SELECT * FROM users').valid).toBe(true)
       expect(validateSql('SELECT id, name FROM users WHERE id = 1').valid).toBe(true)
@@ -408,6 +552,75 @@ describe('db-query tool', () => {
   })
 
   describe('executeQuery', () => {
+    describe.each(['mysql', 'postgresql'])('%s read-only execution', (engine) => {
+      const credentials = {
+        name: 'MAIN', engine, host: 'localhost', port: 1234,
+        database: 'test', user: 'user', password: 'pass',
+      }
+      let query: jest.Mock
+      let end: jest.Mock
+      beforeEach(() => {
+        query = jest.fn().mockResolvedValue(engine === 'mysql' ? [[{ id: 1 }]] : { rows: [{ id: 1 }] })
+        end = jest.fn().mockResolvedValue(undefined)
+        require('mysql2/promise').createConnection.mockResolvedValue({ query, end })
+        require('pg').Client.mockImplementation(() => ({ query, end, connect: jest.fn().mockResolvedValue(undefined) }))
+      })
+
+      it('executes reads in a single read-only transaction', async () => {
+        expect(await executeQuery(credentials, 'SELECT 1')).toEqual([{ id: 1 }])
+        expect(query.mock.calls).toEqual(engine === 'mysql' ? [
+          ['START TRANSACTION READ ONLY'], ['SELECT 1'], ['ROLLBACK'],
+        ] : [
+          ['BEGIN READ ONLY'],
+          [{ text: 'SELECT 1', queryMode: 'extended' }], ['ROLLBACK'],
+        ])
+        if (engine === 'mysql') {
+          expect(require('mysql2/promise').createConnection).toHaveBeenLastCalledWith(
+            expect.objectContaining({ multipleStatements: false }),
+          )
+        }
+        expect(end).toHaveBeenCalledTimes(1)
+      })
+
+      it.each([0, 1])('rolls back and closes after failure at step %s', async (step) => {
+        const error = new Error('query failed')
+        let call = 0
+        query.mockImplementation(async () => {
+          if (call++ === step) throw error
+          return engine === 'mysql' ? [[{ id: 1 }]] : { rows: [{ id: 1 }] }
+        })
+        await expect(executeQuery(credentials, 'SELECT 1')).rejects.toThrow(error)
+        expect(query).toHaveBeenLastCalledWith('ROLLBACK')
+        expect(end).toHaveBeenCalledTimes(1)
+      })
+
+      it('closes the connection if rollback fails', async () => {
+        const error = new Error('original query failed')
+        query.mockImplementation(async (sql) => {
+          if (sql === 'ROLLBACK') throw new Error('rollback failed')
+          if (sql === 'START TRANSACTION READ ONLY' || sql === 'BEGIN READ ONLY') return
+          throw error
+        })
+        await expect(executeQuery(credentials, 'SELECT 1')).rejects.toBe(error)
+        expect(query).toHaveBeenLastCalledWith('ROLLBACK')
+        expect(end).toHaveBeenCalledTimes(1)
+      })
+
+      it('closes the connection and preserves rows if only rollback fails', async () => {
+        query.mockImplementation(async (sql) => {
+          if (sql === 'ROLLBACK') throw new Error('rollback failed')
+          return engine === 'mysql' ? [[{ id: 1 }]] : { rows: [{ id: 1 }] }
+        })
+        await expect(executeQuery(credentials, 'SELECT 1')).resolves.toEqual([{ id: 1 }])
+        expect(end).toHaveBeenCalledTimes(1)
+      })
+
+      it.each(['INSERT INTO users VALUES (1)', 'UPDATE users SET id = 2', 'DELETE FROM users'])('preserves autocommit for %s', async (sql) => {
+        await executeQuery(credentials, sql)
+        expect(query.mock.calls).toEqual([[sql]])
+      })
+    })
+
     it('should execute MySQL query', async () => {
       const mockConnection = {
         query: jest.fn().mockResolvedValue([[{ id: 1, name: 'test' }]]),
@@ -759,6 +972,7 @@ describe('db-query tool', () => {
         'SELECT 1',
       )
 
+      expect(mockConnection.query.mock.calls).toEqual([['START TRANSACTION READ ONLY'], ['SELECT 1'], ['ROLLBACK']])
       expect(result).toEqual([{ id: 42 }])
       expect(getSshCredentials).toHaveBeenCalledWith('host-1')
       expect(mockOpenSshTunnel).toHaveBeenCalledWith(sshCred, { host: 'db.internal', port: 3306 })
@@ -768,6 +982,35 @@ describe('db-query tool', () => {
       expect(opts.user).toBe('root')
       expect(opts.database).toBe('testdb')
       expect(close).toHaveBeenCalled()
+    })
+
+    it.each(['ssh', 'ssm'])('enforces PostgreSQL read-only execution through %s tunnels', async (connectionType) => {
+      const query = jest.fn().mockImplementation(async (sql) => {
+        if (typeof sql === 'object') throw new Error('read failed')
+        return { rows: [] }
+      })
+      const end = jest.fn().mockResolvedValue(undefined)
+      require('pg').Client.mockImplementation(() => ({ query, end, connect: jest.fn().mockResolvedValue(undefined) }))
+      const close = jest.fn().mockResolvedValue(undefined)
+      const tunnel = { host: '127.0.0.1', port: 15000, close }
+      mockOpenSshTunnel.mockResolvedValue(tunnel)
+      mockOpenSsmTunnel.mockResolvedValue(tunnel)
+      const apiClient = {
+        getSshCredentials: jest.fn().mockResolvedValue({
+          connectionType, instanceId: 'i-test', region: 'ap-northeast-1',
+          awsCredentials: { accessKeyId: 'AK', secretAccessKey: 'SK', sessionToken: 'ST' },
+        }),
+      } as unknown as ApiClient
+      await expect(executeQueryWithTunnel(apiClient, {
+        name: 'MAIN', engine: 'postgresql', host: 'db.internal', port: 5432,
+        database: 'test', user: 'user', password: 'pass', ssh: { hostId: 'host-1' },
+      }, 'SELECT 1')).rejects.toThrow('read failed')
+      expect(query.mock.calls).toEqual([
+        ['BEGIN READ ONLY'],
+        [{ text: 'SELECT 1', queryMode: 'extended' }], ['ROLLBACK'],
+      ])
+      expect(end).toHaveBeenCalledTimes(1)
+      expect(close).toHaveBeenCalledTimes(1)
     })
 
     it('closes the tunnel even when the query fails', async () => {
@@ -821,6 +1064,7 @@ describe('db-query tool', () => {
         'SELECT 1',
       )
 
+      expect(mockConnection.query.mock.calls).toEqual([['START TRANSACTION READ ONLY'], ['SELECT 1'], ['ROLLBACK']])
       expect(result).toEqual([{ id: 7 }])
       expect(getSshCredentials).toHaveBeenCalledWith('host-ssm')
       expect(mockOpenSsmTunnel).toHaveBeenCalledWith({
@@ -935,6 +1179,32 @@ describe('db-query tool', () => {
 
     it('should register the tool on the server', () => {
       expect(toolCallback).toBeDefined()
+    })
+
+    it('rejects MySQL dollar identifiers hiding INTO before connecting', async () => {
+      const mysql2 = require('mysql2/promise')
+      const connectionsBefore = mysql2.createConnection.mock.calls.length
+      const result = await toolCallback({ name: 'MAIN', sql: 'SELECT $a$ INTO @v FROM (SELECT 1 AS $a$) s' })
+      expect(result).toEqual({
+        content: [{ type: 'text', text: 'Error: Forbidden SQL operation: SELECT INTO' }],
+        isError: true,
+      })
+      expect(mysql2.createConnection).toHaveBeenCalledTimes(connectionsBefore)
+    })
+
+    it('executes PostgreSQL dollar literals using the connection engine', async () => {
+      const pg = require('pg')
+      const query = jest.fn().mockResolvedValue({ rows: [{ value: ' into ' }] })
+      pg.Client.mockImplementation(() => ({ connect: jest.fn(), query, end: jest.fn() }))
+      setupTool({
+        name: 'MAIN', engine: 'postgresql', host: 'localhost', port: 5432,
+        database: 'testdb', user: 'postgres', password: 'pass',
+      })
+      const sql = 'SELECT $$ into $$'
+      expect(await toolCallback({ name: 'MAIN', sql })).toEqual({
+        content: [{ type: 'text', text: JSON.stringify([{ value: ' into ' }], null, 2) }],
+      })
+      expect(query).toHaveBeenCalledWith(expect.objectContaining({ text: sql, queryMode: 'extended' }))
     })
 
     it('should return error for DDL SQL', async () => {
