@@ -2686,6 +2686,31 @@ describe('Sentry supervised execution', () => {
     expect((await pending).serverSetupConfigurationCompletion).toBeUndefined()
   })
 
+  it.each([
+    ['upgrade', '    sentry_target_version: "26.11.0"\n'],
+    ['restore', '    sentry_restore_backup: exec-0\n'],
+  ])('gives %s the extended cap and never certifies another run as its outcome', async (operation, extra) => {
+    const pending = runServerSetup(makePayload({body: body(operation) + extra}), {commandId: 'sentry-long', client: makeClient()})
+    await flushUntilExecFileCalled()
+    expect(mockExecFile.mock.calls[0][2].timeout).toBe(140 * 60 * 1000)
+    resolveExecFile(0, ansibleJsonOutput([{name: 'sentry : upgrade'}]))
+    await waitForProbe()
+    resolveExecFile(0, remoteOutput({run_id: 'older-run', phase: 'complete', settled: true, active: false}))
+    const result = await pending
+    expect(result.serverSetupConfigurationCompletion).toBeUndefined()
+    expect(JSON.parse(result.data as string).sentry).toEqual({settled: false, stopState: 'unconfirmed'})
+  })
+
+  it('still lets a diagnosis certify the settled run it observed', async () => {
+    const pending = runServerSetup(makePayload({body: body('diagnose')}), {commandId: 'sentry-diag', client: makeClient()})
+    await flushUntilExecFileCalled()
+    resolveExecFile(0, ansibleJsonOutput([{name: 'sentry : diagnose'}]))
+    await waitForProbe()
+    resolveExecFile(0, remoteOutput({run_id: 'older-run', phase: 'complete', settled: true, active: false}))
+    const result = await pending
+    expect(result.serverSetupConfigurationCompletion).toMatchObject({evidence: {kind: 'sentry-settled', runId: 'older-run'}})
+  })
+
   it('does not certify a settled remote when the main child never closed', async () => {
     const pending = runServerSetup(makePayload({body: body()}), {commandId: 'sentry-no-close', client: makeClient()})
     await flushUntilExecFileCalled()
@@ -3180,6 +3205,11 @@ describe('resolveAnsibleTimeoutMs', () => {
     ['plain module tasks', [{ 'ansible.windows.win_file': { path: 'C:\\x' } }], 30 * MIN],
     ['an unrelated role', [{ include_role: { name: 'docker' } }], 30 * MIN],
     ['the sentry role', [{ include_role: { name: 'sentry' } }], 100 * MIN],
+    ['a sentry install', [{ include_role: { name: 'sentry' }, vars: { sentry_operation: 'install' } }], 100 * MIN],
+    ['a sentry diagnosis', [{ include_role: { name: 'sentry' }, vars: { sentry_operation: 'diagnose' } }], 100 * MIN],
+    ['a sentry upgrade', [{ include_role: { name: 'sentry' }, vars: { sentry_operation: 'upgrade', sentry_target_version: '26.11.0' } }], 140 * MIN],
+    ['a sentry restore', [{ include_role: { name: 'sentry' }, vars: { sentry_operation: 'restore', sentry_restore_backup: 'exec-1' } }], 140 * MIN],
+    ['a rejected sentry upgrade (no target)', [{ include_role: { name: 'sentry' }, vars: { sentry_operation: 'upgrade' } }], 100 * MIN],
     ['the win_updates role (short form)', [{ include_role: { name: 'win_updates' } }], 100 * MIN],
     ['the win_updates role (FQCN include_role)', [{ 'ansible.builtin.include_role': { name: 'win_updates' } }], 100 * MIN],
     ['win_updates nested in a block', [{ block: [{ include_role: { name: 'win_updates' } }] }], 100 * MIN],

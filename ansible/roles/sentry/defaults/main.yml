@@ -1,5 +1,10 @@
 ---
 sentry_operation: install
+# install: empty = newest catalog version for a new installation (existing installations keep theirs).
+# upgrade: required literal catalog version (same version = rebuild the image and reapply settings).
+sentry_target_version: ''
+# restore: literal backup id (the execution id of the upgrade that created it).
+sentry_restore_backup: ''
 sentry_profile: errors-only
 sentry_domain: ''
 sentry_proxy_mode: external
@@ -13,3 +18,11 @@ sentry_smtp_user: ''
 sentry_smtp_password: ''
 sentry_smtp_tls: true
 sentry_mail_from: ''
+sentry_oidc_enabled: false
+sentry_oidc_client_id: ''
+sentry_oidc_client_secret: ''
+sentry_oidc_authorization_endpoint: ''
+sentry_oidc_token_endpoint: ''
+sentry_oidc_userinfo_endpoint: ''
+sentry_oidc_issuer: ''
+sentry_oidc_scope: openid email profile
