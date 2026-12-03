@@ -24,7 +24,72 @@ const mockOpenSshTunnel = openSshTunnel as jest.MockedFunction<typeof openSshTun
 const mockOpenSsmTunnel = openSsmTunnel as jest.MockedFunction<typeof openSsmTunnel>
 
 describe('db-query tool', () => {
+  describe.each(['mysql', 'postgresql', undefined] as const)('round 4 INTO exemptions (engine: %s)', (engine) => {
+    const permissions = { insert: true, update: false, delete: false }
+
+    it.each([
+      'SELECT 1 replace\u200b INTO t', 'SELECT 1 replace\u2060 INTO @v',
+      'SELECT 1 insert\u200b INTO t', 'SELECT 1 replace INTO t', 'SELECT 1 insert INTO t',
+      'INSERT\u200b INTO t SELECT 1 INTO u',
+      'INSERT INTO t SELECT 1 replace INTO u',
+      'INSERT + INTO t VALUES (1)', 'INSERT IGNORE, INTO t VALUES (1)',
+    ])('rejects non-leading or non-whitespace exemption chains: %s', (sql) => {
+      expect(validateSql(sql, permissions, engine).valid).toBe(false)
+    })
+
+    it.each(['\u0085', '\u180e', '\u200b', '\u200c', '\u200d', '\u2060', '\u00a0', '\u3000'])('rejects separator %j at every exemption gap', (space) => {
+      for (const sql of [
+        `INSERT${space}INTO t VALUES (1)`,
+        `INSERT${space}IGNORE INTO t VALUES (1)`,
+        `INSERT IGNORE${space}INTO t VALUES (1)`,
+        `REPLACE${space}INTO t VALUES (1)`,
+      ]) {
+        expect(validateSql(sql, permissions, engine)).toEqual({ valid: false, error: 'Forbidden SQL operation: SELECT INTO' })
+      }
+    })
+
+    it.each([' ', '\t', '\n', '\r', '\f', '\v'])('preserves ASCII whitespace %j in leading exemptions', (space) => {
+      for (const sql of [
+        `INSERT${space}INTO t VALUES (1)`, `INSERT${space}IGNORE${space}INTO t SELECT 1`,
+      ]) {
+        expect(validateSql(sql, permissions, engine)).toEqual({ valid: true })
+      }
+      // These pass the INTO check but remain rejected by the existing allowed-start guard.
+      for (const sql of [`(INSERT${space}INTO t VALUES (1))`, `REPLACE${space}INTO t VALUES (1)`]) {
+        expect(validateSql(sql, permissions, engine)).toEqual({
+          valid: false, error: 'Only SELECT, WITH, EXPLAIN, SHOW, DESCRIBE, DESC, INSERT statements are allowed',
+        })
+      }
+      expect(isWriteStatement(`REPLACE${space}INTO t VALUES (1)`, engine)).toBe(false)
+    })
+
+    it('preserves literals normalized to whitespace between exemption tokens', () => {
+      expect(validateSql("INSERT 'literal' IGNORE INTO t SELECT 1", permissions, engine)).toEqual({ valid: true })
+    })
+  })
+
+  describe.each(['mysql', 'postgresql'] as const)('ASCII keyword casing (engine: %s)', (engine) => {
+    it.each(['SELECT 1 AS unıon', 'SELECT 1 AS ınto', 'SELECT 1 AS UnıOn', 'SELECT 1 AS ınTo'])('allows Unicode identifiers: %s', (sql) => {
+      expect(validateSql(sql, undefined, engine)).toEqual({ valid: true })
+    })
+  })
+
+  it.each(['postgresql', undefined] as const)('normalizes distinct unmatched dollar tags in linear time (engine: %s)', (engine) => {
+    const sql = 'SELECT ' + Array.from({ length: 30000 }, (_, i) => '$a' + i + '$').join(' ')
+    const start = performance.now()
+    expect(validateSql(sql, undefined, engine)).toEqual({ valid: true })
+    // Quadratic implementations take several seconds or more on this input,
+    // so 1500 ms distinguishes linear from quadratic behavior even on a busy CI runner.
+    expect(performance.now() - start).toBeLessThan(1500)
+  })
+
   describe('isWriteStatement', () => {
+    it.each(['\u00a0', '\u3000'])('recognizes writes separated by non-ASCII whitespace %j', (space) => {
+      expect(isWriteStatement(`INSERT${space}INTO t VALUES (1)`)).toBe(true)
+      expect(isWriteStatement(`UPDATE${space}t SET id = 1`)).toBe(true)
+      expect(isWriteStatement(`DELETE${space}FROM t`)).toBe(true)
+    })
+
     it.each([
       ['/* c */ UPDATE users SET id = 1', true],
       ['-- c\nDELETE FROM users', true],
@@ -36,6 +101,9 @@ describe('db-query tool', () => {
       ["SELECT 'update'", false],
       ['SELECT * FROM users FOR UPDATE', false],
       ['INSERTED', false],
+      ['INSERT$column', true],
+      ['UPDATE日本語', false],
+      ['DELETE$column', true],
       ['', false],
       ['/* unterminated', false],
     ])('classifies %s as %s', (sql, expected) => {
@@ -44,6 +112,275 @@ describe('db-query tool', () => {
   })
 
   describe('validateSql', () => {
+    describe.each(['mysql', 'postgresql', 'mssql', undefined] as const)('tokenizer matrix (engine: %s)', (engine) => {
+      it.each(['1', '1e0', '1.0', '1.e5', '.5'])('keeps the raw HEAD UNION guard for %sUNION', (number) => {
+        // Agent rejects these via the original raw DDL regex, even MySQL's identifier 1UNION.
+        expect(validateSql(`SELECT ${number}UNION SELECT 2`, undefined, engine)).toEqual({
+          valid: false, error: 'Forbidden SQL operation: UNION',
+        })
+      })
+
+      it.each(['1', '1e0', '1.0', '1.e5', '.5', '12', '0xA'])('tokenizes numeric prefix %s before INTO and DML', (number) => {
+        const identifier = number === '0xA' || (engine === 'mysql' && (number === '1' || number === '12'))
+        expect(validateSql(`SELECT ${number}INTO t`, undefined, engine)).toEqual(identifier
+          ? { valid: true }
+          : { valid: false, error: 'Forbidden SQL operation: SELECT INTO' })
+        expect(validateSql(`SELECT ${number}update FROM t`, undefined, engine)).toEqual(identifier
+          ? { valid: true }
+          : { valid: false, error: 'Data-modifying statements (including SELECT ... FOR UPDATE and CTE writes) must start with INSERT, UPDATE or DELETE' })
+      })
+
+      it.each([
+        'SELECT col1into FROM t', 'SELECT customer1into FROM t',
+        'SELECT 1 AS into日本語', 'SELECT 日本語into FROM t',
+        'SELECT 12abc FROM t',
+      ])('preserves whole identifiers: %s', (sql) => {
+        expect(validateSql(sql, undefined, engine)).toEqual({ valid: true })
+      })
+
+      it.each(['SELECT ınto FROM t', 'SELECT ınsert FROM t', 'SELECT inſert FROM t'])('preserves non-ASCII identifier letters: %s', (sql) => {
+        expect(validateSql(sql, undefined, engine)).toEqual({ valid: true })
+      })
+
+      it.each(['SELECT col1union FROM t', 'SELECT x1e0union FROM t'])('retains raw DDL rejection inside an identifier: %s', (sql) => {
+        // Normalized token checks do not reject these; the unchanged raw guard does.
+        expect(validateSql(sql, undefined, engine)).toEqual({ valid: false, error: 'Forbidden SQL operation: UNION' })
+      })
+
+      it('allows 0xAUNION under the raw guard and engine-specific numeric token rules', () => {
+        expect(validateSql('SELECT 0xAUNION SELECT 2', undefined, engine)).toEqual({ valid: true })
+      })
+
+      it('treats dollars according to the engine in leading write classification', () => {
+        const dollarIdentifier = engine === 'mysql' || engine === 'postgresql'
+        expect(isWriteStatement('INSERT$column', engine)).toBe(!dollarIdentifier)
+        expect(isWriteStatement('DELETE$column', engine)).toBe(!dollarIdentifier)
+        expect(isWriteStatement('(( UPDATE t SET id=1))', engine)).toBe(true)
+        expect(isWriteStatement('1update', engine)).toBe(false)
+        expect(isWriteStatement('$update', engine)).toBe(false)
+        expect(validateSql('SELECT foo$into FROM t', undefined, engine).valid).toBe(dollarIdentifier)
+        // MySQL permits $ at the start of an identifier; PostgreSQL emits $ then UPDATE.
+        expect(validateSql('SELECT $update FROM t', undefined, engine).valid).toBe(engine === 'mysql')
+      })
+
+      it.each(['SELECT a1INSERT INTO t', 'SELECT x$insert INTO t'])('rejects INTO following another identifier: %s', (sql) => {
+        expect(validateSql(sql, undefined, engine).valid).toBe(false)
+      })
+
+      it.each(['\u3000', '\u0085', '\u200b', '\u180e', '\u200c', '\u200d', '\u2060'])('rejects non-ASCII separator %j between exemption tokens', (space) => {
+        expect(validateSql(`SELECT 1${space}INTO t`, undefined, engine).valid).toBe(false)
+        expect(validateSql(`INSERT${space}LOW_PRIORITY${space}IGNORE${space}INTO t VALUES (1)`, {
+          insert: true, update: false, delete: false,
+        }, engine)).toEqual({ valid: false, error: 'Forbidden SQL operation: SELECT INTO' })
+      })
+    })
+
+    describe.each(['mysql', undefined] as const)('linear tokenizer performance (engine: %s)', (engine) => {
+      it.each([
+        ['aunion', 40000, ''], ['update', 40000, ' FROM t'],
+        ['a1update', 30000, ''], ['ainto', 50000, ''],
+      ] as const)('validates long %s identifiers within 1500 ms', (word, count, tail) => {
+        const sql = 'SELECT ' + word.repeat(count) + tail
+        const start = performance.now()
+        const result = validateSql(sql, undefined, engine)
+        const elapsed = performance.now() - start
+        expect(result).toEqual({ valid: true })
+        // Quadratic implementations take several seconds or more on these inputs,
+        // so 1500 ms distinguishes linear from quadratic behavior even on a busy CI runner.
+        expect(elapsed).toBeLessThan(1500)
+      })
+    })
+
+    describe.each(['mysql', 'postgresql', 'mssql', undefined] as const)('regression boundaries (engine: %s)', (engine) => {
+      it.each([
+        'SELECT col1into FROM t',
+        'SELECT customer1into FROM t',
+        'SELECT col1update FROM t',
+        'SELECT v2delete FROM t',
+        'SELECT x FROM t WHERE a1insert = 1',
+        'SELECT x1e0into FROM t',
+        'SELECT x1e0update FROM t',
+        'SELECT _1into FROM t',
+        'SELECT 名1into FROM t',
+      ])('allows keyword suffixes after digits inside identifiers: %s', (sql) => {
+        expect(validateSql(sql, undefined, engine)).toEqual({ valid: true })
+        expect(isWriteStatement(sql)).toBe(false)
+      })
+
+      it.each(['1', '1.0', '1e0', '0xA'])('checks structural keywords after numeric prefix %s', (number) => {
+        // MySQL keeps integer-prefixed names whole; other engines split 0 from the xA... identifier.
+        if (number === '0xA' || (engine === 'mysql' && number === '1')) {
+          expect(validateSql(`SELECT ${number}INTO t`, undefined, engine)).toEqual({ valid: true })
+          expect(validateSql(`SELECT ${number}UPDATE t`, undefined, engine)).toEqual({ valid: true })
+          return
+        }
+        expect(validateSql(`SELECT ${number}INTO t`, undefined, engine)).toEqual({
+          valid: false, error: 'Forbidden SQL operation: SELECT INTO',
+        })
+        expect(validateSql(`SELECT ${number}UPDATE t`, undefined, engine)).toEqual({
+          valid: false,
+          error: 'Data-modifying statements (including SELECT ... FOR UPDATE and CTE writes) must start with INSERT, UPDATE or DELETE',
+        })
+      })
+
+      it.each([
+        'a1insert INTO',
+        'x$insert INTO',
+        'a1replace INTO',
+        'x$replace INTO',
+        'a1insert IGNORE INTO',
+        'x$insert IGNORE INTO',
+        'a1replace LOW_PRIORITY INTO',
+        'x$replace LOW_PRIORITY INTO',
+      ])('rejects identifier-based INTO exemptions with insert permission: %s', (expression) => {
+        // A leading permitted INSERT bypasses the non-leading DML guard, exposing the INTO exemption.
+        // Dollar-adjacent keywords cannot justify an exemption, even when $ is a token boundary.
+        expect(validateSql(`INSERT INTO target SELECT ${expression} destination FROM source`, {
+          insert: true, update: false, delete: false,
+        }, engine)).toEqual({ valid: false, error: 'Forbidden SQL operation: SELECT INTO' })
+      })
+
+      it.each(['1', '1.0', '1e0'])('rejects UNION immediately after numeric literal %s', (number) => {
+        expect(validateSql(`SELECT ${number}UNION SELECT 2`, undefined, engine)).toEqual({ valid: false, error: 'Forbidden SQL operation: UNION' })
+      })
+
+      it('checks INTO immediately after an integer for the engine', () => {
+        expect(validateSql('SELECT 1INTO t', undefined, engine)).toEqual(engine === 'mysql'
+          ? { valid: true }
+          : { valid: false, error: 'Forbidden SQL operation: SELECT INTO' })
+      })
+
+      it.each(['\u0085', '\u180e', '\u200b', '\u200c', '\u200d', '\u2060'])('rejects keywords separated by invisible character %j', (space) => {
+        expect(validateSql(`SELECT 1 FROM t${space}UNION SELECT 2`, undefined, engine)).toEqual({ valid: false, error: 'Forbidden SQL operation: UNION' })
+        expect(validateSql(`SELECT 1${space}INTO t`, undefined, engine)).toEqual({ valid: false, error: 'Forbidden SQL operation: SELECT INTO' })
+        expect(validateSql(`SELECT 1 INTO${space}t`, undefined, engine)).toEqual({ valid: false, error: 'Forbidden SQL operation: SELECT INTO' })
+        expect(validateSql(`SELECT * FROM t FOR${space}UPDATE`, undefined, engine).valid).toBe(false)
+      })
+    })
+
+    it('validates a 10,000-character identifier within 100 ms', () => {
+      const sql = `SELECT ${'a'.repeat(9991)}1e0update FROM t`
+      const start = performance.now()
+      const result = validateSql(sql, undefined, 'postgresql')
+      const elapsed = performance.now() - start
+      expect(result).toEqual({ valid: true })
+      expect(elapsed).toBeLessThan(100)
+    })
+
+    it.each(['SELECT $$a$$UNION SELECT 2', 'SELECT 1 FROM t WHERE a=$x$a$x$UNION SELECT 2'])('rejects UNION after a PostgreSQL dollar literal: %s', (sql) => {
+      expect(validateSql(sql, undefined, 'postgresql')).toEqual({ valid: false, error: 'Forbidden SQL operation: UNION' })
+    })
+
+    it('checks both dollar quoting interpretations without a known engine', () => {
+      expect(validateSql('SELECT $$a$$INTO t')).toEqual({ valid: false, error: 'Forbidden SQL operation: SELECT INTO' })
+      expect(validateSql('SELECT $$a$$UPDATE t')).toEqual({ valid: false, error: 'Data-modifying statements (including SELECT ... FOR UPDATE and CTE writes) must start with INSERT, UPDATE or DELETE' })
+    })
+
+    describe.each(['mysql', 'postgresql', undefined] as const)('INTO token boundaries (engine: %s)', (engine) => {
+      describe.each(['\u00a0', '\u3000'])('non-ASCII whitespace %j', (space) => {
+        it.each([
+          [`SELECT 1${space}INTO t`, 'Forbidden SQL operation: SELECT INTO'],
+          [`SELECT 1 INTO${space}t`, 'Forbidden SQL operation: SELECT INTO'],
+          [`SELECT 1 FROM t${space}UNION SELECT 2`, 'Forbidden SQL operation: UNION'],
+          [`SELECT 1 FROM t UNION${space}SELECT 2`, 'Forbidden SQL operation: UNION'],
+          [`INSERT${space}INTO t VALUES (1)`, 'Forbidden SQL operation: INSERT'],
+          [`UPDATE${space}t SET id = 1`, 'Forbidden SQL operation: UPDATE'],
+          [`DELETE${space}FROM t`, 'Forbidden SQL operation: DELETE'],
+          [`SELECT * FROM t FOR${space}UPDATE`, 'Data-modifying statements (including SELECT ... FOR UPDATE and CTE writes) must start with INSERT, UPDATE or DELETE'],
+          [`WITH d AS (DELETE${space}FROM t RETURNING *) SELECT * FROM d`, 'Data-modifying statements (including SELECT ... FOR UPDATE and CTE writes) must start with INSERT, UPDATE or DELETE'],
+        ])('rejects keywords separated by whitespace: %s', (sql, error) => {
+          expect(validateSql(sql, undefined, engine)).toEqual({ valid: false, error })
+        })
+
+        it('rejects permitted INSERT INTO with non-ASCII whitespace', () => {
+          expect(validateSql(`INSERT${space}INTO${space}t VALUES (1)`, { insert: true, update: false, delete: false }, engine)).toEqual({ valid: false, error: 'Forbidden SQL operation: SELECT INTO' })
+        })
+      })
+
+      it.each([
+        'SELECT x$insert FROM t',
+        'SELECT 日本語update FROM t',
+        'SELECT a$delete FROM t',
+      ])('checks DML identifier boundaries for the connection engine: %s', (sql) => {
+        expect(validateSql(sql, undefined, engine)).toEqual(engine === undefined && sql !== 'SELECT 日本語update FROM t'
+          ? { valid: false, error: 'Data-modifying statements (including SELECT ... FOR UPDATE and CTE writes) must start with INSERT, UPDATE or DELETE' }
+          : { valid: true })
+      })
+
+      it.each([
+        'WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d',
+        'SELECT * FROM t FOR UPDATE',
+      ])('rejects actual non-leading writes: %s', (sql) => {
+        expect(validateSql(sql, undefined, engine)).toEqual({
+          valid: false,
+          error: 'Data-modifying statements (including SELECT ... FOR UPDATE and CTE writes) must start with INSERT, UPDATE or DELETE',
+        })
+      })
+
+      it.each([
+        'SELECT foo$into FROM t',
+        'SELECT 1 AS into日本語',
+        'SELECT 日本語into FROM t',
+      ])('checks INTO identifier boundaries for the connection engine: %s', (sql) => {
+        expect(validateSql(sql, undefined, engine)).toEqual(engine === undefined && sql === 'SELECT foo$into FROM t'
+          ? { valid: false, error: 'Forbidden SQL operation: SELECT INTO' }
+          : { valid: true })
+      })
+
+      it.each([
+        'SELECT 1 INTO t',
+        'SELECT * INTO 日本語 FROM t',
+        'SELECT x$insert INTO t',
+      ])('rejects a real INTO clause after an expression or identifier: %s', (sql) => {
+        expect(validateSql(sql, undefined, engine)).toEqual({
+          valid: false,
+          // Without an engine, the dollar boundary also exposes INSERT in this identifier.
+          error: engine === undefined && sql === 'SELECT x$insert INTO t'
+            ? 'Data-modifying statements (including SELECT ... FOR UPDATE and CTE writes) must start with INSERT, UPDATE or DELETE'
+            : 'Forbidden SQL operation: SELECT INTO',
+        })
+      })
+    })
+
+    it('allows INTO inside a PostgreSQL dollar literal with a non-ASCII tag', () => {
+      expect(validateSql('SELECT $タグ$ into $タグ$', undefined, 'postgresql')).toEqual({ valid: true })
+    })
+
+    it.each(['\u00a0', '\u3000'])('treats non-ASCII whitespace as identifier characters before and inside PostgreSQL dollar tags %j', (space) => {
+      expect(validateSql(`SELECT${space}$タグ$ into $タグ$`, undefined, 'postgresql')).toEqual({
+        valid: false, error: 'Forbidden SQL operation: SELECT INTO',
+      })
+      expect(validateSql(`SELECT $${space}$ INTO t $${space}$`, undefined, 'postgresql')).toEqual({ valid: true })
+      expect(validateSql(`SELECT $tag${space}$ INTO t $tag${space}$`, undefined, 'postgresql')).toEqual({ valid: true })
+    })
+
+    describe.each(['\u00a0', '\u3000'])('PostgreSQL dollar quoting with non-ASCII whitespace %j', (space) => {
+      it('rejects INTO after a dollar literal whose tag contains non-ASCII whitespace', () => {
+        expect(validateSql(`SELECT $a${space}b$ ' $a${space}b$ INTO t --'`, undefined, 'postgresql')).toEqual({
+          valid: false, error: 'Forbidden SQL operation: SELECT INTO',
+        })
+      })
+
+      it('rejects INTO after an identifier containing non-ASCII whitespace and dollar signs', () => {
+        // The raw comment guard rejects this example before structural normalization.
+        expect(validateSql(`SELECT 1 AS a${space}$t$ INTO tbl FROM y --$t$`, undefined, 'postgresql')).toEqual({
+          valid: false, error: 'SQL comments are not allowed',
+        })
+      })
+
+      it('rejects INTO after a dollar identifier without relying on the comment guard', () => {
+        expect(validateSql(`SELECT 1 AS a${space}$t$ INTO tbl FROM y $t$`, undefined, 'postgresql')).toEqual({
+          valid: false, error: 'Forbidden SQL operation: SELECT INTO',
+        })
+      })
+    })
+
+    it('rejects INTO following a PostgreSQL dollar literal with a non-ASCII tag', () => {
+      expect(validateSql('SELECT $タグ$x$タグ$ INTO t', undefined, 'postgresql')).toEqual({
+        valid: false, error: 'Forbidden SQL operation: SELECT INTO',
+      })
+    })
+
     it.each(['SELECT $a$ INTO @v FROM (SELECT 1 AS $a$) s', 'SELECT $$ INTO @v FROM (SELECT 1 AS $$) s'])('rejects MySQL INTO after dollar identifiers: %s', (sql) => {
       expect(validateSql(sql, undefined, 'mysql')).toEqual({
         valid: false, error: 'Forbidden SQL operation: SELECT INTO',
