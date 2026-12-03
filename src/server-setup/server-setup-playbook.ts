@@ -1,7 +1,7 @@
 /** Pure generation of server setup plays and their system precheck tasks. */
 import { dump } from 'js-yaml'
 import type { AnsibleTargetOs } from './ansible-task-guard'
-import { inspectSentryTasks } from './sentry-policy'
+import { inspectSentryTasks, SENTRY_MUTATING_OPERATIONS } from './sentry-policy'
 
 /**
  * System-generated OS precheck task, prepended to every generated play (before
@@ -247,7 +247,7 @@ export function generatePlaybook(
 ): string {
   if (targetOs === 'windows') return generateWindowsPlaybook(bodyTasks)
   const sentry = inspectSentryTasks(bodyTasks)
-  const recovery = sentry && sentry.operation !== 'install'
+  const recovery = sentry && !SENTRY_MUTATING_OPERATIONS.includes(sentry.operation)
   const playbook: Record<string, unknown>[] = [
     {
       name: 'AI Support Agent server setup',

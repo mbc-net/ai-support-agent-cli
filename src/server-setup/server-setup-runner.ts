@@ -39,7 +39,12 @@ import {
   ONESHOT_ENV_VARS,
 } from '../constants'
 import { logger } from '../logger'
-import { inspectSentryTasks } from './sentry-policy'
+import {
+  inspectSentryTasks,
+  isSentryLongOperation,
+  SENTRY_LONG_OPERATION_TIMEOUT_MS,
+  SENTRY_MUTATING_OPERATIONS,
+} from './sentry-policy'
 import {
   buildInventory,
   normalizePrivateKeyMaterial,
@@ -114,6 +119,8 @@ const ANSIBLE_TIMEOUT_MS = 30 * 60 * 1000
  * migration) or `win_updates` (Windows Update plus reboots). Kept inside the
  * api's two-hour stale-execution / command-assignment thresholds — see
  * admin-docs `server-setup-windows-openssh.md` §5.5 before changing it.
+ * Sentry `upgrade` / `restore` use {@link SENTRY_LONG_OPERATION_TIMEOUT_MS}
+ * instead; the api extends its thresholds for exactly those executions.
  */
 const ANSIBLE_LONG_RUNNING_TIMEOUT_MS = 100 * 60 * 1000
 
@@ -396,6 +403,13 @@ function collectIncludedRoleNames(tasks: readonly unknown[], into: Set<string> =
  * `win_updates`.
  */
 export function resolveAnsibleTimeoutMs(tasks: readonly unknown[]): number {
+  let sentryOperation: string | undefined
+  try {
+    sentryOperation = inspectSentryTasks(tasks as Record<string, unknown>[])?.operation
+  } catch {
+    // Malformed or rejected input is refused elsewhere; it never earns the extended cap.
+  }
+  if (isSentryLongOperation(sentryOperation)) return SENTRY_LONG_OPERATION_TIMEOUT_MS
   for (const role of collectIncludedRoleNames(tasks)) {
     if (LONG_RUNNING_ROLES.has(role)) return ANSIBLE_LONG_RUNNING_TIMEOUT_MS
   }
@@ -1228,11 +1242,11 @@ export async function executeServerSetupAnsible(
                   typeof value.run_id === 'string' && value.run_id.length > 0 &&
                   sentryCompanionsSynchronous &&
                   (!hasSentryCompanions || (code === 0 && !cancelled && !timedOut && !spawnError)) &&
-                  (value.run_id === executionId || (sentry.operation !== 'install' && code === 0 && !cancelled && !timedOut && !spawnError))) {
+                  (value.run_id === executionId || (!SENTRY_MUTATING_OPERATIONS.includes(sentry.operation) && code === 0 && !cancelled && !timedOut && !spawnError))) {
                 completion = {executionId, evidence: {kind: 'sentry-settled', sshHostId: input.sshHostId,
                   runId: value.run_id, settled: true, active: false}}
               }
-              if (value.run_id === executionId || sentry.operation !== 'install' || value.phase === 'absent') {
+              if (value.run_id === executionId || !SENTRY_MUTATING_OPERATIONS.includes(sentry.operation) || value.phase === 'absent') {
                 sentryReport = {settled: value.settled === true && !value.active,
                   stopState: !value.active && value.stop_state === 'confirmed' ? 'confirmed' : undefined,
                   publicationState: ['pending', 'verified'].includes(value.publication) ? value.publication : undefined,
