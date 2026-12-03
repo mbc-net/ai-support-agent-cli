@@ -512,9 +512,12 @@ export const INCLUDE_ROLE_ALLOWED_VARS: Readonly<Record<string, ReadonlySet<stri
     'keycloak_db_password',
     'keycloak_start_timeout',
   ]),
-  sentry: new Set(['sentry_operation', 'sentry_profile', 'sentry_domain', 'sentry_proxy_mode',
-    'sentry_admin_email', 'sentry_admin_password', 'sentry_retention_days', 'sentry_acme_email',
-    'sentry_smtp_host', 'sentry_smtp_port', 'sentry_smtp_user', 'sentry_smtp_password', 'sentry_smtp_tls', 'sentry_mail_from']),
+  sentry: new Set(['sentry_operation', 'sentry_target_version', 'sentry_restore_backup', 'sentry_profile',
+    'sentry_domain', 'sentry_proxy_mode', 'sentry_admin_email', 'sentry_admin_password', 'sentry_retention_days',
+    'sentry_acme_email', 'sentry_smtp_host', 'sentry_smtp_port', 'sentry_smtp_user', 'sentry_smtp_password',
+    'sentry_smtp_tls', 'sentry_mail_from', 'sentry_oidc_enabled', 'sentry_oidc_client_id',
+    'sentry_oidc_client_secret', 'sentry_oidc_authorization_endpoint', 'sentry_oidc_token_endpoint',
+    'sentry_oidc_userinfo_endpoint', 'sentry_oidc_issuer', 'sentry_oidc_scope']),
   ai_support_agent: new Set([
     'ai_support_agent_api_url',
     'ai_support_agent_package',
@@ -1323,7 +1326,7 @@ const RESERVED_VAR_NAMES: ReadonlySet<string> = new Set([
  * stepResults[].message / 実行エラー文字列に露出する。
  */
 const ALWAYS_SECRET_VAR_NAMES: ReadonlySet<string> = new Set([
-  'sentry_admin_password', 'sentry_smtp_password',
+  'sentry_admin_password', 'sentry_smtp_password', 'sentry_oidc_client_secret',
   'zabbix_web_admin_password', 'zabbix_web_admin_previous_password',
   'zabbix_web_api_token', 'zabbix_web_saml_sp_private_key', 'zabbix_web_mbc_pull_key',
   'ansible_ssh_pass',
