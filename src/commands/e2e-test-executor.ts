@@ -39,6 +39,10 @@ const TRUNCATED_HEAD_MARKER = '[...truncated] '
  */
 const TIMEOUT_NOTE_PREFIX = 'Playwright subprocess timed out'
 
+const PLAYWRIGHT_SUBPROCESS_TIMEOUT_KEY = 'E2E_PLAYWRIGHT_SUBPROCESS_TIMEOUT_SECONDS'
+// Leave time for environment and artifact handling before the API's 30-minute stale-run recovery.
+const PLAYWRIGHT_SUBPROCESS_MAX_SECONDS = 20 * 60
+
 /**
  * Bound `text` to `limit` chars (marker included), keeping the TAIL — for
  * stderr the last lines carry the actual failure (same convention as
@@ -370,6 +374,20 @@ async function executePlaywrightSubprocessMode(
   } = params
 
   const { environmentVariables } = params
+  const configuredTimeout = environmentVariables?.[PLAYWRIGHT_SUBPROCESS_TIMEOUT_KEY]
+  let timeoutMs: number | undefined
+  if (configuredTimeout !== undefined) {
+    const seconds = Number(configuredTimeout)
+    if (!/^[1-9][0-9]{0,3}$/.test(configuredTimeout) || seconds > PLAYWRIGHT_SUBPROCESS_MAX_SECONDS) {
+      const message = `${PLAYWRIGHT_SUBPROCESS_TIMEOUT_KEY} must be an integer from 1 to ${PLAYWRIGHT_SUBPROCESS_MAX_SECONDS}`
+      await reportExecutionStatus(
+        client, tenantCode, projectCode, executionId,
+        'error', Date.now() - startTime, message, testCaseId,
+      )
+      return errorResult(message)
+    }
+    timeoutMs = seconds * 1000
+  }
 
   // Basic 認証（HTTP Basic）の資格情報を解決する。password は payload に含まれず、
   // E2E シークレット変数マップ（environmentVariables）から passwordVariableKey で
@@ -420,7 +438,7 @@ async function executePlaywrightSubprocessMode(
       baseUrl: targetUrl,
       envVars: environmentVariables,
       supportFiles,
-      timeoutMs: undefined,
+      timeoutMs,
       captureStepScreenshots,
       httpCredentials,
     })
