@@ -1,5 +1,6 @@
 /** Pure generation of server setup plays and their system precheck tasks. */
 import { dump } from 'js-yaml'
+import type { RuntimePreflightProof } from './runtime-preflight'
 import type { AnsibleTargetOs } from './ansible-task-guard'
 import { inspectSentryTasks, SENTRY_MUTATING_OPERATIONS } from './sentry-policy'
 
@@ -244,7 +245,10 @@ function generateWindowsPlaybook(bodyTasks: readonly Record<string, unknown>[]):
 export function generatePlaybook(
   bodyTasks: readonly Record<string, unknown>[],
   targetOs: AnsibleTargetOs = 'linux',
+  preflight?: RuntimePreflightProof,
+  preflightTag?: string,
 ): string {
+  if (preflight && targetOs !== 'linux') throw new Error('Runtime preflight requires a Linux systemd service')
   if (targetOs === 'windows') return generateWindowsPlaybook(bodyTasks)
   const sentry = inspectSentryTasks(bodyTasks)
   const recovery = sentry && !SENTRY_MUTATING_OPERATIONS.includes(sentry.operation)
@@ -258,6 +262,15 @@ export function generatePlaybook(
       // (see GATHER_FACTS_TASK below).
       gather_facts: false,
       tasks: [
+        ...(preflight ? [{
+          name: 'precheck : Verify the approved live service before changes',
+          'ansible.builtin.command': {argv: ['/usr/local/bin/ai-support-agent', 'verify-systemd-runtime', '--proof',
+            Buffer.from(JSON.stringify(preflight)).toString('base64url')]},
+          become: false,
+          check_mode: false,
+          changed_when: false,
+          tags: preflightTag ? ['always', preflightTag] : 'always',
+        }] : []),
         GATHER_FACTS_TASK,
         SUDO_PRECHECK_PROBE_TASK,
         SUDO_PRECHECK_ASSERT_TASK,

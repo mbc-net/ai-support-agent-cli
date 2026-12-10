@@ -310,6 +310,83 @@ describe('resolveRouteMode', () => {
 })
 
 describe('runServerSetup - payload validation', () => {
+  it.each(['first', 'later', 'wrong tag', 'wrong host', 'unreachable', 'interrupted', 'no close'])(
+    'certifies only the terminal generated target preflight: %s', async (scenario) => {
+      const client = makeClient()
+      client.getRemediationPreflight = jest.fn().mockResolvedValue({
+        measurement: {method: 'systemd-executable', unit: 'app.service'}, expectedDigest: 'sha256:' + 'a'.repeat(64),
+        bootGeneration: 'b'.repeat(32), expiresAtMs: Date.now() + 120000,
+      })
+      const pending = runServerSetup(makePayload({
+        ...(scenario === 'first' ? {body: '- include_role:\n    name: sentry\n  vars:\n    sentry_operation: diagnose\n'} : {}),
+        remediation: {preflightVersion: 1, operationId: 'operation'},
+      }), {commandId: 'cmd-1', client})
+      await flushUntilExecFileCalled()
+      const env = (mockExecFile.mock.calls[0][2] as { env: NodeJS.ProcessEnv }).env
+      const tag = env.AI_SUPPORT_AGENT_PREFLIGHT_TAG
+      expect(tag).toMatch(/^aisa_preflight_[0-9a-f]{32}$/)
+      expect(writtenFile('generated-playbook.yml')).toContain(tag)
+      const entry = {
+        task: {name: 'precheck : Verify the approved live service before changes'},
+        preflightFailureTag: scenario === 'wrong tag' ? 'foreign' : tag,
+        hosts: {[scenario === 'wrong host' ? 'other' : CREDENTIAL.hostname]: {
+          changed: false, failed: true, skipped: false, unreachable: scenario === 'unreachable',
+        }},
+      }
+      const stdout = JSON.stringify({plays: [{tasks: scenario === 'later' ? [entry, entry] : [entry]}]})
+      if (scenario === 'no close') {
+        mockExecFile.mock.calls[0].at(-1)(Object.assign(new Error('no close'), {code: 2}), stdout, '')
+      } else {
+        resolveExecFile(scenario === 'interrupted' ? 1 : 2, stdout)
+      }
+      const result = await pending
+      expect(result.success).toBe(false)
+      const data = typeof result.data === 'string' ? JSON.parse(result.data) : result.data
+      if (scenario === 'first') {
+        expect(data).toMatchObject({serverSetupPreflightAborted: {phase: 'target-task', operationId: 'operation',
+          executionId: 'exec-1', sshHostId: 'host-1'}, serverSetupLocalTermination: {processClosed: true}})
+        expect(data.stepResults).toEqual([expect.objectContaining({status: 'failed'})])
+        expect(mockExecFile).toHaveBeenCalledTimes(1)
+      } else {
+        expect(data?.serverSetupPreflightAborted).toBeUndefined()
+      }
+    },
+  )
+  it('checks the current registry after credential resolution and prefixes the live target check before every provisioning task', async () => {
+    const client = makeClient()
+    const proof = { measurement: {method: 'systemd-executable', unit: 'app.service'}, expectedDigest: 'sha256:' + 'a'.repeat(64),
+      bootGeneration: 'b'.repeat(32), expiresAtMs: Date.now() + 120000 }
+    client.getRemediationPreflight = jest.fn().mockResolvedValue(proof)
+    const pending = runServerSetup(makePayload({remediation: {preflightVersion: 1, operationId: 'operation'}}), {commandId:'cmd-1',client})
+    await flushUntilExecFileCalled()
+    expect(client.getRemediationPreflight).toHaveBeenCalledWith('cmd-1','')
+    const text = writtenFile('generated-playbook.yml') as string
+    expect(text.indexOf('Verify the approved live service')).toBeGreaterThan(0)
+    expect(text.indexOf('Verify the approved live service')).toBeLessThan(text.indexOf('Gather facts'))
+    expect(text).toContain(Buffer.from(JSON.stringify({expectedDigest:proof.expectedDigest,bootGeneration:proof.bootGeneration,
+      expiresAtMs:proof.expiresAtMs,measurement:proof.measurement})).toString('base64url'))
+    resolveExecFile(1, '', '')
+    await expect(pending).resolves.toMatchObject({success:false})
+  })
+  it('refuses to spawn the recipe if the current registry rejects the post-receipt check', async () => {
+    const client = makeClient()
+    client.getRemediationPreflight = jest.fn().mockRejectedValue(new Error('runtime changed'))
+    await expect(runServerSetup(makePayload({remediation: {preflightVersion:1, operationId:'op'}}), {commandId:'cmd-1',client}))
+      .resolves.toMatchObject({success:false, error:expect.stringMatching(/runtime changed/), data:{
+        serverSetupPreflightAborted: {operationId:'op',executionId:'exec-1',sshHostId:'host-1'},
+      }})
+    expect(mockExecFile).not.toHaveBeenCalled()
+  })
+  it('blocks managed recipes from an API that cannot supply a live preflight', async () => {
+    const client = makeClient()
+    const result = await runServerSetup(
+      { ...makePayload(), remediation: { operationId: 'old-operation' } } as ServerSetupExecPayload,
+      { commandId: 'cmd-1', client },
+    )
+    expect(result).toMatchObject({ success: false, error: expect.stringMatching(/preflight/i) })
+    expect(client.getServerSetupSshCredential).not.toHaveBeenCalled()
+  }, 1_000)
+
   it.each([
     ['executionId missing', { executionId: '' }, 'executionId is required for server_setup_exec'],
     ['sshHostId missing', { sshHostId: '' }, 'sshHostId is required for server_setup_exec'],

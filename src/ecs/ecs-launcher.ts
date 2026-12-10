@@ -12,6 +12,7 @@
  * identifiers.
  */
 
+import { createHash } from 'node:crypto'
 import { ECSClient, RunTaskCommand, StopTaskCommand } from '@aws-sdk/client-ecs'
 import type { ContainerOverride } from '@aws-sdk/client-ecs'
 
@@ -106,7 +107,16 @@ function validateLaunchPayload(p: Record<string, unknown>): ValidatedLaunchPaylo
  * Returns `{ taskArn }` on success, or a failed result carrying RunTask
  * `failures` details so the API can mark the work command/task as failed.
  */
-export async function ecsLaunch(p: Record<string, unknown>): Promise<CommandResult> {
+export async function ecsLaunch(
+  p: Record<string, unknown>,
+  commandId?: string,
+): Promise<CommandResult> {
+  if (p.launchBeforeMs !== undefined &&
+    (!commandId || typeof p.launchBeforeMs !== 'number' ||
+      !Number.isSafeInteger(p.launchBeforeMs) || p.launchBeforeMs <= Date.now())) {
+    return errorResult('ECS launch request has expired or has no command identity')
+  }
+
   const validated = validateLaunchPayload(p)
   if (typeof validated === 'string') {
     return errorResult(validated)
@@ -138,6 +148,9 @@ export async function ecsLaunch(p: Record<string, unknown>): Promise<CommandResu
 
     const response = await client.send(new RunTaskCommand({
       cluster: validated.clusterArn,
+      ...(commandId ? {
+        clientToken: createHash('sha256').update('ecs_launch:' + commandId).digest('hex'),
+      } : {}),
       taskDefinition: validated.taskDefinitionArn,
       launchType: 'FARGATE',
       count: 1,
