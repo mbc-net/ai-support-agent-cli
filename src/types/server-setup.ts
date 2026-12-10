@@ -54,6 +54,7 @@ export type ServerSetupDispatchMode = (typeof SERVER_SETUP_DISPATCH_MODES)[numbe
  * payload simply falls back to the fail-closed env-derived decision.
  */
 export interface ServerSetupExecPayload {
+  remediation?: { preflightVersion?: number; operationId: string; executionSpecDigest?: string }
   executionId: string
   sshHostId: string
   body: string

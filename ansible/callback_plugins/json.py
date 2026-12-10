@@ -86,6 +86,8 @@ class CallbackModule(CallbackBase):
         self._current_task_name = ""
         self._progress_path = os.environ.get("AI_SUPPORT_AGENT_PROGRESS_FILE") or None
         self._progress_seq = 0
+        self._preflight_tag = os.environ.get("AI_SUPPORT_AGENT_PREFLIGHT_TAG")
+        self._preflight_uuid = None
 
     def _emit_progress(self, event):
         """Append one NDJSON progress event, best-effort.
@@ -148,6 +150,14 @@ class CallbackModule(CallbackBase):
 
     def v2_playbook_on_task_start(self, task, is_conditional):
         self._start_task(task.get_name())
+        if (self._preflight_tag and len(self.results["plays"]) == 1
+                and len(self._current_play["tasks"]) == 1
+                and self._preflight_tag in (getattr(task, "tags", None) or [])
+                and getattr(task, "action", None) == "ansible.builtin.command"):
+            argv = (getattr(task, "args", None) or {}).get("argv")
+            if (isinstance(argv, list) and len(argv) == 4
+                    and argv[:3] == ["/usr/local/bin/ai-support-agent", "verify-systemd-runtime", "--proof"]):
+                self._preflight_uuid = getattr(task, "_uuid", None)
 
     def v2_playbook_on_handler_task_start(self, task):
         self._start_task(task.get_name())
@@ -210,6 +220,10 @@ class CallbackModule(CallbackBase):
 
     def v2_runner_on_failed(self, result, ignore_errors=False):
         self._record(result, failed=True, skipped=False)
+        if (not ignore_errors and self._preflight_uuid and
+                getattr(getattr(result, "_task", None), "_uuid", None) == self._preflight_uuid):
+            # Controller-owned metadata; module output stays nested under hosts.
+            self._current_task["preflightFailureTag"] = self._preflight_tag
 
     def v2_runner_on_skipped(self, result):
         self._record(result, failed=False, skipped=True)

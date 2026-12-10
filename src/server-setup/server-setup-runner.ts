@@ -1,4 +1,5 @@
-import { createHash } from 'crypto'
+import { createHash, randomUUID } from 'crypto'
+import { confirmedTargetPreflightFailure, readPreflightProof } from './runtime-preflight'
 import { ZABBIX_AGENT_RECIPE_BODY_SHA256S, ZABBIX_AGENT_RECIPE_VARIABLES } from './zabbix-agent-recipe'
 /**
  * Runner for the `server_setup_exec` command (git-artifact-platform model).
@@ -769,6 +770,7 @@ export function cleanupStaleServerSetupDirs(
  * "never leave a private-key temp dir behind on a resolution failure" behavior.
  */
 export interface ExecuteServerSetupAnsibleInput {
+  remediation?: { operationId: string; readPreflight: () => Promise<unknown> }
   /** Used only in log lines to correlate this run; carries no control flow. */
   executionId: string
   /** The recipe body: a top-level YAML list of Ansible tasks (already guard-validated by the caller). */
@@ -1070,7 +1072,6 @@ export async function executeServerSetupAnsible(
       )
 
       const playbookPath = path.join(tmpDir, 'generated-playbook.yml')
-      writeFileSync(playbookPath, generatePlaybook(guardResult.normalizedTasks, targetOs))
 
       // Verbosity and diff are ini settings as much as they are env vars, and
       // ansible picks up an ansible.cfg from ANSIBLE_CONFIG, the cwd, the home
@@ -1164,9 +1165,23 @@ export async function executeServerSetupAnsible(
         `[server-setup] Running ansible-playbook: executionId=${executionId} mode=${mode} targetOs=${targetOs} tasks=${guardResult.normalizedTasks.length}`,
       )
       let runOutcome: AnsibleRunResult
+      const preflightTag = input.remediation ? 'aisa_preflight_' + randomUUID().replace(/-/g, '') : undefined
       try {
+        let preflight
+        if (input.remediation) {
+          try {
+            preflight = readPreflightProof(await input.remediation.readPreflight())
+          } catch (error) {
+            return errorResult(`Runtime preflight held before Ansible: ${getErrorMessage(error)}`, {
+              serverSetupPreflightAborted: { phase: 'before-ansible', operationId: input.remediation.operationId, executionId, sshHostId },
+            })
+          }
+        }
+        writeFileSync(playbookPath, generatePlaybook(guardResult.normalizedTasks, targetOs, preflight, preflightTag))
         runOutcome = await runAnsiblePlaybook(args, {
         ...process.env,
+        AI_SUPPORT_AGENT_PREFLIGHT_TAG: preflightTag,
+        ...(preflight ? {ANSIBLE_SKIP_TAGS: '', ANSIBLE_RUN_TAGS: 'all', ANSIBLE_STEP: 'false'} : {}),
         // Ansible's `environment:` keyword is not a secret-safe channel: at -vvv
         // the connection plugin prints the EXEC line with every environment
         // value in cleartext, and `no_log: true` does not suppress it (verified
@@ -1216,8 +1231,12 @@ export async function executeServerSetupAnsible(
       const { code, stdout: rawStdout, stderr: rawStderr, timedOut, cancelled, spawnError } = runOutcome
       // Error callbacks (including failed kills) may run before close.
       localProcessClosed = runOutcome.processClosed && spawnError === null
+      const preflightAborted = input.remediation && preflightTag && localProcessClosed && code === 2 &&
+        !timedOut && !cancelled && confirmedTargetPreflightFailure(rawStdout, preflightTag, credential.hostname)
+        ? { phase: 'target-task', operationId: input.remediation.operationId, executionId, sshHostId }
+        : undefined
 
-      if (sentry) {
+      if (sentry && !preflightAborted) {
         const probePath = path.join(tmpDir, 'sentry-result.yml')
         const operation = cancelled || timedOut ? ['stop', executionId] : ['status']
         writeFileSync(probePath, dump([{hosts: 'all', become: true, gather_facts: false, tasks: [{
@@ -1230,6 +1249,7 @@ export async function executeServerSetupAnsible(
             ...process.env, ANSIBLE_CONFIG: ansibleCfgPath, ANSIBLE_STDOUT_CALLBACK: 'json',
             ANSIBLE_CALLBACK_PLUGINS: callbackPluginsPath, ANSIBLE_VERBOSITY: undefined,
             ANSIBLE_DEBUG: undefined, ANSIBLE_DIFF_ALWAYS: undefined, AI_SUPPORT_AGENT_PROGRESS_FILE: undefined,
+            AI_SUPPORT_AGENT_PREFLIGHT_TAG: undefined,
           }, undefined, 7 * 60 * 1000, undefined, controller)
           if (probe.processClosed && probe.code === 0 && !probe.timedOut && !probe.cancelled && !probe.spawnError) {
             const parsed = JSON.parse(probe.stdout)
@@ -1297,7 +1317,7 @@ export async function executeServerSetupAnsible(
         logger.error(`[server-setup] ansible-playbook exited with code ${code}`)
         return errorResult(
           `ansible-playbook exited with code ${code}${detail ? `: ${detail}` : ''}${failedDetail}`,
-          { stepResults: taskResults },
+          { stepResults: taskResults, ...(preflightAborted ? {serverSetupPreflightAborted: preflightAborted} : {}) },
         )
       }
 
@@ -1381,6 +1401,8 @@ export async function runServerSetup(
   if (typeof validated === 'string') {
     return errorResult(validated)
   }
+  if (payload.remediation !== undefined && (payload.remediation?.preflightVersion !== 1 || targetOs !== 'linux'))
+    return errorResult('Managed Server Setup requires an approved Linux runtime preflight')
 
   // The SSH credential and the project (`ANSIBLE#`) variables come from two
   // independent API calls, so fetch them concurrently rather than paying
@@ -1425,6 +1447,8 @@ export async function runServerSetup(
   // code + SSH host id passed below), before the temp dir is created, so a
   // resolution failure never leaves a private-key-holding temp dir behind.
   return executeServerSetupAnsible({
+    ...(payload.remediation ? { remediation: {operationId: payload.remediation.operationId,
+      readPreflight: () => ctx.client.getRemediationPreflight(ctx.commandId, ctx.agentId ?? '')} } : {}),
     executionId: validated.executionId,
     body: validated.body,
     mode,
