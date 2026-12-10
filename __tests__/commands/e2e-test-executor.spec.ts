@@ -2862,6 +2862,45 @@ describe('e2e-test-executor', () => {
     warnSpy.mockRestore()
   })
 
+  it.each([
+    ['900', 900_000],
+    ['1200', 1_200_000],
+    ['0', undefined],
+    ['1201', undefined],
+    ['2.5', undefined],
+    ['invalid', undefined],
+    [undefined, undefined],
+  ])('applies a bounded Playwright subprocess timeout for %s', async (value, timeoutMs) => {
+    const run = jest.mocked(playwrightSubprocessExecutor.runPlaywrightSubprocess)
+    run.mockResolvedValue({ success: true, totalTests: 1, passedTests: 1, failedTests: 0, steps: [] })
+    mockClient.getE2eEnvironmentVariables.mockResolvedValue(
+      value === undefined ? {} : { E2E_PLAYWRIGHT_SUBPROCESS_TIMEOUT_SECONDS: value },
+    )
+
+    await executeE2eTest({
+      ...baseOptions,
+      payload: {
+        ...baseOptions.payload,
+        playwrightScript: "await page.goto('/')",
+        executionMethod: 'playwright',
+        environmentId: 'env-1',
+      },
+    })
+
+    if (value !== undefined && timeoutMs === undefined) {
+      expect(run).not.toHaveBeenCalled()
+      expect(mockClient.updateE2eExecutionStatus).toHaveBeenLastCalledWith(
+        'mbc', 'MBC_01', 'exec-1',
+        expect.objectContaining({
+          status: 'error',
+          errorMessage: expect.stringContaining('E2E_PLAYWRIGHT_SUBPROCESS_TIMEOUT_SECONDS'),
+        }),
+      )
+    } else {
+      expect(run).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs }))
+    }
+  })
+
   // --- legacy environmentVariables field guard ---
 
   it('should warn when the legacy environmentVariables field is present in the payload (AI mode)', async () => {
