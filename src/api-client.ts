@@ -1,3 +1,4 @@
+import type { OsPackageVersion, RunningOs } from './cli/os-package-inventory'
 import { randomUUID } from 'crypto'
 import axios, { type AxiosInstance, type AxiosRequestConfig } from 'axios'
 
@@ -172,6 +173,175 @@ export class ApiClient {
       const { data } = await this.client.post<T>(url, body, config)
       return data
     })
+  }
+
+  private remediationCiPath(projectCode: string) {
+    const tenant = encodeURIComponent(this.tenantCode)
+    const project = encodeURIComponent(projectCode)
+    return `/api/${tenant}/projects/${project}/vulnerability-management/ci-operations`
+  }
+
+  async checkRemediationDeployment(projectCode: string, evidence: {
+    artifactDigest: string
+    sbomDigest: string
+  } & (
+    | { operation: 'deploy' | 'promote' | 'redeploy' }
+    | { operation: 'restore'; operationId: string; incidentId: string; runId: string }
+  )) {
+    const tenant = encodeURIComponent(this.tenantCode)
+    const project = encodeURIComponent(projectCode)
+    return this.post<{ decision: 'allow' | 'hold' | 'deny'; reason?: string }>(
+      `/api/${tenant}/projects/${project}/vulnerability-management/deployment-checks`, evidence,
+    )
+  }
+
+  async listRemediationCiOperations(projectCode: string, after?: string) {
+    const path = this.remediationCiPath(projectCode)
+    return this.get<{
+      operations: {
+        operationId: string
+        jobRef: string
+        jobDefinitionDigest: string
+        artifactDigest: string
+        sbomDigest: string
+        expiresAtMs: number
+        recovery?: { operation: 'restore'; incidentId: string }
+      }[]
+      next?: string
+    }>(
+      after ? path + '?after=' + encodeURIComponent(after) : path,
+    )
+  }
+
+  async startRemediationCiOperation(projectCode: string, operationId: string, evidence: {
+    runId: string
+    jobDefinitionDigest: string
+    artifactDigest: string
+    sbomDigest: string
+  }) {
+    return this.post<{
+      operationId: string
+      started: boolean
+      status?: string
+      recovery?: { operation: 'restore'; incidentId: string }
+    }>(
+      this.remediationCiPath(projectCode) + '/' + encodeURIComponent(operationId) + '/start', evidence,
+    )
+  }
+
+  async completeRemediationCiOperation(projectCode: string, operationId: string, completion: {
+    runId: string
+    result: 'succeeded' | 'failed' | 'cancelled'
+  }) {
+    return this.post<{ operationId: string; recorded: boolean }>(
+      this.remediationCiPath(projectCode) + '/' + encodeURIComponent(operationId) + '/complete', completion,
+    )
+  }
+
+  private remediationEvaluationPath(projectCode: string) {
+    const tenant = encodeURIComponent(this.tenantCode)
+    const project = encodeURIComponent(projectCode)
+    return `/api/${tenant}/projects/${project}/vulnerability-management/deployment-checks/evaluations`
+  }
+
+  async listRemediationEvaluations(projectCode: string, after?: string) {
+    const path = this.remediationEvaluationPath(projectCode)
+    return this.get<{
+      evaluations: { caseId: string; advisoryId: string; revision: number; executionId: string }[]
+      next?: string
+      reason?: string
+    }>(after ? path + '?after=' + encodeURIComponent(after) : path)
+  }
+
+  async readRemediationEvaluation(projectCode: string, caseId: string) {
+    return this.get(this.remediationEvaluationPath(projectCode) + '/' + encodeURIComponent(caseId))
+  }
+
+  async claimRemediationEvaluation(projectCode: string, caseId: string, revision: number) {
+    return this.post(
+      this.remediationEvaluationPath(projectCode) + '/' + encodeURIComponent(caseId) + '/claim',
+      { revision },
+    )
+  }
+
+  async submitRemediationEvaluation(projectCode: string, caseId: string, result: {
+    revision: number
+    executionId: string
+    claimId: string
+    decision: 'affected' | 'unaffected' | 'needs-investigation'
+    rationale?: string
+  }) {
+    return this.post<{ status: 'adopted' | 'history-only' }>(
+      this.remediationEvaluationPath(projectCode) + '/' + encodeURIComponent(caseId), result,
+    )
+  }
+
+  async reportRuntimeObservation(
+    projectCode: string,
+    evidence: { sequence: number; observedAtMs: number; bootGeneration: string; artifactDigest: string; sbomDigest?: string; runningOs?: RunningOs },
+  ): Promise<{ status: 'accepted' | 'duplicate' | 'conflict' | 'stale'; observationId?: string }> {
+    const tenant = encodeURIComponent(this.tenantCode)
+    const project = encodeURIComponent(projectCode)
+    return this.post(`/api/${tenant}/projects/${project}/vulnerability-management/observations`, evidence)
+  }
+
+  async reportRuntimeFileManifest(projectCode: string, observationId: string, manifest: unknown) {
+    const tenant = encodeURIComponent(this.tenantCode)
+    const project = encodeURIComponent(projectCode)
+    const observation = encodeURIComponent(observationId)
+    return this.post<{ observationId: string; accepted: boolean }>(
+      `/api/${tenant}/projects/${project}/vulnerability-management/observations/${observation}/file-manifest`,
+      manifest,
+    )
+  }
+
+  async reportRuntimeReconstruction(
+    projectCode: string,
+    caseId: string,
+    environmentId: string,
+    runId: string,
+    observationId: string,
+    manifest: unknown,
+    operation?: unknown,
+  ) {
+    const tenant = encodeURIComponent(this.tenantCode)
+    const project = encodeURIComponent(projectCode)
+    const remediationCase = encodeURIComponent(caseId)
+    const environment = encodeURIComponent(environmentId)
+    const run = encodeURIComponent(runId)
+    return this.post<{
+      status: 'recorded'
+      runId: string
+      matches: boolean
+      verificationStatus: 'reported' | 'unverified'
+      operation?: {
+        checks: Record<'startup' | 'workers' | 'business', 'passed' | 'failed' | 'not-run'>
+      }
+    }>(
+      `/api/${tenant}/projects/${project}/vulnerability-management/cases/${remediationCase}/environments/${environment}/reconstruction/${run}`,
+      { observationId, manifest, ...(operation === undefined ? {} : { operation }) },
+    )
+  }
+
+  async reportOsPackageInventory(projectCode: string, observationId: string, packages: readonly OsPackageVersion[]) {
+    const tenant = encodeURIComponent(this.tenantCode)
+    const project = encodeURIComponent(projectCode)
+    const observation = encodeURIComponent(observationId)
+    return this.post<{ observationId: string; accepted: boolean }>(
+      `/api/${tenant}/projects/${project}/vulnerability-management/observations/${observation}/os-packages`,
+      packages,
+    )
+  }
+
+  async reportRuntimeFindings(
+    projectCode: string,
+    observationId: string,
+    advisoryIds: string[],
+  ): Promise<{ caseIds: string[] }> {
+    const tenant = encodeURIComponent(this.tenantCode)
+    const project = encodeURIComponent(projectCode)
+    const observation = encodeURIComponent(observationId)
+    return this.post(`/api/${tenant}/projects/${project}/vulnerability-management/observations/${observation}/findings`, { advisoryIds })
   }
 
   private async postVoid(url: string, body?: unknown, config?: AxiosRequestConfig): Promise<void> {
@@ -352,7 +522,7 @@ export class ApiClient {
     if (!this.serverSetupInstances.has(commandId)) this.serverSetupInstances.set(commandId, randomUUID())
     const command = await this.get<AgentCommand>(
       API_ENDPOINTS.COMMAND(this.tenantCode, commandId),
-      { params: { agentId }, headers: this.assignmentHeaders(commandId) },
+      { params: { agentId }, headers: { ...this.assignmentHeaders(commandId), 'x-agent-remediation-preflight': '1' } },
     )
     if (command.type !== 'server_setup_exec') this.serverSetupInstances.delete(commandId)
     // The server assigns exactly one replica to each command and returns the
@@ -615,12 +785,13 @@ export class ApiClient {
     agentId: string,
     endpoint: string,
     debugMessage: string,
+    preflightReceiver = false,
   ): Promise<T> {
     this.validateCommandId(commandId)
     logger.debug(debugMessage)
     return this.get<T>(endpoint, {
       params: { agentId },
-      headers: this.assignmentHeaders(commandId),
+      headers: { ...this.assignmentHeaders(commandId), ...(preflightReceiver ? { 'x-agent-remediation-preflight': '1' } : {}) },
     })
   }
 
@@ -653,6 +824,7 @@ export class ApiClient {
       agentId,
       API_ENDPOINTS.SERVER_SETUP_SSH_CREDENTIAL(this.tenantCode, commandId),
       `Fetching server setup SSH credential for command: ${commandId}`,
+      true,
     )
   }
 
@@ -671,7 +843,14 @@ export class ApiClient {
       agentId,
       API_ENDPOINTS.SERVER_SETUP_VARIABLES(this.tenantCode, commandId),
       `Fetching server setup variables for command: ${commandId}`,
+      true,
     )
+  }
+
+  async getRemediationPreflight(commandId: string, agentId: string): Promise<unknown> {
+    return this.getCommandScopedResource(commandId, agentId,
+      `/api/${this.tenantCode}/agent/commands/${commandId}/remediation-preflight`,
+      'Checking the approved runtime preflight', true)
   }
 
   /**

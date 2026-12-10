@@ -7,6 +7,9 @@ import { registerAuthCommands } from './cli/auth-commands'
 import { registerVaultCommands } from './cli/vault-commands'
 import { registerEcsCommands } from './cli/ecs-publish-command'
 import { registerLogRotateCommand } from './cli/log-rotate-command'
+import { registerRemediationEvaluationCommand } from './cli/remediation-evaluation-command'
+import { registerRemediationCiCommand } from './cli/remediation-ci-command'
+import { registerRuntimeObservationCommand } from './cli/runtime-observation-command'
 import { registerManifestCommands } from './cli/manifest-command'
 import { registerServiceCommands } from './cli/service-command'
 import { registerStatusCommand } from './cli/status-command'
@@ -246,6 +249,9 @@ registerSetProjectDirCommand(program)
 registerLogRotateCommand(program)
 registerEcsCommands(program)
 registerManifestCommands(program)
+registerRuntimeObservationCommand(program)
+registerRemediationCiCommand(program)
+registerRemediationEvaluationCommand(program)
 
 // ECS container mode: AGENT_MODE=oneshot (injected via RunTask
 // containerOverrides) bypasses the CLI entirely and runs exactly one command
