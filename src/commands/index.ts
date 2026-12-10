@@ -268,12 +268,12 @@ const COMMAND_HANDLERS: Record<AgentCommandType, CommandHandler> = {
     })
   },
 
-  ecs_launch: async ({ p }) => {
+  ecs_launch: async ({ p, opts }) => {
     // Loaded lazily so resident agents that never launch ECS tasks do not
     // pay the AWS SDK import cost. Payload may contain the oneshot token —
     // never log it here.
     const { ecsLaunch } = await import('../ecs/ecs-launcher')
-    return ecsLaunch(p)
+    return opts.commandId === undefined ? ecsLaunch(p) : ecsLaunch(p, opts.commandId)
   },
 
   ecs_stop: async ({ p }) => {

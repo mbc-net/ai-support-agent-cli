@@ -36,12 +36,16 @@ describe('ApiClient', () => {
     const identity = client.getServerSetupInstanceId('cmd-1')
     expect(identity).toMatch(/^[0-9a-f-]{36}$/)
     expect(mockInstance.get).toHaveBeenLastCalledWith('/api/test_tenant/agent/commands/cmd-1', {
-      params: {agentId: 'agent-1'}, headers: {'x-server-setup-instance-id': identity},
+      params: {agentId: 'agent-1'}, headers: {'x-server-setup-instance-id': identity, 'x-agent-remediation-preflight': '1'},
     })
     await client.getServerSetupVariables('cmd-1', 'agent-1')
     expect(mockInstance.get.mock.calls.at(-1)[1].headers['x-server-setup-instance-id']).toBe(identity)
     await client.getServerSetupSshCredential('cmd-1', 'agent-1')
     expect(mockInstance.get.mock.calls.at(-1)[1].headers['x-server-setup-instance-id']).toBe(identity)
+    await client.getRemediationPreflight('cmd-1', 'agent-1')
+    expect(mockInstance.get).toHaveBeenLastCalledWith('/api/test_tenant/agent/commands/cmd-1/remediation-preflight', {
+      params: {agentId: 'agent-1'}, headers: {'x-server-setup-instance-id': identity, 'x-agent-remediation-preflight': '1'},
+    })
     mockInstance.post.mockResolvedValue({data: {success: true}})
     await client.submitResult('cmd-1', {success: true, data: 'done', serverSetupConfigurationCompletion: {
       executionId: 'exec-1', evidence: {kind: 'completed', sshHostId: 'host-1', processClosed: true},
@@ -69,6 +73,21 @@ describe('ApiClient', () => {
     await client.submitResult('cmd-sync',{success:true,data:policy,sshSourceIpCompletion:policy},'agent-1')
     expect(mockInstance.post.mock.calls.at(-2)[1]).toEqual(policy)
     expect(mockInstance.post.mock.calls.at(-1)[1]).not.toHaveProperty('sshSourceIpCompletion')
+  })
+
+  it('posts a reconstruction manifest scoped to the case environment and run', async () => {
+    const manifest = { format: 'deployment-files-v1', entries: [] }
+    const result = { status: 'recorded', runId: 'run:1', matches: false }
+    mockInstance.post.mockResolvedValue({ data: result })
+
+    await expect(
+      client.reportRuntimeReconstruction('project', 'case', 'test/blue', 'run:1', 'baseline', manifest),
+    ).resolves.toEqual(result)
+    expect(mockInstance.post).toHaveBeenCalledWith(
+      '/api/test_tenant/projects/project/vulnerability-management/cases/case/environments/test%2Fblue/reconstruction/run%3A1',
+      { observationId: 'baseline', manifest },
+      undefined,
+    )
   })
 
   describe('setTenantCode', () => {
@@ -770,7 +789,7 @@ describe('ApiClient', () => {
       })
       expect(mockInstance.get).toHaveBeenCalledWith(
         '/api/test_tenant/agent/commands/cmd-1/server-setup-variables',
-        { params: { agentId: 'agent-1' }, headers: {} },
+        { params: { agentId: 'agent-1' }, headers: {'x-agent-remediation-preflight': '1'} },
       )
     })
 
@@ -1017,7 +1036,7 @@ describe('ApiClient', () => {
       expect(result.type).toBe('execute_command')
       expect(mockInstance.get).toHaveBeenCalledWith(
         '/api/test_tenant/agent/commands/cmd-1',
-        { params: { agentId: 'agent-1' }, headers: {'x-server-setup-instance-id': expect.any(String)} },
+        { params: { agentId: 'agent-1' }, headers: {'x-server-setup-instance-id': expect.any(String), 'x-agent-remediation-preflight': '1'} },
       )
     })
   })

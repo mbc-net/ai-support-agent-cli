@@ -63,6 +63,23 @@ beforeEach(() => {
 })
 
 describe('ecsLaunch', () => {
+  it('rejects an expired durable launch before calling ECS', async () => {
+    const launch = await ecsLaunch(launchPayload({ launchBeforeMs: Date.now() - 1000 }), 'launch-a')
+    expect(launch.success).toBe(false)
+    expect(ecsMock.commandCalls(RunTaskCommand)).toHaveLength(0)
+  })
+
+  it('reuses the RunTask client token for the same launcher command', async () => {
+    ecsMock.on(RunTaskCommand).resolves({ tasks: [{ taskArn: TASK_ARN }] })
+    await ecsLaunch(launchPayload(), 'launch-a')
+    await ecsLaunch(launchPayload(), 'launch-a')
+    await ecsLaunch(launchPayload(), 'launch-b')
+    const [first, retry, other] = ecsMock.commandCalls(RunTaskCommand).map(({ args }) => args[0].input)
+    expect(first.clientToken).toMatch(/^[a-f0-9]{64}$/)
+    expect(retry).toEqual(first)
+    expect(other.clientToken).not.toBe(first.clientToken)
+  })
+
   it('runs the task and returns the taskArn', async () => {
     ecsMock.on(RunTaskCommand).resolves({ tasks: [{ taskArn: TASK_ARN }], failures: [] })
 
