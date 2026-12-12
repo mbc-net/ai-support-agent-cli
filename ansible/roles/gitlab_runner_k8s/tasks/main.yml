@@ -216,6 +216,7 @@
       - >-
         gitlab_runner_k8s_pull_policy == ''
         or gitlab_runner_k8s_pull_policy is match('^(always|if-not-present|never)(,(always|if-not-present|never))*$')
+      - gitlab_runner_k8s_pull_policy is not search('\s')
     fail_msg: >-
       gitlab_runner_k8s_pull_policy must be empty (use the Kubernetes default)
       or one or more of always / if-not-present / never, comma-separated
@@ -227,12 +228,19 @@
   # Kubernetes の数量表記に限定する（TOML の basic string へ埋め込むため、引用符・
   # バックスラッシュ・改行を含む値もここで弾ける）。空なら該当行を出力しない。
   # ANSIBLE# 変数は文字列だが、YAML の数値で渡されても検証できるよう `| string` で揃える。
+  # メモリの 10 進接尾辞は Kubernetes の表記どおり小文字の `k`（`K` は不正）。
+  # Ansible の `match` は Python の re.match で、`$` は末尾の改行の直前にも一致する。
+  # 貼り付けで末尾に改行が付いた値（例 `2\n`）が素通りしないよう、空白の有無も別に検査する。
   ansible.builtin.assert:
     that:
       - (gitlab_runner_k8s_cpu_request | string) is match('^(|[0-9]+m|[0-9]+(\.[0-9]+)?)$')
       - (gitlab_runner_k8s_cpu_limit | string) is match('^(|[0-9]+m|[0-9]+(\.[0-9]+)?)$')
-      - (gitlab_runner_k8s_memory_request | string) is match('^(|[0-9]+(Ki|Mi|Gi|Ti|K|M|G|T)?)$')
-      - (gitlab_runner_k8s_memory_limit | string) is match('^(|[0-9]+(Ki|Mi|Gi|Ti|K|M|G|T)?)$')
+      - (gitlab_runner_k8s_memory_request | string) is match('^(|[0-9]+(Ki|Mi|Gi|Ti|k|M|G|T)?)$')
+      - (gitlab_runner_k8s_memory_limit | string) is match('^(|[0-9]+(Ki|Mi|Gi|Ti|k|M|G|T)?)$')
+      - (gitlab_runner_k8s_cpu_request | string) is not search('\s')
+      - (gitlab_runner_k8s_cpu_limit | string) is not search('\s')
+      - (gitlab_runner_k8s_memory_request | string) is not search('\s')
+      - (gitlab_runner_k8s_memory_limit | string) is not search('\s')
     fail_msg: >-
       gitlab_runner_k8s_cpu_request / _cpu_limit must be empty or a Kubernetes
       CPU quantity (e.g. 500m, 1, 1.5), and gitlab_runner_k8s_memory_request /
@@ -248,6 +256,7 @@
     that:
       - gitlab_runner_k8s_cache_type is string
       - gitlab_runner_k8s_cache_type is match('^(|s3)$')
+      - gitlab_runner_k8s_cache_type is not search('\s')
     fail_msg: >-
       gitlab_runner_k8s_cache_type must be empty (no shared cache) or "s3"
       (an S3-compatible object storage such as AWS S3 or MinIO). Got:
@@ -263,6 +272,9 @@
       - gitlab_runner_k8s_cache_s3_server_address is match('^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$')
       - gitlab_runner_k8s_cache_s3_bucket_name is match('^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$')
       - gitlab_runner_k8s_cache_s3_bucket_location is match('^([a-z0-9]+(-[a-z0-9]+)*)?$')
+      - gitlab_runner_k8s_cache_s3_server_address is not search('\s')
+      - gitlab_runner_k8s_cache_s3_bucket_name is not search('\s')
+      - gitlab_runner_k8s_cache_s3_bucket_location is not search('\s')
       - (gitlab_runner_k8s_cache_shared | string | lower) in ['true', 'false', 'yes', 'no', '1', '0']
       - (gitlab_runner_k8s_cache_s3_insecure | string | lower) in ['true', 'false', 'yes', 'no', '1', '0']
     fail_msg: >-

@@ -769,8 +769,8 @@ describe('gitlab_runner_k8s のオプトイン設定（pull_policy / requests・
       ['gitlab_runner_k8s_cpu_limit', ['', '250m', '2'], ['two', 'm', '.5']],
       [
         'gitlab_runner_k8s_memory_request',
-        ['', '512Mi', '2Gi', '1000', '1G'],
-        ['1GB', '-1Gi', '1.5Gi', 'Mi'],
+        ['', '512Mi', '2Gi', '1000', '1G', '1k'],
+        ['1GB', '-1Gi', '1.5Gi', 'Mi', '1K'],
       ],
       ['gitlab_runner_k8s_memory_limit', ['', '4Gi', '1Ti'], ['4gi', '4 Gi', '4Gi"']],
       ['gitlab_runner_k8s_cache_type', ['', 's3'], ['gcs', 'S3', 's3 ']],
@@ -802,6 +802,31 @@ describe('gitlab_runner_k8s のオプトイン設定（pull_policy / requests・
       for (const v of invalid as string[])
         expect(`${varName}=${v}:${re.test(v)}`).toBe(`${varName}=${v}:false`)
     })
+
+    it.each([
+      'gitlab_runner_k8s_pull_policy',
+      'gitlab_runner_k8s_cpu_request',
+      'gitlab_runner_k8s_cpu_limit',
+      'gitlab_runner_k8s_memory_request',
+      'gitlab_runner_k8s_memory_limit',
+      'gitlab_runner_k8s_cache_type',
+      'gitlab_runner_k8s_cache_s3_server_address',
+      'gitlab_runner_k8s_cache_s3_bucket_name',
+      'gitlab_runner_k8s_cache_s3_bucket_location',
+    ])(
+      '%s は空白（末尾の改行を含む）を別の assert で弾く（Python の `$` は末尾改行の直前にも一致するため）',
+      (varName) => {
+        const thatText = parseTasks(ROLE)
+          .map((task) => moduleArgs(task, 'assert'))
+          .filter((a): a is { that: unknown } => typeof a === 'object' && a !== null)
+          .flatMap((a) => (Array.isArray(a.that) ? a.that.map(String) : []))
+        const escaped = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const guard = new RegExp(
+          `^\\(?${escaped}(?:\\s*\\|\\s*string\\s*\\))?\\s+is\\s+not\\s+search\\('\\\\s'\\)$`,
+        )
+        expect(thatText.some((expr) => guard.test(expr.trim()))).toBe(true)
+      },
+    )
 
     it('S3 のクレデンシャル assert は値を fail_msg に展開しない', () => {
       const credAssert = parseTasks(ROLE).find((t) =>
