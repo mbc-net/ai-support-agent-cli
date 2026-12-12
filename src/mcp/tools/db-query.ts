@@ -32,6 +32,7 @@ const TIME_BASED_PATTERNS: Array<{ pattern: RegExp; name: string }> = [
 
 /** エンコーディングバイパス検出パターン */
 const ENCODING_BYPASS_PATTERNS: Array<{ pattern: RegExp; name: string }> = [
+  { pattern: /(?<![A-Za-z0-9_$])U&["']/i, name: 'Unicode escape' },
   { pattern: /\b0x[0-9a-fA-F]+\b/, name: 'hex literal' },
   { pattern: /\bCONVERT\s*\(/i, name: 'CONVERT' },
   { pattern: /\bUNHEX\s*\(/i, name: 'UNHEX' },
@@ -50,17 +51,212 @@ const FILE_SYSTEM_PATTERNS: Array<{ pattern: RegExp; name: string }> = [
 /** サブクエリ最大ネスト深度 */
 const MAX_SUBQUERY_DEPTH = 3
 
-/** SQL文を検証する。writePermissions で INSERT/UPDATE/DELETE の許可を制御 */
+// Structural separators differ from PostgreSQL's dollar-quote identifier rules below.
+const SQL_SEPARATOR = /[\s\u0085\u180E\u200B-\u200D\u2060]/
+const SQL_IDENTIFIER_START = /[A-Za-z_\u0080-\uFFFF]/
+const SQL_IDENTIFIER_ASCII_PART = /[A-Za-z0-9_]/
+const SQL_DIGIT = /[0-9]/
+const WRITE_KEYWORDS = new Set(['INSERT', 'UPDATE', 'DELETE'])
+const INSERT_MODIFIERS = new Set(['LOW_PRIORITY', 'DELAYED', 'HIGH_PRIORITY', 'IGNORE'])
+
+type SqlToken = { value: string; precededByDollar: boolean; asciiWhitespaceBefore: boolean }
+
+/** Fold only ASCII letters; Unicode identifier characters must remain unchanged. */
+function uppercaseSqlKeywords(text: string): string {
+  return text.replace(/[a-z]+/g, (ascii) => ascii.toUpperCase())
+}
+
+/** Scan normalized SQL once, preserving whole identifiers and engine-specific numeric boundaries. */
+function tokenizeSql(text: string, engine?: DbCredentials['engine']): SqlToken[] {
+  const tokens: SqlToken[] = []
+  const dollarInIdentifier = engine === 'mysql' || engine === 'postgresql'
+  const isDigit = (index: number): boolean => index < text.length && SQL_DIGIT.test(text[index])
+  const isIdentifierPart = (index: number): boolean => {
+    if (index >= text.length) return false
+    const char = text[index]
+    return SQL_IDENTIFIER_ASCII_PART.test(char)
+      || (char.charCodeAt(0) >= 0x80 && !SQL_SEPARATOR.test(char))
+      || (dollarInIdentifier && char === '$')
+  }
+
+  let index = 0
+  let previousEnd = 0
+  while (index < text.length) {
+    if (SQL_SEPARATOR.test(text[index])) {
+      index++
+      continue
+    }
+    const start = index
+    if (isDigit(index) || (text[index] === '.' && isDigit(index + 1))) {
+      while (isDigit(index)) index++
+      let hasDecimalOrExponent = false
+      if (text[index] === '.') {
+        hasDecimalOrExponent = true
+        index++
+        while (isDigit(index)) index++
+      }
+      if (text[index] === 'e' || text[index] === 'E') {
+        let exponent = index + 1
+        if (text[exponent] === '+' || text[exponent] === '-') exponent++
+        if (isDigit(exponent)) {
+          hasDecimalOrExponent = true
+          index = exponent + 1
+          while (isDigit(index)) index++
+        }
+      }
+      // MySQL integer-prefixed names (1INTO, 0xAUNION) are identifiers.
+      if (engine === 'mysql' && !hasDecimalOrExponent) {
+        while (isIdentifierPart(index)) index++
+      }
+    } else if (SQL_IDENTIFIER_START.test(text[index]) || (engine === 'mysql' && text[index] === '$')) {
+      index++
+      while (isIdentifierPart(index)) index++
+    } else {
+      index++
+    }
+    const token = text.slice(start, index)
+    // SQL keywords are ASCII; Unicode identifier letters must not fold into keywords.
+    tokens.push({
+      value: uppercaseSqlKeywords(token),
+      precededByDollar: start > 0 && text[start - 1] === '$',
+      asciiWhitespaceBefore: /^[ \t\r\n\f\v]+$/.test(text.slice(previousEnd, start)),
+    })
+    previousEnd = index
+  }
+  return tokens
+}
+
+/** Skip only opening parentheses before the first statement token. */
+function firstStatementToken(tokens: SqlToken[]): string | undefined {
+  let index = 0
+  while (tokens[index]?.value === '(') index++
+  return tokens[index]?.value
+}
+
+/** Only a leading INSERT/REPLACE with ASCII whitespace between its tokens may own INTO. */
+function hasSelectInto(tokens: SqlToken[]): boolean {
+  let insertOrReplace = false
+  let atStatementStart = true
+  for (const { value: token, precededByDollar, asciiWhitespaceBefore } of tokens) {
+    if (atStatementStart && token === '(') continue
+    insertOrReplace = insertOrReplace && asciiWhitespaceBefore
+    if (token === 'INTO' && !insertOrReplace) return true
+    // A dollar-adjacent keyword may belong to an identifier in the actual database.
+    insertOrReplace = (atStatementStart && !precededByDollar && (token === 'INSERT' || token === 'REPLACE'))
+      || (insertOrReplace && INSERT_MODIFIERS.has(token))
+    atStatementStart = false
+  }
+  return false
+}
+
+// PostgreSQL dollar quoting treats all non-ASCII characters, including JS whitespace, as identifier characters.
+const PG_IDENTIFIER_CHARACTER = /[A-Za-z0-9_$\u0080-\uFFFF]/
+const PG_DOLLAR_TAG_START = '[A-Za-z_\\u0080-\\uFFFF]'
+const DOLLAR_QUOTE_DELIMITER = new RegExp(`\\$(?:${PG_DOLLAR_TAG_START}(?:${PG_DOLLAR_TAG_START}|[0-9])*)?\\$`, 'y')
+
+/** Index every possible delimiter, including overlaps and those inside literals or identifiers. */
+function lastDollarDelimiterPositions(sql: string): Map<string, number> {
+  const positions = new Map<string, number>()
+  for (let index = 0; index < sql.length; index++) {
+    if (sql[index] !== '$') continue
+    DOLLAR_QUOTE_DELIMITER.lastIndex = index
+    const delimiter = DOLLAR_QUOTE_DELIMITER.exec(sql)?.[0]
+    if (delimiter) {
+      positions.set(delimiter, index)
+      // The closing $ can also start another tag ($a$b$), so visit it again.
+      index += delimiter.length - 2
+    }
+  }
+  return positions
+}
+
+/** Classify the first token after leading whitespace, parentheses and comments. */
+export function isWriteStatement(sql: string, engine?: DbCredentials['engine']): boolean {
+  const statement = sql.replace(/^(?:[\s(]+|\/\*[\s\S]*?\*\/|--[^\r\n]*(?:\r?\n|$)|#[^\r\n]*(?:\r?\n|$))*/, '')
+  const firstToken = firstStatementToken(tokenizeSql(statement, engine))
+  return firstToken !== undefined && WRITE_KEYWORDS.has(firstToken)
+}
+
+/** Remove literals and comments for structural checks; raw guards remain separate. */
+function normalizeSqlForStructure(sql: string, backslashEscapes: boolean, dollarQuotes: boolean): { text: string; unterminatedQuote: boolean } {
+  const lastDelimiters = dollarQuotes ? lastDollarDelimiterPositions(sql) : new Map<string, number>()
+  const unmatchedDelimiters = new Set<string>()
+  let normalized = ''
+  let index = 0
+  while (index < sql.length) {
+    const start = index
+    const quote = sql[index]
+    if (quote === "'" || quote === '"' || quote === '`') {
+      let closed = false
+      index++
+      while (index < sql.length) {
+        if (backslashEscapes && sql[index] === '\\') {
+          index += 2
+        } else if (sql[index] === quote) {
+          index++
+          if (sql[index] !== quote) {
+            closed = true
+            break
+          }
+          index++
+        } else {
+          index++
+        }
+      }
+      // Preserve the tail so an unterminated quote cannot conceal an INTO clause.
+      if (!closed) return { text: normalized + sql.slice(start), unterminatedQuote: true }
+    } else if (sql.startsWith('--', index) || quote === '#') {
+      while (index < sql.length && !/[\r\n]/.test(sql[index])) index++
+    } else if (sql.startsWith('/*', index)) {
+      let depth = 1
+      index += 2
+      while (index < sql.length && depth > 0) {
+        if (sql.startsWith('/*', index)) {
+          depth++
+          index += 2
+        } else if (sql.startsWith('*/', index)) {
+          depth--
+          index += 2
+        } else {
+          index++
+        }
+      }
+    } else if (dollarQuotes && quote === '$' && (index === 0 || !PG_IDENTIFIER_CHARACTER.test(sql[index - 1]))) {
+      // Only PostgreSQL supports dollar quotes; MySQL treats dollar signs as identifier characters.
+      DOLLAR_QUOTE_DELIMITER.lastIndex = index
+      const delimiter = DOLLAR_QUOTE_DELIMITER.exec(sql)?.[0]
+      if (delimiter && !unmatchedDelimiters.has(delimiter)) {
+        // A Set alone does not bound searches for distinct unmatched tags. The index
+        // rules out missing closers first; successful searches skip disjoint SQL spans.
+        if (lastDelimiters.get(delimiter)! < index + delimiter.length) {
+          unmatchedDelimiters.add(delimiter)
+        } else {
+          const end = sql.indexOf(delimiter, index + delimiter.length)
+          if (end !== -1) index = end + delimiter.length
+        }
+      }
+    }
+    if (index > start) {
+      normalized += ' '
+    } else {
+      normalized += sql[index++]
+    }
+  }
+  return { text: normalized, unterminatedQuote: false }
+}
+
+/** Validate SQL with write permissions and the connection engine's quoting rules. */
 export function validateSql(
   sql: string,
   writePermissions?: { insert: boolean; update: boolean; delete: boolean },
+  engine?: DbCredentials['engine'],
 ): { valid: boolean; error?: string } {
   const trimmed = sql.trim()
   if (!trimmed) {
     return { valid: false, error: 'SQL query is empty' }
   }
 
-  const upper = trimmed.toUpperCase()
+  const upper = uppercaseSqlKeywords(trimmed)
 
   // コメントインジェクション検出（最優先）
   // 文字列リテラルを除去してからチェックすることで、リテラル内の '--' 等の誤検知を防ぐ
@@ -86,7 +282,22 @@ export function validateSql(
     }
   }
 
-  // DML書き込み操作は writePermissions に基づいて許可/拒否
+  // An unknown engine may be PostgreSQL: reject writes visible under either dollar-quoting interpretation.
+  const normalizedStatements = [false, true].flatMap((backslashEscapes) =>
+    (engine === undefined ? [false, true] : [engine === 'postgresql']).map((dollarQuotes) => {
+      const normalized = normalizeSqlForStructure(trimmed, backslashEscapes, dollarQuotes)
+      return { ...normalized, tokens: tokenizeSql(normalized.text, engine) }
+    }),
+  )
+  const writeStatement = isWriteStatement(trimmed, engine)
+  if (!writeStatement && normalizedStatements.some(({ tokens }) => tokens.some(({ value }) => WRITE_KEYWORDS.has(value)))) {
+    return {
+      valid: false,
+      error: 'Data-modifying statements (including SELECT ... FOR UPDATE and CTE writes) must start with INSERT, UPDATE or DELETE',
+    }
+  }
+
+  // Check permissions for first-keyword writes; literals do not classify reads as writes.
   const dmlChecks: Array<{ keyword: string; permission: boolean }> = [
     { keyword: 'INSERT', permission: writePermissions?.insert === true },
     { keyword: 'UPDATE', permission: writePermissions?.update === true },
@@ -94,7 +305,7 @@ export function validateSql(
   ]
   for (const { keyword, permission } of dmlChecks) {
     const regex = new RegExp(`(?<![A-Z_])${keyword}(?![A-Z_])`)
-    if (regex.test(upper) && !permission) {
+    if (writeStatement && regex.test(upper) && !permission) {
       return { valid: false, error: `Forbidden SQL operation: ${keyword}` }
     }
   }
@@ -118,6 +329,20 @@ export function validateSql(
     if (pattern.test(trimmed)) {
       return { valid: false, error: `Dangerous operation detected: ${name}` }
     }
+  }
+
+  // Check both escape interpretations so neither can hide an INTO clause (§17.7).
+  const hasIntoClause = normalizedStatements.some(({ tokens }) => hasSelectInto(tokens))
+  if (hasIntoClause) {
+    return { valid: false, error: 'Forbidden SQL operation: SELECT INTO' }
+  }
+  // Reject unclosed quotes only when neither escape interpretation closes them.
+  if (normalizedStatements.every(({ unterminatedQuote }) => unterminatedQuote)) {
+    return { valid: false, error: 'Unterminated SQL quote' }
+  }
+  // Keep checking raw SQL, including literals, for dblink and other guards (J25).
+  if (/dblink/i.test(trimmed)) {
+    return { valid: false, error: 'Dangerous function detected: dblink' }
   }
 
   // サブクエリ深度制限
@@ -182,6 +407,8 @@ export async function executeQuery(
   credentials: DbCredentials,
   sql: string,
 ): Promise<unknown[]> {
+  // Phase 0 preserves autocommit for existing permitted DML writes.
+  const readOnly = !isWriteStatement(sql, credentials.engine)
   if (credentials.engine === 'mysql') {
     const mysql2 = await import('mysql2/promise')
     const sslConfig = buildMysqlSslConfig(credentials)
@@ -192,14 +419,26 @@ export async function executeQuery(
       password: credentials.password,
       database: credentials.database,
       connectTimeout: DB_CONNECT_TIMEOUT_MS,
+      multipleStatements: false,
     }
     if (sslConfig) {
       connectionOptions.ssl = sslConfig
     }
     const connection = await mysql2.createConnection(connectionOptions)
     try {
-      const [rows] = await connection.query(sql)
-      return rows as unknown[]
+      try {
+        if (readOnly) await connection.query('START TRANSACTION READ ONLY')
+        const [rows] = await connection.query(sql)
+        return rows as unknown[]
+      } finally {
+        if (readOnly) {
+          try {
+            await connection.query('ROLLBACK')
+          } catch {
+            // The dedicated connection is closed below; preserve the query outcome.
+          }
+        }
+      }
     } finally {
       await connection.end()
     }
@@ -219,8 +458,25 @@ export async function executeQuery(
     })
     try {
       await client.connect()
-      const result = await client.query(sql)
-      return result.rows
+      try {
+        if (readOnly) {
+          await client.query('BEGIN READ ONLY')
+        }
+        // pg supports queryMode at runtime; @types/pg omits it from QueryConfig.
+        const readQuery = { text: sql, queryMode: 'extended' } as const
+        const result = readOnly
+          ? await client.query(readQuery)
+          : await client.query(sql)
+        return result.rows
+      } finally {
+        if (readOnly) {
+          try {
+            await client.query('ROLLBACK')
+          } catch {
+            // The dedicated connection is closed below; preserve the query outcome.
+          }
+        }
+      }
     } finally {
       await client.end()
     }
@@ -327,8 +583,8 @@ export function registerDbQueryTool(server: McpServer, apiClient: ApiClient): vo
       // Get credentials from API (includes writePermissions)
       const credentials = await apiClient.getDbCredentials(name)
 
-      // Validate SQL with write permissions
-      const validation = validateSql(sql, credentials.writePermissions)
+      // Validate SQL with write permissions and the connection engine.
+      const validation = validateSql(sql, credentials.writePermissions, credentials.engine)
       if (!validation.valid) {
         return mcpErrorResponse(validation.error!)
       }

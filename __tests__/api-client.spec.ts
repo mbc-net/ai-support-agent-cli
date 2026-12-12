@@ -36,12 +36,16 @@ describe('ApiClient', () => {
     const identity = client.getServerSetupInstanceId('cmd-1')
     expect(identity).toMatch(/^[0-9a-f-]{36}$/)
     expect(mockInstance.get).toHaveBeenLastCalledWith('/api/test_tenant/agent/commands/cmd-1', {
-      params: {agentId: 'agent-1'}, headers: {'x-server-setup-instance-id': identity},
+      params: {agentId: 'agent-1'}, headers: {'x-server-setup-instance-id': identity, 'x-agent-remediation-preflight': '1'},
     })
     await client.getServerSetupVariables('cmd-1', 'agent-1')
     expect(mockInstance.get.mock.calls.at(-1)[1].headers['x-server-setup-instance-id']).toBe(identity)
     await client.getServerSetupSshCredential('cmd-1', 'agent-1')
     expect(mockInstance.get.mock.calls.at(-1)[1].headers['x-server-setup-instance-id']).toBe(identity)
+    await client.getRemediationPreflight('cmd-1', 'agent-1')
+    expect(mockInstance.get).toHaveBeenLastCalledWith('/api/test_tenant/agent/commands/cmd-1/remediation-preflight', {
+      params: {agentId: 'agent-1'}, headers: {'x-server-setup-instance-id': identity, 'x-agent-remediation-preflight': '1'},
+    })
     mockInstance.post.mockResolvedValue({data: {success: true}})
     await client.submitResult('cmd-1', {success: true, data: 'done', serverSetupConfigurationCompletion: {
       executionId: 'exec-1', evidence: {kind: 'completed', sshHostId: 'host-1', processClosed: true},
@@ -51,6 +55,39 @@ describe('ApiClient', () => {
     recovered.restoreServerSetupInstance('cmd-1', identity!)
     await recovered.submitResult('cmd-1', {success: true, data: 'done'}, 'agent-1')
     expect(mockInstance.post.mock.calls.at(-1)[2].headers['x-server-setup-instance-id']).toBe(identity)
+  })
+
+  it('reports persisted SSH inspection and policy receipts before ordinary completion, including retries', async () => {
+    mockInstance.post.mockResolvedValue({data:{}})
+    const inspection = {machineId:'a'.repeat(32),removedRules:['rule'],observedSourceIp:'192.0.2.1',port:22}
+    const persisted = JSON.parse(JSON.stringify({success:true,data:inspection,sshSourceIpInspectionCompletion:inspection}))
+    await client.submitResult('cmd-inspect',persisted,'agent-1')
+    expect(mockInstance.post.mock.calls.slice(-2).map(call=>call[0])).toEqual([
+      '/api/test_tenant/agent/commands/cmd-inspect/ssh-source-ip-result',
+      '/api/test_tenant/agent/commands/cmd-inspect/result',
+    ])
+    expect(mockInstance.post.mock.calls.at(-1)[1]).not.toHaveProperty('sshSourceIpInspectionCompletion')
+    await client.submitResult('cmd-inspect',{success:false,error:'unsupported',sshSourceIpInspectionCompletion:{error:'unsupported'}},'agent-1')
+    expect(mockInstance.post.mock.calls.at(-2)[1]).toEqual({error:'unsupported'})
+    const policy = {attemptId:'a',policyVersion:1,definitionVersion:1,status:'pending' as const}
+    await client.submitResult('cmd-sync',{success:true,data:policy,sshSourceIpCompletion:policy},'agent-1')
+    expect(mockInstance.post.mock.calls.at(-2)[1]).toEqual(policy)
+    expect(mockInstance.post.mock.calls.at(-1)[1]).not.toHaveProperty('sshSourceIpCompletion')
+  })
+
+  it('posts a reconstruction manifest scoped to the case environment and run', async () => {
+    const manifest = { format: 'deployment-files-v1', entries: [] }
+    const result = { status: 'recorded', runId: 'run:1', matches: false }
+    mockInstance.post.mockResolvedValue({ data: result })
+
+    await expect(
+      client.reportRuntimeReconstruction('project', 'case', 'test/blue', 'run:1', 'baseline', manifest),
+    ).resolves.toEqual(result)
+    expect(mockInstance.post).toHaveBeenCalledWith(
+      '/api/test_tenant/projects/project/vulnerability-management/cases/case/environments/test%2Fblue/reconstruction/run%3A1',
+      { observationId: 'baseline', manifest },
+      undefined,
+    )
   })
 
   describe('setTenantCode', () => {
@@ -694,6 +731,48 @@ describe('ApiClient', () => {
     })
   })
 
+  describe('getReadonlyDiagnosticCredential', () => {
+    it('should fetch the readonly_diagnostic JIT credential scoped to a commandId', async () => {
+      mockInstance.get.mockResolvedValue({
+        data: {
+          hostId: 'asset-1',
+          hostname: 'db1.internal',
+          port: 22,
+          username: 'readonly',
+          authType: 'private_key',
+          privateKey: 'key-material',
+        },
+      })
+
+      const result = await client.getReadonlyDiagnosticCredential('cmd-1', 'agent-1')
+      expect(result.hostname).toBe('db1.internal')
+      expect(mockInstance.get).toHaveBeenCalledWith(
+        '/api/test_tenant/agent/commands/cmd-1/readonly-diagnostic-credential',
+        { params: { agentId: 'agent-1' }, headers: {} },
+      )
+    })
+
+    it('should not log the returned credential', async () => {
+      mockInstance.get.mockResolvedValue({
+        data: { hostname: 'h', username: 'u', authType: 'private_key', privateKey: 'SECRET-KEY-MATERIAL' },
+      })
+      await client.getReadonlyDiagnosticCredential('cmd-1', 'agent-1')
+      const logged = JSON.stringify([
+        mockedLogger.debug.mock.calls,
+        mockedLogger.info.mock.calls,
+        mockedLogger.warn.mock.calls,
+        mockedLogger.error.mock.calls,
+      ])
+      expect(logged).not.toContain('SECRET-KEY-MATERIAL')
+    })
+
+    it('should reject an invalid commandId', async () => {
+      await expect(client.getReadonlyDiagnosticCredential('bad id!', 'agent-1')).rejects.toThrow(
+        'Invalid command ID format',
+      )
+    })
+  })
+
   describe('getServerSetupVariables', () => {
     it('should fetch server setup project variables scoped to a commandId', async () => {
       mockInstance.get.mockResolvedValue({
@@ -710,7 +789,7 @@ describe('ApiClient', () => {
       })
       expect(mockInstance.get).toHaveBeenCalledWith(
         '/api/test_tenant/agent/commands/cmd-1/server-setup-variables',
-        { params: { agentId: 'agent-1' }, headers: {} },
+        { params: { agentId: 'agent-1' }, headers: {'x-agent-remediation-preflight': '1'} },
       )
     })
 
@@ -957,7 +1036,7 @@ describe('ApiClient', () => {
       expect(result.type).toBe('execute_command')
       expect(mockInstance.get).toHaveBeenCalledWith(
         '/api/test_tenant/agent/commands/cmd-1',
-        { params: { agentId: 'agent-1' }, headers: {'x-server-setup-instance-id': expect.any(String)} },
+        { params: { agentId: 'agent-1' }, headers: {'x-server-setup-instance-id': expect.any(String), 'x-agent-remediation-preflight': '1'} },
       )
     })
   })

@@ -425,6 +425,7 @@ const INCLUDE_ROLE_MODULE_KEYS: ReadonlySet<string> = new Set([
  * 存在を作成前に検知して fail する（roles/e2e_runner_k8s 参照）。
  */
 export const INCLUDE_ROLE_ALLOWED_ROLES: ReadonlySet<string> = new Set([
+  'cloudfront_sync',
   'sentry',
   'os_init',
   'ssh_key',
@@ -486,6 +487,19 @@ export const INCLUDE_ROLE_ALLOWED_ROLES: ReadonlySet<string> = new Set([
  * 空集合（`docker`）は「レシピから渡せる変数が無い」という意味であり、誤りではない。
  */
 export const INCLUDE_ROLE_ALLOWED_VARS: Readonly<Record<string, ReadonlySet<string>>> = {
+  cloudfront_sync: new Set([
+    'cloudfront_sync_host_address',
+    'cloudfront_sync_firewall_backend',
+    'cloudfront_sync_ports',
+    'cloudfront_sync_nginx_enabled',
+    'cloudfront_sync_nginx_shared_dir',
+    'cloudfront_sync_nginx_bundles',
+    'cloudfront_sync_max_changes',
+    'cloudfront_sync_min_ratio',
+    'cloudfront_sync_notify_unit',
+    'cloudfront_sync_timer_enabled',
+    'cloudfront_sync_approve_token',
+  ]),
   keycloak: new Set([
     'keycloak_version',
     'keycloak_postgres_version',
@@ -498,9 +512,12 @@ export const INCLUDE_ROLE_ALLOWED_VARS: Readonly<Record<string, ReadonlySet<stri
     'keycloak_db_password',
     'keycloak_start_timeout',
   ]),
-  sentry: new Set(['sentry_operation', 'sentry_profile', 'sentry_domain', 'sentry_proxy_mode',
-    'sentry_admin_email', 'sentry_admin_password', 'sentry_retention_days', 'sentry_acme_email',
-    'sentry_smtp_host', 'sentry_smtp_port', 'sentry_smtp_user', 'sentry_smtp_password', 'sentry_smtp_tls', 'sentry_mail_from']),
+  sentry: new Set(['sentry_operation', 'sentry_target_version', 'sentry_restore_backup', 'sentry_profile',
+    'sentry_domain', 'sentry_proxy_mode', 'sentry_admin_email', 'sentry_admin_password', 'sentry_retention_days',
+    'sentry_acme_email', 'sentry_smtp_host', 'sentry_smtp_port', 'sentry_smtp_user', 'sentry_smtp_password',
+    'sentry_smtp_tls', 'sentry_mail_from', 'sentry_oidc_enabled', 'sentry_oidc_client_id',
+    'sentry_oidc_client_secret', 'sentry_oidc_authorization_endpoint', 'sentry_oidc_token_endpoint',
+    'sentry_oidc_userinfo_endpoint', 'sentry_oidc_issuer', 'sentry_oidc_scope']),
   ai_support_agent: new Set([
     'ai_support_agent_api_url',
     'ai_support_agent_package',
@@ -791,10 +808,13 @@ export const INCLUDE_ROLE_ALLOWED_VARS: Readonly<Record<string, ReadonlySet<stri
     'zabbix_server_version',
   ]),
   zabbix_web: new Set([
+    'zabbix_web_admin_lockdown',
+    'zabbix_web_admin_lockdown_delete_tokens',
     'zabbix_web_admin_password',
     'zabbix_web_admin_previous_password',
     'zabbix_web_allow_no_sources',
     'zabbix_web_allowed_sources',
+    'zabbix_web_api_token',
     'zabbix_web_db_host',
     'zabbix_web_db_name',
     'zabbix_web_db_password',
@@ -806,6 +826,27 @@ export const INCLUDE_ROLE_ALLOWED_VARS: Readonly<Record<string, ReadonlySet<stri
     'zabbix_web_listen_address',
     'zabbix_web_listen_port',
     'zabbix_web_php_timezone',
+    'zabbix_web_locales',
+    'zabbix_web_mbc_pull',
+    'zabbix_web_mbc_pull_key',
+    'zabbix_web_saml_allow_legacy_users',
+    'zabbix_web_saml_autologout',
+    'zabbix_web_saml_case_sensitive',
+    'zabbix_web_saml_enabled',
+    'zabbix_web_saml_idp_certificates',
+    'zabbix_web_saml_idp_entityid',
+    'zabbix_web_saml_jit',
+    'zabbix_web_saml_local_users',
+    'zabbix_web_saml_nameid_format',
+    'zabbix_web_saml_public_url',
+    'zabbix_web_saml_sign',
+    'zabbix_web_saml_slo_url',
+    'zabbix_web_saml_sp_certificate',
+    'zabbix_web_saml_sp_entityid',
+    'zabbix_web_saml_sp_private_key',
+    'zabbix_web_saml_sso_url',
+    'zabbix_web_saml_user_groups',
+    'zabbix_web_saml_username_attribute',
     'zabbix_web_server_name',
     'zabbix_web_type',
     'zabbix_web_ufw_manage',
@@ -895,8 +936,11 @@ const INCLUDE_ROLE_ALLOWED_PARAM_KEYS: ReadonlySet<string> = new Set(['name'])
  * 実名リストは実ロールから機械的に導出し、構造テストが一致（載せ忘れ・残骸の両方向）を
  * 検査するので、接頭辞を落としても取りこぼしは増えない。
  */
+// CloudFront is a new dedicated private namespace: unlike legacy public role
+// prefixes, `_cloudfront_sync_` has never been a recipe input namespace. Reserve
+// all future internal names as well, without changing legacy-prefix behavior.
 function isBundledRoleInternalName(name: string): boolean {
-  return name === 'sentry_execution_id' || BUNDLED_ROLE_INTERNAL_VARS.has(name)
+  return name.startsWith('_cloudfront_sync_') || name === 'sentry_execution_id' || BUNDLED_ROLE_INTERNAL_VARS.has(name)
 }
 
 /**
@@ -924,6 +968,8 @@ function isBundledRoleInternalName(name: string): boolean {
  * 実名リストへ揃えた**（{@link isBundledRoleInternalName} 参照）。
  */
 export const BUNDLED_ROLE_INTERNAL_VARS: ReadonlySet<string> = new Set([
+  '_cloudfront_sync_parameters',
+  '_cloudfront_sync_install_result',
   // keycloak
   'keycloak_config_result',
   'keycloak_db_start_result',
@@ -1130,6 +1176,7 @@ export const BUNDLED_ROLE_INTERNAL_VARS: ReadonlySet<string> = new Set([
   'zabbix_agent_journal',
   'zabbix_agent_main_pid',
   'zabbix_agent_other_service',
+  'zabbix_agent_plugin_packages',
   'zabbix_agent_psk_socket',
   'zabbix_agent_repo_pkg',
   'zabbix_agent_ufw_add',
@@ -1139,6 +1186,7 @@ export const BUNDLED_ROLE_INTERNAL_VARS: ReadonlySet<string> = new Set([
   'zabbix_agent_ufw_desired',
   'zabbix_agent_ufw_desired_patterns',
   'zabbix_agent_ufw_stale',
+  'zabbix_agent_unstable_source',
   // zabbix_server（tasks/ufw.yml と、main.yml の Validate assert の task vars）
   'zabbix_server_ufw_add',
   'zabbix_server_ufw_added',
@@ -1176,6 +1224,23 @@ export const BUNDLED_ROLE_INTERNAL_VARS: ReadonlySet<string> = new Set([
   'zabbix_web_api_credentials',
   'zabbix_web_api_result',
   'zabbix_web_housekeeping_invalid',
+  // zabbix_web の SAML（main.yml の Validate assert の task vars と、SAML の版の下限の register）。
+  // *_check は検証結果そのもの、installed_version は版の下限の判定に使う。書き換えられると検査を迂回できる。
+  'zabbix_web_saml_autologout_seconds',
+  'zabbix_web_saml_certificates_check',
+  'zabbix_web_saml_dir',
+  'zabbix_web_saml_installed_version',
+  'zabbix_web_saml_jit_check',
+  'zabbix_web_saml_local_users_check',
+  'zabbix_web_saml_sign_check',
+  'zabbix_web_saml_token_file',
+  'zabbix_web_saml_user_groups_check',
+  // zabbix_web の MBC SSO の割り当ての同期（tasks/mbc_pull.yml と main.yml の register）。unit の変更・timer の有無・
+  // 削除の結果で、systemd の再読み込み・timer の再起動・トークン無しで無効に戻す実行の停止を決める。
+  'zabbix_web_mbc_pull_installed',
+  'zabbix_web_mbc_pull_removed',
+  'zabbix_web_mbc_pull_timer',
+  'zabbix_web_mbc_pull_units',
   // vars/main.yml の派生値と、include_role 以外のタスクに付いた `vars:` の名前。
   // どちらもロールが自分で計算する値であり、`set_fact` は task レベル `vars:` より
   // 優先度が高いのでレシピから上書きできてしまう（`rsyslog_server_reserved_log_dirs`
@@ -1220,6 +1285,16 @@ export const BUNDLED_ROLE_INTERNAL_VARS: ReadonlySet<string> = new Set([
   'zabbix_web_listener',
   'zabbix_web_listener_before',
   'zabbix_web_listener_differs',
+  'zabbix_web_locale_package',
+  'zabbix_web_locale_supported',
+  'zabbix_web_locale_before',
+  'zabbix_web_locale_listed',
+  'zabbix_web_locale_missing',
+  'zabbix_web_locale_generated',
+  'zabbix_web_locale_after',
+  'zabbix_web_locale_registered',
+  'zabbix_web_locale_fpm_started',
+  'zabbix_web_locale_archive_mtime',
   'zabbix_web_min_patch',
   'zabbix_web_php_version',
   'zabbix_web_pkg_epoch',
@@ -1270,8 +1345,9 @@ const RESERVED_VAR_NAMES: ReadonlySet<string> = new Set([
  * stepResults[].message / 実行エラー文字列に露出する。
  */
 const ALWAYS_SECRET_VAR_NAMES: ReadonlySet<string> = new Set([
-  'sentry_admin_password', 'sentry_smtp_password',
+  'sentry_admin_password', 'sentry_smtp_password', 'sentry_oidc_client_secret',
   'zabbix_web_admin_password', 'zabbix_web_admin_previous_password',
+  'zabbix_web_api_token', 'zabbix_web_saml_sp_private_key', 'zabbix_web_mbc_pull_key',
   'ansible_ssh_pass',
   'ansible_password',
   'ansible_ssh_private_key_file',
@@ -1519,7 +1595,7 @@ function validateWindowsModuleArgs(
 
 /** 予約語・マジック変数名かどうかを判定する（`ansible_` プレフィックス or 完全一致）。 */
 function isReservedVarName(name: string): boolean {
-  return name.startsWith('ansible_') || RESERVED_VAR_NAMES.has(name)
+  return name.startsWith('_cloudfront_sync_') || name.startsWith('ansible_') || RESERVED_VAR_NAMES.has(name)
 }
 
 /** 値を再帰的に走査し、lookup/query参照が無いかを調べる。 */
@@ -2569,7 +2645,7 @@ export function validateAnsibleTasks(
     // あるので、読めるままだとレシピが自分のタスクでそれを出力でき、`no_log` は
     // 付かない（`referencesSecretVar` はテナントの秘匿変数名しか知らない）。
     for (const name of collectJinjaReferencedNames(task)) {
-      if (BUNDLED_ROLE_INTERNAL_VARS.has(name)) {
+      if (name.startsWith('_cloudfront_sync_') || BUNDLED_ROLE_INTERNAL_VARS.has(name)) {
         violations.push({
           taskIndex,
           key: name,

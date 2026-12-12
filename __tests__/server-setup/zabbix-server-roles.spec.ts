@@ -27,6 +27,121 @@ describe('Zabbix server and web roles', () => {
     expect(JSON.stringify(tasks[0])).toContain("['local', 'external']")
   })
 
+  describe('Web display locales', () => {
+    type Task = Record<string, any>
+    const opts = { mode: 'resident', targetOs: 'linux' } as const
+    const flatten = (tasks: Task[]): Task[] =>
+      tasks.flatMap((task) => [task, ...['block', 'rescue', 'always'].flatMap((key) => flatten(task[key] ?? []))])
+    const loadTasks = (): Task[] => load(readFileSync(path.join(roleDir, 'zabbix_web/tasks/main.yml'), 'utf8')) as Task[]
+    const internalNames = ['package', 'supported', 'before', 'listed', 'missing', 'generated', 'after', 'registered', 'fpm_started', 'archive_mtime']
+      .map((suffix) => `zabbix_web_locale_${suffix}`)
+
+    it('accepts a public locale list and defaults to no locale changes', () => {
+      expect(validateAnsibleTasks([{
+        'ansible.builtin.include_role': { name: 'zabbix_web' },
+        vars: { zabbix_web_locales: ['ja_JP.UTF-8', 'en_US.UTF-8'] },
+      }], opts).ok).toBe(true)
+      const defaults = load(readFileSync(path.join(roleDir, 'zabbix_web/defaults/main.yml'), 'utf8')) as Task
+      expect(defaults.zabbix_web_locales).toEqual([])
+    })
+
+    it.each(internalNames)('%s cannot be overridden, read or written by recipes', (name) => {
+      expect(validateAnsibleTasks([{ 'ansible.builtin.include_role': { name: 'zabbix_web' }, vars: { [name]: [] } }], opts).ok).toBe(false)
+      expect(validateAnsibleTasks([{ 'ansible.builtin.debug': { msg: `{{ ${name} }}` } }], opts).ok).toBe(false)
+      expect(validateAnsibleTasks([{ 'ansible.builtin.set_fact': { [name]: 'fake' } }], opts).ok).toBe(false)
+    })
+
+    it('validates locales in the first Validate task before installing the frontend, with the OS gate last', () => {
+      const tasks = loadTasks()
+      expect(tasks[0].name).toBe('zabbix_web : Validate branch and required variables')
+      expect(tasks[0].when).toBeUndefined()
+      expect(tasks.findIndex((task) => task.name.includes('Install the frontend'))).toBeGreaterThan(0)
+      const that = tasks[0]['ansible.builtin.assert'].that as string[]
+      const localeChecks = that.filter((condition) => condition.includes('zabbix_web_locales'))
+      expect(localeChecks).toHaveLength(6)
+      expect(localeChecks[0]).toContain('zabbix_web_locales is sequence')
+      expect(localeChecks[0]).toContain('zabbix_web_locales is not string')
+      expect(localeChecks[0]).toContain('zabbix_web_locales is not mapping')
+      expect(localeChecks[1]).toContain("reject('string')")
+      expect(localeChecks[2]).toContain("reject('match', '^[a-z]{2,3}_[A-Z]{2}\\.UTF-8\\Z')")
+      expect(localeChecks[3]).toContain('length <= 16')
+      expect(localeChecks[4]).toContain('unique')
+      expect(that[that.length - 1]).toBe("zabbix_web_locales | length == 0 or ansible_distribution_version == '26.04'")
+    })
+
+    it('checks the preinstalled locales package and SUPPORTED before repository installation without apt installing locales', () => {
+      const tasks = flatten(loadTasks())
+      const repoIndex = tasks.findIndex((task) => task.name.includes('Install the official repository'))
+      const packageIndex = tasks.findIndex((task) => task.register === 'zabbix_web_locale_package')
+      const supportedIndex = tasks.findIndex((task) => task.register === 'zabbix_web_locale_supported')
+      expect(packageIndex).toBeGreaterThan(0)
+      expect(supportedIndex).toBeGreaterThan(packageIndex)
+      expect(supportedIndex).toBeLessThan(repoIndex)
+      expect(tasks[packageIndex]['ansible.builtin.command'].argv).toEqual(['dpkg-query', '-W', '-f=${Status}', 'locales'])
+      expect(tasks.slice(packageIndex + 1, supportedIndex).some((task) => JSON.stringify(task['ansible.builtin.assert'] ?? '').includes('install ok installed'))).toBe(true)
+      expect(tasks[supportedIndex]['ansible.builtin.command'].argv).toEqual(['grep', '-qxF', '{{ item }} UTF-8', '/usr/share/i18n/SUPPORTED'])
+      for (const task of tasks.filter((task) => task['ansible.builtin.apt'])) {
+        expect(JSON.stringify(task['ansible.builtin.apt'])).not.toMatch(/\blocales\b/)
+      }
+    })
+
+    it('allows grep rc 0/1 and immediately asserts all locales are supported with missing names in the diagnostic', () => {
+      const prerequisites = loadTasks().find((task) => task.name === 'zabbix_web : Check locale prerequisites')
+      expect(prerequisites.when).toBe('zabbix_web_locales | length > 0')
+      const tasks = prerequisites.block as Task[]
+      const supportedIndex = tasks.findIndex((task) => task.register === 'zabbix_web_locale_supported')
+      expect(supportedIndex).toBeGreaterThanOrEqual(0)
+      const grep = tasks[supportedIndex]
+      expect(grep.loop).toBe('{{ zabbix_web_locales }}')
+      expect(grep.changed_when).toBe(false)
+      expect(grep.failed_when).toBe('zabbix_web_locale_supported.rc not in [0, 1]')
+      expect(grep.ignore_errors).toBeUndefined()
+      const check = tasks[supportedIndex + 1]
+      expect(check.when).toBeUndefined()
+      expect(check.register).toBeUndefined()
+      expect(check['ansible.builtin.assert'].that).toEqual([
+        "zabbix_web_locale_supported.results | rejectattr('rc', 'equalto', 0) | list | length == 0",
+      ])
+      expect(check['ansible.builtin.assert'].fail_msg).toBe(
+        "Locales not found in /usr/share/i18n/SUPPORTED: {{ zabbix_web_locale_supported.results | selectattr('rc', 'equalto', 1) | map(attribute='item') | join(', ') }}",
+      )
+    })
+
+    it('only generates locales with an explicit argument and verifies registration with the literal-dot grep expression', () => {
+      const tasks = flatten(loadTasks())
+      const generators = tasks.filter((task) => JSON.stringify(task['ansible.builtin.command'] ?? '').includes('locale-gen'))
+      expect(generators).toHaveLength(1)
+      expect(generators[0]['ansible.builtin.command'].argv).toEqual(['locale-gen', '{{ item }}'])
+      expect(generators[0].loop).toContain('zabbix_web_locale_missing')
+      const pattern = "^[[:space:]]*{{ item | replace('.', '[.]') }}[[:space:]]+UTF-8[[:space:]]*$"
+      for (const name of ['listed', 'registered']) {
+        const task = tasks.find((candidate) => candidate.register === `zabbix_web_locale_${name}`)
+        expect(task?.['ansible.builtin.command'].argv).toEqual(['grep', '-qE', pattern, '/etc/locale.gen'])
+      }
+    })
+
+    it('keeps the PHP-FPM locale restart inside rollback with skipped-result protection and unix timestamp normalization', () => {
+      const tasks = loadTasks()
+      const transaction = tasks.find((task) => task.rescue && flatten(task.block ?? []).some((entry) => entry.name.includes('Apply changed PHP settings')))
+      expect(transaction).toBeDefined()
+      const restart = flatten(transaction!.block).find((task) => task.name.includes('Apply changed PHP settings'))!
+      expect(restart.when).toContain('zabbix_web_locales | length > 0 and')
+      expect(restart.when).toContain("regex_replace('^@', '')")
+      expect(restart.when).toContain('<=')
+      expect(restart.when).toContain('zabbix_web_locale_archive_mtime.stdout')
+      const allTasks = flatten(tasks)
+      const generatedIndex = allTasks.findIndex((task) => task.register === 'zabbix_web_locale_generated')
+      const registeredIndex = allTasks.findIndex((task) => task.register === 'zabbix_web_locale_registered')
+      const transactionIndex = allTasks.indexOf(transaction!)
+      for (const suffix of ['fpm_started', 'archive_mtime']) {
+        const index = allTasks.findIndex((task) => task.register === `zabbix_web_locale_${suffix}`)
+        expect(index).toBeGreaterThan(generatedIndex)
+        expect(index).toBeGreaterThan(registeredIndex)
+        expect(index).toBeLessThan(transactionIndex)
+      }
+    })
+  })
+
   describe('ufw 許可元（設計書 §3.6.1）', () => {
     type Task = Record<string, any>
     const opts = { mode: 'resident', targetOs: 'linux' } as const
@@ -281,7 +396,9 @@ describe('Zabbix server and web roles', () => {
       expect(apiIdx).toBeGreaterThan(blockIdx)
       expect(apiIdx).toBeLessThan(warnIdx)
       expect(apiIdx).toBeLessThan(ufwIdx)
-      expect(tasks[apiIdx].when).toBe('zabbix_web_admin_password | length > 0 or zabbix_web_housekeeping | length > 0')
+      expect(tasks[apiIdx].when).toBe(
+        'zabbix_web_admin_password | length > 0 or zabbix_web_housekeeping | length > 0 or zabbix_web_api_token | length > 0',
+      )
       expect(flatten([tasks[blockIdx]]).some((t) => JSON.stringify(t).includes('api.yml'))).toBe(false)
     })
 
@@ -331,6 +448,174 @@ describe('Zabbix server and web roles', () => {
       // パスワードは argv・環境変数に載せない。
       expect(JSON.stringify(run)).not.toContain('admin_password')
       expect(run.environment).toBeUndefined()
+    })
+  })
+
+  describe('API トークン・SAML（ansible/ZABBIX.md「SAML（SSO）」）', () => {
+    type Task = Record<string, any>
+    const opts = { mode: 'resident', targetOs: 'linux' } as const
+    const loadTasks = (file = 'main.yml'): Task[] =>
+      load(readFileSync(path.join(roleDir, 'zabbix_web/tasks', file), 'utf8')) as Task[]
+    const flatten = (tasks: Task[]): Task[] =>
+      tasks.flatMap((t) => [t, ...['block', 'rescue', 'always'].flatMap((k) => (Array.isArray(t[k]) ? flatten(t[k]) : []))])
+    const publicNames = [
+      'zabbix_web_admin_lockdown', 'zabbix_web_admin_lockdown_delete_tokens', 'zabbix_web_api_token', 'zabbix_web_saml_allow_legacy_users',
+      'zabbix_web_saml_autologout', 'zabbix_web_saml_case_sensitive', 'zabbix_web_saml_enabled',
+      'zabbix_web_saml_idp_certificates', 'zabbix_web_saml_idp_entityid', 'zabbix_web_saml_jit',
+      'zabbix_web_saml_local_users', 'zabbix_web_saml_nameid_format', 'zabbix_web_saml_public_url',
+      'zabbix_web_saml_sign', 'zabbix_web_saml_slo_url', 'zabbix_web_saml_sp_certificate',
+      'zabbix_web_saml_sp_entityid', 'zabbix_web_saml_sp_private_key', 'zabbix_web_saml_sso_url',
+      'zabbix_web_saml_user_groups', 'zabbix_web_saml_username_attribute',
+    ]
+    const internalNames = [
+      'zabbix_web_saml_autologout_seconds', 'zabbix_web_saml_certificates_check', 'zabbix_web_saml_installed_version',
+      'zabbix_web_saml_jit_check', 'zabbix_web_saml_local_users_check', 'zabbix_web_saml_sign_check',
+      'zabbix_web_saml_dir', 'zabbix_web_saml_token_file', 'zabbix_web_saml_user_groups_check',
+    ]
+
+    it('公開変数は defaults と一致し、既定は無効・空で、レシピの include_role で渡せる', () => {
+      const text = readFileSync(path.join(roleDir, 'zabbix_web/defaults/main.yml'), 'utf8')
+      const d = load(text) as Record<string, unknown>
+      const names = Object.keys(d).filter((k) => /^zabbix_web_(saml_|api_token|admin_lockdown)/.test(k))
+      expect(names.sort()).toEqual([...publicNames].sort())
+      for (const name of publicNames) expect(INCLUDE_ROLE_ALLOWED_VARS.zabbix_web.has(name)).toBe(true)
+      expect(d.zabbix_web_saml_enabled).toBe(false)
+      expect(d.zabbix_web_api_token).toBe('')
+      expect(d.zabbix_web_admin_lockdown).toBe(false)
+      expect(d.zabbix_web_admin_lockdown_delete_tokens).toBe(false)
+      expect(d.zabbix_web_saml_allow_legacy_users).toBe(false)
+      expect(d.zabbix_web_saml_nameid_format).toBe('urn:oasis:names:tc:SAML:2.0:nameid-format:persistent')
+      expect(d.zabbix_web_saml_sign).toEqual({ messages: true, assertions: true, authn_requests: false, logout_requests: false, logout_responses: false })
+      expect(d.zabbix_web_saml_jit).toEqual({ enabled: false })
+      expect(d.zabbix_web_saml_local_users).toEqual({ mode: '', targets: [], expected_sha256: '', transfer_maps_dashboards: false })
+      expect(d.zabbix_web_saml_user_groups).toEqual([])
+      // 公開リポジトリ: 例の URL は example.com だけを使う。
+      for (const host of text.match(/https:\/\/[A-Za-z0-9.-]+/g) ?? []) expect(host).toMatch(/\.example\.com$/)
+      const result = validateAnsibleTasks(
+        [{
+          'ansible.builtin.include_role': { name: 'zabbix_web' },
+          vars: {
+            zabbix_web_db_password: '{{ ZABBIX_DB_PASSWORD }}',
+            zabbix_web_api_token: '{{ ZABBIX_API_TOKEN }}',
+            zabbix_web_saml_enabled: true,
+            zabbix_web_saml_public_url: 'https://zabbix.example.com/',
+            zabbix_web_saml_jit: { enabled: true, deprovisioned_group: 'SAML deprovisioned', groups: [{ saml_group: 'viewer', role: 'User role', user_groups: ['Viewers'] }] },
+            zabbix_web_saml_user_groups: [{ name: 'Viewers', permission: 'read', hostgroups: 'all' }],
+          },
+        }],
+        opts,
+      )
+      expect(result.ok).toBe(true)
+    })
+
+    it('API トークンと SP の秘密鍵の変数名は常に秘匿扱いで、参照したレシピのタスクに no_log が付く', () => {
+      for (const name of ['zabbix_web_api_token', 'zabbix_web_saml_sp_private_key']) {
+        const result = validate(dump([{ 'ansible.builtin.debug': { msg: `{{ ${name} }}` } }]), opts)
+        expect(result.ok).toBe(true)
+        expect((result.normalizedTasks?.[0] as Task).no_log).toBe(true)
+      }
+    })
+
+    it.each(internalNames)('%s はレシピから上書き・参照・書き込みできない', (name) => {
+      expect(validateAnsibleTasks([{ 'ansible.builtin.include_role': { name: 'zabbix_web' }, vars: { [name]: 'ok' } }], opts).ok).toBe(false)
+      expect(validateAnsibleTasks([{ 'ansible.builtin.debug': { msg: `{{ ${name} }}` } }], opts).ok).toBe(false)
+      expect(validateAnsibleTasks([{ 'ansible.builtin.set_fact': { [name]: 'ok' } }], opts).ok).toBe(false)
+      expect(validateAnsibleTasks([{ 'ansible.builtin.command': 'true', register: name }], opts).ok).toBe(false)
+    })
+
+    it('ロール内で実際に使う SAML の内部名がテストの一覧と一致する', () => {
+      const names = new Set<string>()
+      for (const file of ['main.yml', 'api.yml']) {
+        for (const t of flatten(loadTasks(file))) {
+          if (typeof t.register === 'string' && /^zabbix_web_saml_/.test(t.register)) names.add(t.register)
+          for (const k of Object.keys(t.vars ?? {})) if (/^zabbix_web_saml_/.test(k)) names.add(k)
+        }
+      }
+      expect([...names].sort()).toEqual([...internalNames].sort())
+    })
+
+    it('SAML の検査は先頭の Validate assert にあり、SAML の値の条件は zabbix_web_saml_enabled で短絡する', () => {
+      const first = loadTasks()[0]
+      const args = first['ansible.builtin.assert'] as { that: string[]; fail_msg: string }
+      const always = [
+        'zabbix_web_saml_enabled is boolean',
+        'zabbix_web_saml_local_users is mapping',
+        "zabbix_web_saml_local_users.mode | default('') == '' or zabbix_web_saml_enabled",
+        'not zabbix_web_admin_lockdown or (zabbix_web_api_token | length > 0 and zabbix_web_saml_enabled)',
+        // The MBC PULL sync requires SAML with JIT (its own switch short-circuits it).
+        "not zabbix_web_mbc_pull.enabled | default(false) or (zabbix_web_saml_enabled and zabbix_web_saml_jit.enabled | default(false) is true)",
+      ]
+      const samlConditions = args.that.filter((c) => c.includes('zabbix_web_saml_') && !always.includes(c))
+      expect(samlConditions.length).toBeGreaterThan(15)
+      for (const cond of samlConditions) expect(cond.startsWith('not zabbix_web_saml_enabled or')).toBe(true)
+      expect(args.that).toContain("not zabbix_web_saml_enabled or zabbix_web_version in ['7.0', '8.0']")
+      expect(args.fail_msg).not.toContain('{{')
+    })
+
+    it('ヘルパーへの入力に API トークンを含め、bootstrap の後は失敗で止まり、SP の秘密鍵は渡さない', () => {
+      const api = loadTasks('api.yml')
+      const block = api.find((t) => Array.isArray(t.block)) as Task
+      const write = block.block.find((t: Task) => t['ansible.builtin.copy']?.dest === '{{ zabbix_web_api_credentials.path }}')
+      expect(write['ansible.builtin.copy'].content).toContain('zabbix_web_api_token')
+      expect(write['ansible.builtin.copy'].content).not.toContain('zabbix_web_saml_sp_private_key')
+      const stop = block.block.find((t: Task) => /Stop after the service user bootstrap/.test(t.name))
+      expect(stop['ansible.builtin.fail']).toBeDefined()
+      expect(String(stop['ansible.builtin.fail'].msg)).not.toContain('{{')
+      const run = block.block.find((t: Task) => t.register === 'zabbix_web_api_result')
+      expect(JSON.stringify(run)).not.toContain('api_token')
+      const dir = api.find((t) => /private state directory/.test(t.name ?? '')) as Task
+      expect(dir['ansible.builtin.file']).toMatchObject({ path: '/var/lib/ai-support-zabbix', owner: 'root', group: 'root', mode: '0700' })
+    })
+  })
+
+  describe('MBC SSO の割り当ての同期（ansible/ZABBIX.md「MBC SSO の割り当ての同期（PULL）」）', () => {
+    type Task = Record<string, any>
+    const opts = { mode: 'resident', targetOs: 'linux' } as const
+    const loadTasks = (file = 'main.yml'): Task[] =>
+      load(readFileSync(path.join(roleDir, 'zabbix_web/tasks', file), 'utf8')) as Task[]
+    const flatten = (tasks: Task[]): Task[] =>
+      tasks.flatMap((t) => [t, ...['block', 'rescue', 'always'].flatMap((k) => (Array.isArray(t[k]) ? flatten(t[k]) : []))])
+    const internalNames = ['zabbix_web_mbc_pull_installed', 'zabbix_web_mbc_pull_removed', 'zabbix_web_mbc_pull_timer', 'zabbix_web_mbc_pull_units']
+
+    it('公開変数は既定で無効・空で、レシピの include_role で渡せ、鍵は常に秘匿扱い', () => {
+      const d = load(readFileSync(path.join(roleDir, 'zabbix_web/defaults/main.yml'), 'utf8')) as Record<string, unknown>
+      expect(d.zabbix_web_mbc_pull).toEqual({ enabled: false, url: '', application_id: '', interval: 300, scim_port: 18080 })
+      expect(d.zabbix_web_mbc_pull_key).toBe('')
+      for (const name of ['zabbix_web_mbc_pull', 'zabbix_web_mbc_pull_key']) expect(INCLUDE_ROLE_ALLOWED_VARS.zabbix_web.has(name)).toBe(true)
+      const result = validate(dump([{ 'ansible.builtin.debug': { msg: '{{ zabbix_web_mbc_pull_key }}' } }]), opts)
+      expect(result.ok).toBe(true)
+      expect((result.normalizedTasks?.[0] as Task).no_log).toBe(true)
+    })
+
+    it.each(internalNames)('%s はレシピから上書き・参照・書き込みできない', (name) => {
+      expect(validateAnsibleTasks([{ 'ansible.builtin.include_role': { name: 'zabbix_web' }, vars: { [name]: 'ok' } }], opts).ok).toBe(false)
+      expect(validateAnsibleTasks([{ 'ansible.builtin.debug': { msg: `{{ ${name} }}` } }], opts).ok).toBe(false)
+      expect(validateAnsibleTasks([{ 'ansible.builtin.command': 'true', register: name }], opts).ok).toBe(false)
+    })
+
+    it('ロール内の register は一覧と一致し、include は api.yml の後で条件なし', () => {
+      const names = flatten([...loadTasks('mbc_pull.yml'), ...loadTasks()]).map((t) => t.register)
+        .filter((r) => typeof r === 'string' && r.startsWith('zabbix_web_mbc_pull_'))
+      expect([...new Set(names)].sort()).toEqual([...internalNames].sort())
+      const tasks = loadTasks()
+      const apiIdx = tasks.findIndex((t) => t['ansible.builtin.include_tasks'] === 'api.yml')
+      const pullIdx = tasks.findIndex((t) => t['ansible.builtin.include_tasks'] === 'mbc_pull.yml')
+      expect(pullIdx).toBeGreaterThan(apiIdx)
+      expect(tasks[pullIdx].when).toBeUndefined()
+    })
+
+    it('鍵とトークンは root 0600 のファイルにだけ書き（copy の content は伏字化される）、unit の引数・環境変数に載せない', () => {
+      const tasks = flatten(loadTasks('mbc_pull.yml'))
+      const credentials = tasks.find((t) => t['ansible.builtin.copy']?.dest === '/var/lib/ai-support-zabbix/mbc-pull.credentials') as Task
+      expect(credentials['ansible.builtin.copy']).toMatchObject({ owner: 'root', group: 'root', mode: '0600' })
+      expect(credentials.no_log).toBeUndefined()
+      expect(credentials.diff).toBe(false)
+      expect(credentials['ansible.builtin.copy'].content).toContain('zabbix_web_mbc_pull_key')
+      for (const t of tasks.filter((x) => x !== credentials && !Array.isArray(x.block))) expect(JSON.stringify(t)).not.toMatch(/mbc_pull_key|api_token/)
+      const unit = readFileSync(path.join(roleDir, 'zabbix_web/templates/mbc-pull.service.j2'), 'utf8')
+      expect(unit).not.toMatch(/\{\{|^Restart=/m)
+      const timer = readFileSync(path.join(roleDir, 'zabbix_web/templates/mbc-pull.timer.j2'), 'utf8')
+      expect(timer).toContain('RandomizedDelaySec=60')
     })
   })
 

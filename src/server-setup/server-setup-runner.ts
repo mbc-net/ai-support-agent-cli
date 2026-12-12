@@ -1,5 +1,6 @@
-import { createHash } from 'crypto'
-import { ZABBIX_AGENT_RECIPE_BODY_SHA256, ZABBIX_AGENT_RECIPE_VARIABLES } from './zabbix-agent-recipe'
+import { createHash, randomUUID } from 'crypto'
+import { confirmedTargetPreflightFailure, readPreflightProof } from './runtime-preflight'
+import { ZABBIX_AGENT_RECIPE_BODY_SHA256S, ZABBIX_AGENT_RECIPE_VARIABLES } from './zabbix-agent-recipe'
 /**
  * Runner for the `server_setup_exec` command (git-artifact-platform model).
  *
@@ -39,7 +40,12 @@ import {
   ONESHOT_ENV_VARS,
 } from '../constants'
 import { logger } from '../logger'
-import { inspectSentryTasks } from './sentry-policy'
+import {
+  inspectSentryTasks,
+  isSentryLongOperation,
+  SENTRY_LONG_OPERATION_TIMEOUT_MS,
+  SENTRY_MUTATING_OPERATIONS,
+} from './sentry-policy'
 import {
   buildInventory,
   normalizePrivateKeyMaterial,
@@ -114,6 +120,8 @@ const ANSIBLE_TIMEOUT_MS = 30 * 60 * 1000
  * migration) or `win_updates` (Windows Update plus reboots). Kept inside the
  * api's two-hour stale-execution / command-assignment thresholds — see
  * admin-docs `server-setup-windows-openssh.md` §5.5 before changing it.
+ * Sentry `upgrade` / `restore` use {@link SENTRY_LONG_OPERATION_TIMEOUT_MS}
+ * instead; the api extends its thresholds for exactly those executions.
  */
 const ANSIBLE_LONG_RUNNING_TIMEOUT_MS = 100 * 60 * 1000
 
@@ -396,6 +404,13 @@ function collectIncludedRoleNames(tasks: readonly unknown[], into: Set<string> =
  * `win_updates`.
  */
 export function resolveAnsibleTimeoutMs(tasks: readonly unknown[]): number {
+  let sentryOperation: string | undefined
+  try {
+    sentryOperation = inspectSentryTasks(tasks as Record<string, unknown>[])?.operation
+  } catch {
+    // Malformed or rejected input is refused elsewhere; it never earns the extended cap.
+  }
+  if (isSentryLongOperation(sentryOperation)) return SENTRY_LONG_OPERATION_TIMEOUT_MS
   for (const role of collectIncludedRoleNames(tasks)) {
     if (LONG_RUNNING_ROLES.has(role)) return ANSIBLE_LONG_RUNNING_TIMEOUT_MS
   }
@@ -417,6 +432,12 @@ export { redactSecretValues }
  * @returns a user-facing reason, or `null` when there is no collision.
  */
 export function findReservedVariableCollision(variables: Record<string, string>): string | null {
+  // Extra-vars outrank task vars, register and set_fact. Check the whole private
+  // namespace so newly introduced internal names cannot become an injection path.
+  const cloudfrontInternal = Object.keys(variables).find(name => name.toLowerCase().startsWith('_cloudfront_sync_'))
+  if (cloudfrontInternal) {
+    return `Project variable name '${cloudfrontInternal}' is reserved for CloudFront synchronization internals. Rename this project variable and retry.`
+  }
   if (Object.prototype.hasOwnProperty.call(variables, SUDO_PROBE_REGISTER_VAR)) {
     return `Project variable name '${SUDO_PROBE_REGISTER_VAR}' is reserved for server setup's internal `
       + 'passwordless-sudo precheck and cannot be used. Rename this project variable and retry.'
@@ -749,6 +770,7 @@ export function cleanupStaleServerSetupDirs(
  * "never leave a private-key temp dir behind on a resolution failure" behavior.
  */
 export interface ExecuteServerSetupAnsibleInput {
+  remediation?: { operationId: string; readPreflight: () => Promise<unknown> }
   /** Used only in log lines to correlate this run; carries no control flow. */
   executionId: string
   /** The recipe body: a top-level YAML list of Ansible tasks (already guard-validated by the caller). */
@@ -843,7 +865,12 @@ export async function executeServerSetupAnsible(
 ): Promise<CommandResult> {
   const { executionId, body, mode, targetOs, credential, tenantCode, sshHostId, commandId, client, onProgress, onAwaitingSelfRestart } = input
 
-  const approvedZabbixRecipe = createHash('sha256').update(body).digest('hex') === ZABBIX_AGENT_RECIPE_BODY_SHA256
+  // Authoritative check at the shared core as well as the API/local wrappers:
+  // direct callers must never reach temp files or Ansible with internal extras.
+  const reservedError = findReservedVariableCollision(input.variables)
+  if (reservedError) return errorResult(reservedError)
+
+  const approvedZabbixRecipe = ZABBIX_AGENT_RECIPE_BODY_SHA256S.includes(createHash('sha256').update(body).digest('hex'))
   let { variables, secretNames } = input
   if (approvedZabbixRecipe) {
     // Without a configuration binding the API sends every ANSIBLE# variable of the project,
@@ -1045,7 +1072,6 @@ export async function executeServerSetupAnsible(
       )
 
       const playbookPath = path.join(tmpDir, 'generated-playbook.yml')
-      writeFileSync(playbookPath, generatePlaybook(guardResult.normalizedTasks, targetOs))
 
       // Verbosity and diff are ini settings as much as they are env vars, and
       // ansible picks up an ansible.cfg from ANSIBLE_CONFIG, the cwd, the home
@@ -1139,9 +1165,23 @@ export async function executeServerSetupAnsible(
         `[server-setup] Running ansible-playbook: executionId=${executionId} mode=${mode} targetOs=${targetOs} tasks=${guardResult.normalizedTasks.length}`,
       )
       let runOutcome: AnsibleRunResult
+      const preflightTag = input.remediation ? 'aisa_preflight_' + randomUUID().replace(/-/g, '') : undefined
       try {
+        let preflight
+        if (input.remediation) {
+          try {
+            preflight = readPreflightProof(await input.remediation.readPreflight())
+          } catch (error) {
+            return errorResult(`Runtime preflight held before Ansible: ${getErrorMessage(error)}`, {
+              serverSetupPreflightAborted: { phase: 'before-ansible', operationId: input.remediation.operationId, executionId, sshHostId },
+            })
+          }
+        }
+        writeFileSync(playbookPath, generatePlaybook(guardResult.normalizedTasks, targetOs, preflight, preflightTag))
         runOutcome = await runAnsiblePlaybook(args, {
         ...process.env,
+        AI_SUPPORT_AGENT_PREFLIGHT_TAG: preflightTag,
+        ...(preflight ? {ANSIBLE_SKIP_TAGS: '', ANSIBLE_RUN_TAGS: 'all', ANSIBLE_STEP: 'false'} : {}),
         // Ansible's `environment:` keyword is not a secret-safe channel: at -vvv
         // the connection plugin prints the EXEC line with every environment
         // value in cleartext, and `no_log: true` does not suppress it (verified
@@ -1191,8 +1231,12 @@ export async function executeServerSetupAnsible(
       const { code, stdout: rawStdout, stderr: rawStderr, timedOut, cancelled, spawnError } = runOutcome
       // Error callbacks (including failed kills) may run before close.
       localProcessClosed = runOutcome.processClosed && spawnError === null
+      const preflightAborted = input.remediation && preflightTag && localProcessClosed && code === 2 &&
+        !timedOut && !cancelled && confirmedTargetPreflightFailure(rawStdout, preflightTag, credential.hostname)
+        ? { phase: 'target-task', operationId: input.remediation.operationId, executionId, sshHostId }
+        : undefined
 
-      if (sentry) {
+      if (sentry && !preflightAborted) {
         const probePath = path.join(tmpDir, 'sentry-result.yml')
         const operation = cancelled || timedOut ? ['stop', executionId] : ['status']
         writeFileSync(probePath, dump([{hosts: 'all', become: true, gather_facts: false, tasks: [{
@@ -1205,6 +1249,7 @@ export async function executeServerSetupAnsible(
             ...process.env, ANSIBLE_CONFIG: ansibleCfgPath, ANSIBLE_STDOUT_CALLBACK: 'json',
             ANSIBLE_CALLBACK_PLUGINS: callbackPluginsPath, ANSIBLE_VERBOSITY: undefined,
             ANSIBLE_DEBUG: undefined, ANSIBLE_DIFF_ALWAYS: undefined, AI_SUPPORT_AGENT_PROGRESS_FILE: undefined,
+            AI_SUPPORT_AGENT_PREFLIGHT_TAG: undefined,
           }, undefined, 7 * 60 * 1000, undefined, controller)
           if (probe.processClosed && probe.code === 0 && !probe.timedOut && !probe.cancelled && !probe.spawnError) {
             const parsed = JSON.parse(probe.stdout)
@@ -1217,11 +1262,11 @@ export async function executeServerSetupAnsible(
                   typeof value.run_id === 'string' && value.run_id.length > 0 &&
                   sentryCompanionsSynchronous &&
                   (!hasSentryCompanions || (code === 0 && !cancelled && !timedOut && !spawnError)) &&
-                  (value.run_id === executionId || (sentry.operation !== 'install' && code === 0 && !cancelled && !timedOut && !spawnError))) {
+                  (value.run_id === executionId || (!SENTRY_MUTATING_OPERATIONS.includes(sentry.operation) && code === 0 && !cancelled && !timedOut && !spawnError))) {
                 completion = {executionId, evidence: {kind: 'sentry-settled', sshHostId: input.sshHostId,
                   runId: value.run_id, settled: true, active: false}}
               }
-              if (value.run_id === executionId || sentry.operation !== 'install' || value.phase === 'absent') {
+              if (value.run_id === executionId || !SENTRY_MUTATING_OPERATIONS.includes(sentry.operation) || value.phase === 'absent') {
                 sentryReport = {settled: value.settled === true && !value.active,
                   stopState: !value.active && value.stop_state === 'confirmed' ? 'confirmed' : undefined,
                   publicationState: ['pending', 'verified'].includes(value.publication) ? value.publication : undefined,
@@ -1272,7 +1317,7 @@ export async function executeServerSetupAnsible(
         logger.error(`[server-setup] ansible-playbook exited with code ${code}`)
         return errorResult(
           `ansible-playbook exited with code ${code}${detail ? `: ${detail}` : ''}${failedDetail}`,
-          { stepResults: taskResults },
+          { stepResults: taskResults, ...(preflightAborted ? {serverSetupPreflightAborted: preflightAborted} : {}) },
         )
       }
 
@@ -1356,6 +1401,8 @@ export async function runServerSetup(
   if (typeof validated === 'string') {
     return errorResult(validated)
   }
+  if (payload.remediation !== undefined && (payload.remediation?.preflightVersion !== 1 || targetOs !== 'linux'))
+    return errorResult('Managed Server Setup requires an approved Linux runtime preflight')
 
   // The SSH credential and the project (`ANSIBLE#`) variables come from two
   // independent API calls, so fetch them concurrently rather than paying
@@ -1400,6 +1447,8 @@ export async function runServerSetup(
   // code + SSH host id passed below), before the temp dir is created, so a
   // resolution failure never leaves a private-key-holding temp dir behind.
   return executeServerSetupAnsible({
+    ...(payload.remediation ? { remediation: {operationId: payload.remediation.operationId,
+      readPreflight: () => ctx.client.getRemediationPreflight(ctx.commandId, ctx.agentId ?? '')} } : {}),
     executionId: validated.executionId,
     body: validated.body,
     mode,

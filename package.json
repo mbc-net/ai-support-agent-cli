@@ -33,6 +33,7 @@
     "!ansible/DEVELOPING.md",
     "!ansible/requirements.yml",
     "!ansible/callback_plugins/tests/**",
+    "!ansible/roles/cloudfront_sync/files/tests/**",
     "!ansible/tests/**",
     "!ansible/**/__pycache__/**",
     "!ansible/**/*.pyc",
@@ -40,7 +41,8 @@
     "scripts/install-zabbix-controller.sh",
     "LICENSE",
     "README.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "!ansible/ssh-policy/tests/**"
   ],
   "scripts": {
     "dev": "node --env-file-if-exists=.env --require ts-node/register src/index.ts",
@@ -55,7 +57,8 @@
     "ansible:lint": "yamllint -c ansible/.yamllint ansible/roles ansible/molecule && ansible-lint --offline -c ansible/.ansible-lint ansible/roles",
     "ansible:syntax": "ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook --syntax-check -i localhost, ansible/molecule/default/converge.yml",
     "ansible:molecule": "cd ansible && for d in molecule/*/; do s=$(basename \"$d\"); [ -f \"$d/molecule.yml\" ] || continue; echo \"--- molecule test -s $s\" && molecule test -s \"$s\" || exit 1; done",
-    "ansible:molecule:os_init": "cd ansible && molecule test -s os_init"
+    "ansible:molecule:os_init": "cd ansible && molecule test -s os_init",
+    "test:ssh-policy": "python3 -m unittest discover -s ansible/ssh-policy/tests -p test_policy.py -v"
   },
   "dependencies": {
     "@aws-crypto/sha256-js": "^5.2.0",
@@ -78,10 +81,10 @@
     "axios": "^1.13.0",
     "commander": "^14.0.0",
     "js-yaml": "^4.3.0",
+    "minimatch": "^11.0.9",
     "mysql2": "^3.18.2",
     "open": "^11.0.0",
     "pg": "^8.19.0",
-    "picomatch": "^4.0.5",
     "socks": "^2.8.9",
     "ssh2": "^1.17.0",
     "ws": "^8.19.0"
@@ -97,7 +100,6 @@
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^22.0.0",
     "@types/pg": "^8.18.0",
-    "@types/picomatch": "^4.0.3",
     "@types/ssh2": "^1.15.5",
     "@types/ws": "^8.18.1",
     "aws-sdk-client-mock": "^4.1.0",
