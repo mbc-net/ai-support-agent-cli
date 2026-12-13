@@ -38,6 +38,13 @@ describe('ecs_launch dispatch', () => {
     expect(result).toEqual({ success: true, data: { taskArn: 'arn:task' } })
   })
 
+  it('passes the recorded command ID for an authorized remediation launch', async () => {
+    mockEcsLaunch.mockResolvedValue({ success: true })
+    const payload = { taskDefinitionArn: 'arn:td', clusterArn: 'arn:cluster' }
+    await executeCommand('ecs_launch', payload, { commandId: 'operation-1' })
+    expect(mockEcsLaunch).toHaveBeenCalledWith(payload, 'operation-1')
+  })
+
   it('propagates a failed launch result', async () => {
     mockEcsLaunch.mockResolvedValue({ success: false, error: 'RunTask failed', data: { failures: [] } })
 

@@ -2,10 +2,14 @@
 - name: "sentry : Validate operation and trusted execution context"
   ansible.builtin.assert:
     that:
-      - sentry_operation in ['install', 'verify', 'diagnose', 'stop']
+      - sentry_operation in ['install', 'upgrade', 'restore', 'verify', 'diagnose', 'stop']
       - sentry_execution_id is defined
       - sentry_execution_id is match('^[A-Za-z0-9-]{1,80}\Z')
-    fail_msg: Run Sentry through server setup with a valid execution ID; operation must be install, verify, diagnose or stop.
+      - sentry_operation != 'upgrade' or sentry_target_version is match('^[0-9]+[.][0-9]+[.][0-9]+\Z')
+      - sentry_operation != 'restore' or sentry_restore_backup is match('^[A-Za-z0-9-]{1,80}\Z')
+    fail_msg: >-
+      Run Sentry through server setup with a valid execution ID; operation must be install, upgrade, restore,
+      verify, diagnose or stop. upgrade needs sentry_target_version and restore needs sentry_restore_backup.
 
 - name: "sentry : Install supervisor prerequisites"
   ansible.builtin.apt:
@@ -13,7 +17,7 @@
     state: present
     update_cache: true
     cache_valid_time: 3600
-  when: sentry_operation == 'install'
+  when: sentry_operation in ['install', 'upgrade', 'restore']
 
 - name: "sentry : Create protected supervisor directories"
   ansible.builtin.file:
@@ -26,7 +30,7 @@
     - /var/lib/ai-support-sentry
     - /usr/local/lib/ai-support-sentry
     - /usr/local/lib/ai-support-sentry/bin
-  when: sentry_operation == 'install'
+  when: sentry_operation in ['install', 'upgrade', 'restore']
 
 - name: "sentry : Install trusted supervisor"
   ansible.builtin.copy:
@@ -35,7 +39,7 @@
     owner: root
     group: root
     mode: '0700'
-  when: sentry_operation == 'install'
+  when: sentry_operation in ['install', 'upgrade', 'restore']
 
 - name: "sentry : Install Docker execution attribution wrapper"
   ansible.builtin.copy:
@@ -46,7 +50,7 @@
     owner: root
     group: root
     mode: '0700'
-  when: sentry_operation == 'install'
+  when: sentry_operation in ['install', 'upgrade', 'restore']
 
 - name: "sentry : Install standalone Compose execution attribution wrapper"
   ansible.builtin.copy:
@@ -57,7 +61,7 @@
     owner: root
     group: root
     mode: '0700'
-  when: sentry_operation == 'install'
+  when: sentry_operation in ['install', 'upgrade', 'restore']
 
 - name: "sentry : Write protected installation input"
   ansible.builtin.copy:
@@ -67,38 +71,55 @@
       'retention_days': sentry_retention_days, 'acme_email': sentry_acme_email,
       'smtp_host': sentry_smtp_host, 'smtp_port': sentry_smtp_port,
       'smtp_user': sentry_smtp_user, 'smtp_password': sentry_smtp_password,
-      'smtp_tls': sentry_smtp_tls, 'mail_from': sentry_mail_from} | to_json }}
+      'smtp_tls': sentry_smtp_tls, 'mail_from': sentry_mail_from, 'target_version': sentry_target_version,
+      'oidc_enabled': sentry_oidc_enabled | bool, 'oidc_client_id': sentry_oidc_client_id,
+      'oidc_client_secret': sentry_oidc_client_secret,
+      'oidc_authorization_endpoint': sentry_oidc_authorization_endpoint,
+      'oidc_token_endpoint': sentry_oidc_token_endpoint, 'oidc_userinfo_endpoint': sentry_oidc_userinfo_endpoint,
+      'oidc_issuer': sentry_oidc_issuer, 'oidc_scope': sentry_oidc_scope} | to_json }}
     dest: /var/lib/ai-support-sentry/config.json
     owner: root
     group: root
     mode: '0600'
   diff: false
-  when: sentry_operation == 'install'
+  when: sentry_operation in ['install', 'upgrade']
 
-- name: "sentry : Start bounded installation"
+- name: "sentry : Start bounded installation, upgrade or restore"
   ansible.builtin.command:
-    argv: [/usr/bin/python3, /usr/local/lib/ai-support-sentry/sentry_setup.py, start, "{{ sentry_execution_id }}"]
+    argv: >-
+      {{ ['/usr/bin/python3', '/usr/local/lib/ai-support-sentry/sentry_setup.py', 'start', sentry_execution_id,
+      sentry_operation] + ([sentry_restore_backup] if sentry_operation == 'restore' else []) }}
   changed_when: true
-  when: sentry_operation == 'install'
+  when: sentry_operation in ['install', 'upgrade', 'restore']
 
-- name: "sentry : Wait for installation completion"
+# 790 x 5 s covers the 60 min install unit; 1560 x 5 s covers the 120 min upgrade/restore unit.
+- name: "sentry : Wait for supervised operation completion"
   ansible.builtin.command:
     argv: [/usr/bin/python3, /usr/local/lib/ai-support-sentry/sentry_setup.py, status]
   register: sentry_poll
   changed_when: false
   until: not (sentry_poll.stdout | from_json).active
-  retries: 790
+  retries: "{{ 790 if sentry_operation == 'install' else 1560 }}"
   delay: 5
-  when: sentry_operation == 'install'
+  when: sentry_operation in ['install', 'upgrade', 'restore']
 
-- name: "sentry : Require successful installation of this execution"
+- name: "sentry : Require successful completion of this execution"
   ansible.builtin.assert:
     that:
       - (sentry_poll.stdout | from_json).run_id == sentry_execution_id
+      - (sentry_poll.stdout | from_json).completed_run | default('') == sentry_execution_id
       - (sentry_poll.stdout | from_json).phase == 'complete'
       - (sentry_poll.stdout | from_json).settled | bool
-    fail_msg: Sentry installation did not complete. Run the diagnose recipe; interrupted migrations require manual recovery.
-  when: sentry_operation == 'install'
+      - (sentry_poll.stdout | from_json).error_code is not defined
+      - sentry_operation != 'upgrade' or (sentry_poll.stdout | from_json).version == sentry_target_version
+    fail_msg: >-
+      Sentry {{ sentry_operation }} did not complete
+      (phase {{ (sentry_poll.stdout | from_json).phase | default('unknown') }},
+      error {{ (sentry_poll.stdout | from_json).error_code | default('none') }}).
+      Run the diagnose recipe. An interrupted upgrade is restored from its pre-upgrade backup
+      (backup {{ (sentry_poll.stdout | from_json).backup_id | default('none') }});
+      migrations are never retried automatically.
+  when: sentry_operation in ['install', 'upgrade', 'restore']
 
 - name: "sentry : Run verification or recovery without reinstalling"
   ansible.builtin.command:
@@ -112,4 +133,4 @@
         else (0 if sys.argv[1] in ('diagnose','stop') else 1))
       - "{{ sentry_operation }}"
   changed_when: sentry_operation in ['stop', 'verify']
-  when: sentry_operation != 'install'
+  when: sentry_operation not in ['install', 'upgrade', 'restore']

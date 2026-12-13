@@ -15,10 +15,15 @@ spec.loader.exec_module(sentry)
 
 class SentrySetupTest(unittest.TestCase):
     def config(self, **values):
-        return dict(profile='errors-only', domain='sentry.example.com', proxy_mode='external',
-                    admin_email='admin@example.com', admin_password='a password with $() and "quotes"',
-                    retention_days=30, acme_email='', smtp_host='', smtp_port=587,
-                    smtp_user='', smtp_password='', smtp_tls=True, mail_from='', **values)
+        config = dict(profile='errors-only', domain='sentry.example.com', proxy_mode='external',
+                      admin_email='admin@example.com', admin_password='a password with $() and "quotes"',
+                      retention_days=30, acme_email='', smtp_host='', smtp_port=587,
+                      smtp_user='', smtp_password='', smtp_tls=True, mail_from='', target_version='',
+                      oidc_enabled=False, oidc_client_id='', oidc_client_secret='', oidc_authorization_endpoint='',
+                      oidc_token_endpoint='', oidc_userinfo_endpoint='', oidc_issuer='',
+                      oidc_scope='openid email profile')
+        config.update(values)
+        return config
 
     def test_invalid_config_fails_before_side_effects(self):
         for field, value in [('domain', 'example.com\nlocalhost'), ('profile', 'latest'),
@@ -198,11 +203,15 @@ class SentrySetupTest(unittest.TestCase):
             sentry.check_resume(state, self.config())
 
     def test_profile_and_version_changes_are_rejected(self):
-        for key, value in [('profile', 'feature-complete'), ('commit', 'old')]:
+        for key, value, message in [('profile', 'feature-complete', 'profile change'),
+                                    ('commit', 'old', 'Unsupported Sentry version')]:
             state = {'phase': 'complete', 'commit': sentry.COMMIT, 'profile': 'errors-only'}
             state[key] = value
-            with self.assertRaisesRegex(ValueError, 'change'):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, message):
                 sentry.check_resume(state, self.config())
+        state = {'phase': 'complete', 'commit': sentry.CATALOG[0]['commit'], 'profile': 'errors-only'}
+        with self.assertRaisesRegex(ValueError, 'sentry_operation upgrade'):
+            sentry.check_resume(state, self.config(target_version=sentry.VERSION))
 
     def test_docker_shim_tags_both_direct_and_compose_run(self):
         label = 'ai.support.sentry.run=exec-1'

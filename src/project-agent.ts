@@ -42,10 +42,11 @@ import {
 } from './constants'
 import { calculateBackoff } from './retry-strategy'
 import { getConfigDir } from './config-manager'
+import { READONLY_DIAGNOSTIC_CAPABILITY } from './commands/readonly-diagnostic-catalog'
 import { detectEcsLauncherCapability } from './ecs/launcher-capability'
 import { t } from './i18n'
 import { logger } from './logger'
-import { SENTRY_CAPABILITY } from './server-setup/sentry-policy'
+import { SENTRY_CAPABILITY, SENTRY_UPGRADE_CAPABILITY } from './server-setup/sentry-policy'
 import { exitIfDockerUpdateRestart } from './docker-update-exit'
 import { initProjectDir } from './project-dir'
 import { getLocalIpAddress } from './system-info'
@@ -1079,10 +1080,16 @@ export class ProjectAgent {
         // recipe to any agent that does not advertise this capability.
         SERVER_SETUP_CUSTOM_TASKS_CAPABILITY,
         SENTRY_CAPABILITY,
+        // Version catalog upgrades, pre-upgrade backups and explicit restore.
+        SENTRY_UPGRADE_CAPABILITY,
         'ssh_source_ip_sync_v1',
         // Can run server-setup recipes against Windows hosts over OpenSSH; the
         // api requires this before dispatching a Windows run.
         SERVER_SETUP_WINDOWS_OPENSSH_CAPABILITY,
+        // Can run the alarm AI check's catalog-only read-only diagnostics
+        // (`readonly_diagnostic`); the api dispatches them only to replicas
+        // that advertise this capability.
+        READONLY_DIAGNOSTIC_CAPABILITY,
         ...(ecsLauncher ? ['ecs_launch'] : []),
       ],
       availableChatModes: this.configSyncState.availableChatModes,

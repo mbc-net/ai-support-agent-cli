@@ -118,6 +118,9 @@ jobs:
       - name: Sentry supervisor unit tests
         run: python3 ansible/tests/test_sentry_setup.py -v
 
+      - name: Sentry upgrade, backup/restore and OIDC unit tests
+        run: python3 ansible/tests/test_sentry_upgrade.py -v
+
       # Fake JSON-RPC server (6.0 body auth / 7.0 Bearer); no external services needed.
       - name: Zabbix API helper unit tests
         run: python3 ansible/tests/test_zabbix_api.py -v

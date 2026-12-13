@@ -32,6 +32,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import subprocess
+import tempfile
 import unittest
 
 
@@ -81,6 +83,27 @@ class JsonCallbackNoLogTest(unittest.TestCase):
 
     def _host_payload(self, task_index=0, host="203.0.113.10"):
         return self.cb.results["plays"][0]["tasks"][task_index]["hosts"][host]
+
+    def test_real_terminal_callback_identifies_only_the_generated_first_command(self):
+        tag = "aisa_preflight_" + "a" * 32
+        gate = {"name": "same name", "tags": ["always", tag], "changed_when": False,
+                "ansible.builtin.command": {"argv": ["/usr/local/bin/ai-support-agent",
+                                                     "verify-systemd-runtime", "--proof", "invalid"]}}
+        same_name = {"name": "same name", "ansible.builtin.debug": {"msg": "recipe"}}
+        for tasks, expected in [([gate, same_name], True), ([same_name, gate], False),
+                                ([dict(gate, tags=["always"])], False)]:
+            with self.subTest(tasks=tasks), tempfile.TemporaryDirectory() as work:
+                path = os.path.join(work, "play.json")
+                with open(path, "w", encoding="utf-8") as fp:
+                    json.dump([{"hosts": "all", "gather_facts": False, "tasks": tasks}], fp)
+                env = dict(os.environ, ANSIBLE_STDOUT_CALLBACK="json", AI_SUPPORT_AGENT_PREFLIGHT_TAG=tag,
+                           ANSIBLE_CALLBACK_PLUGINS=os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+                run = subprocess.run(["ansible-playbook", "-c", "local", "-i", "localhost,", path],
+                                     env=env, capture_output=True, text=True, timeout=90)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                observed = json.loads(run.stdout)["plays"][0]["tasks"]
+                self.assertEqual([t.get("preflightFailureTag") for t in observed],
+                                 [tag] if expected else [None] * len(tasks))
 
     def test_task_marked_no_log_is_censored_in_ok_result(self):
         task = _FakeTask("database : Set MySQL root password", no_log=True)
