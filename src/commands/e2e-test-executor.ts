@@ -469,9 +469,12 @@ async function executePlaywrightSubprocessMode(
   // body-size rejection) is surfaced in the aggregate errorMessage so an
   // operator can see WHY evidence is missing without reading agent logs.
   let firstStepReportFailureReason: string | undefined
-  // Shutdown reserves the remaining drain budget for one final status request.
+  // A timeout may win the subprocess stop race just before shutdown aborts.
+  // Treat the active shutdown signal identically to a subprocess abort result.
+  const shutdownInterrupted = Boolean(subprocessResult.aborted || params.signal?.aborted)
+  // Shutdown reserves the remaining drain budget for final status + submitResult.
   // Keep recovered counts below, but skip step/screenshot uploads entirely.
-  const stepsToReport = subprocessResult.aborted ? [] : subprocessResult.steps
+  const stepsToReport = shutdownInterrupted ? [] : subprocessResult.steps
   for (let i = 0; i < stepsToReport.length; i++) {
     const step = stepsToReport[i]
     try {
@@ -521,7 +524,7 @@ async function executePlaywrightSubprocessMode(
   // that is an execution error, not a test failure (design 9.3 row 5).
   const producedNoResult = !subprocessResult.success && subprocessResult.steps.length === 0
   let finalStatus: string
-  if (subprocessResult.aborted) {
+  if (shutdownInterrupted) {
     // Shutdown interrupts execution even when some tests already completed.
     finalStatus = 'error'
   } else if (subprocessResult.success) {
@@ -545,20 +548,23 @@ async function executePlaywrightSubprocessMode(
   // (itself bounded via the 500-char reason) is never cut and the whole
   // message stays within the same limit reportExecutionStatus enforces.
   let errorMessage: string | undefined
-  if (subprocessResult.success) {
+  if (subprocessResult.success && !shutdownInterrupted) {
     errorMessage = stepReportNote
       ? `Tests passed but ${stepReportNote}; evidence is incomplete (first failure: ${firstStepReportFailureReason})`
       : undefined
   } else {
-    const note = subprocessResult.aborted
+    const note = shutdownInterrupted
       ? ' (step evidence was not uploaded because the agent is shutting down)'
       : stepReportNote
       ? ` (${stepReportNote}; first failure: ${firstStepReportFailureReason})`
       : ''
-    const output = subprocessResult.errorOutput
+    let output = subprocessResult.errorOutput
       ?? (producedNoResult
         ? 'Playwright subprocess produced no test results'
         : `${subprocessResult.failedTests} test(s) failed`)
+    if (shutdownInterrupted && !output.startsWith(SHUTDOWN_NOTE_PREFIX)) {
+      output = `${SHUTDOWN_NOTE_PREFIX}\n${output}`
+    }
     errorMessage = boundErrorOutput(output, E2E_ERROR_MESSAGE_MAX_LENGTH - note.length) + note
   }
 
@@ -570,13 +576,13 @@ async function executePlaywrightSubprocessMode(
   // the S3 manifest check (phase C), so in phase A it is never sent and an
   // absent value means legacy. Older API versions without these DTO fields
   // strip them (whitelist), which is harmless.
-  const testOutcome = subprocessResult.aborted ? undefined : subprocessResult.success
+  const testOutcome = shutdownInterrupted ? undefined : subprocessResult.success
     ? 'passed'
     : producedNoResult ? undefined : 'failed'
   // A timeout or shutdown means the run was cut short: even recovered partial results are
   // not the full evidence.
-  if (subprocessResult.aborted || subprocessResult.timedOut || producedNoResult) params.onTerminationUnconfirmed?.()
-  const evidenceIncomplete = stepReportNote !== undefined || producedNoResult || Boolean(subprocessResult.timedOut || subprocessResult.aborted)
+  if (shutdownInterrupted || subprocessResult.timedOut || producedNoResult) params.onTerminationUnconfirmed?.()
+  const evidenceIncomplete = stepReportNote !== undefined || producedNoResult || Boolean(subprocessResult.timedOut || shutdownInterrupted)
 
   await reportExecutionStatus(
     client, tenantCode, projectCode, executionId,

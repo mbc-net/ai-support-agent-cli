@@ -2504,7 +2504,7 @@ describe('ProjectAgent', () => {
       return (result) => resolveExec(result)
     }
 
-    it.each([undefined, 60_000])('aborts the dispatched signal only at drain deadline minus margin (timeout=%s)', async (drainTimeoutMs) => {
+    it.each([undefined, 120_000])('aborts the dispatched signal only at drain deadline minus margin (timeout=%s)', async (drainTimeoutMs) => {
       const agent = new ProjectAgent(project, 'agent-1', options)
       agent.start()
       await jest.advanceTimersByTimeAsync(100)

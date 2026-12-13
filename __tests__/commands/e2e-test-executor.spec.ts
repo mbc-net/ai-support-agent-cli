@@ -884,16 +884,18 @@ describe('e2e-test-executor', () => {
 
   // --- Playwright subprocess mode tests ---
 
-  it.each([false, true])('reports shutdown once without uploading step evidence or a test outcome (partial=%s)', async partial => {
+  it.each([
+    [false, false], [true, false], [false, true], [true, true],
+  ])('reports shutdown once without uploading step evidence or a test outcome (partial=%s, timeoutRace=%s)', async (partial, timeoutRace) => {
     const controller = new AbortController()
     const shutdownNote = 'Playwright subprocess stopped because the agent is shutting down'
     ;(playwrightSubprocessExecutor.runPlaywrightSubprocess as jest.Mock).mockImplementationOnce(async () => {
       controller.abort()
       return {
-        success: false, aborted: true, totalTests: partial ? 1 : 0,
+        success: false, ...(timeoutRace ? { timedOut: true } : { aborted: true }), totalTests: partial ? 1 : 0,
         passedTests: partial ? 1 : 0, failedTests: 0,
         steps: partial ? [{ title: 'completed step', status: 'passed', screenshotBase64: 'screenshot' }] : [],
-        errorOutput: shutdownNote + '\n' + 'x'.repeat(5000),
+        errorOutput: (timeoutRace ? 'Playwright subprocess timed out after 120000ms' : shutdownNote) + '\n' + 'x'.repeat(5000),
       }
     })
     const result = await executeE2eTest({ ...baseOptions, signal: controller.signal,
