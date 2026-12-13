@@ -965,13 +965,19 @@ describe('e2e-test-executor', () => {
     expect(finalCalls).toHaveLength(1)
     const final = finalCalls[0][3]
     expect(final).toMatchObject({ totalSteps: 3, passedSteps: 3, failedSteps: 0 })
-    if (abortAt !== undefined && (abortAt < 3 || reject)) {
+    if (abortAt !== undefined && abortAt < 3) {
       expect(final).toMatchObject({ status: 'error', evidenceStatus: 'incomplete' })
       expect(final.testOutcome).toBe('passed')
       expect(final.errorMessage).not.toContain('0 test(s) failed')
-      expect(final.errorMessage.endsWith(`(step evidence uploads stopped because the agent is shutting down (${reject ? abortAt! - 1 : abortAt}/3 uploaded))`)).toBe(true)
+      expect(final.errorMessage).toContain(`step evidence uploads stopped because the agent is shutting down (${reject ? abortAt! - 1 : abortAt}/3 uploaded)`)
+      if (reject) expect(final.errorMessage).toContain('first failure: upload failed')
       expect(final.errorMessage.length).toBeLessThanOrEqual(4000)
       expect(result.e2eConfigurationCompletion).toEqual({ executionId: 'exec-1' })
+    } else if (reject) {
+      expect(final).toMatchObject({ status: 'error', testOutcome: 'passed', evidenceStatus: 'incomplete' })
+      expect(final.errorMessage).toContain('1/3 step report(s) failed to persist')
+      expect(final.errorMessage).toContain('first failure: upload failed')
+      expect(final.errorMessage).not.toContain('shutting down')
     } else {
       expect(final).toMatchObject({ status: 'passed', testOutcome: 'passed' })
       expect(final).not.toHaveProperty('evidenceStatus')
@@ -1619,6 +1625,47 @@ describe('e2e-test-executor', () => {
       playwrightScript: "await page.goto('/')",
       executionMethod: 'playwright',
     },
+  })
+
+  it.each([3, 2])('retains upload failure reason when shutdown arrives during upload %s', async (abortAt) => {
+    const controller = new AbortController()
+    ;(playwrightSubprocessExecutor.runPlaywrightSubprocess as jest.Mock).mockResolvedValueOnce({
+      success: false, totalTests: 3, passedTests: 2, failedTests: 1,
+      steps: [1, 2, 3].map(n => ({ title: `step ${n}`, status: n === 3 ? 'failed' : 'passed' })),
+      errorOutput: 'x'.repeat(5000),
+    })
+    mockClient.updateE2eExecutionStatus.mockResolvedValue(undefined)
+    mockClient.reportE2eTestStep.mockReset()
+    let attempts = 0
+    mockClient.reportE2eTestStep.mockImplementation(async () => {
+      attempts++
+      if (attempts === abortAt - 1) throw http413()
+      if (attempts === abortAt) controller.abort()
+    })
+
+    const result = await executeE2eTest({ ...playwrightOptions(), signal: controller.signal })
+
+    expect(mockClient.reportE2eTestStep).toHaveBeenCalledTimes(abortAt)
+    const finals = mockClient.updateE2eExecutionStatus.mock.calls.filter(
+      (call: unknown[]) => (call[3] as Record<string, unknown>).status !== 'running',
+    )
+    expect(finals).toHaveLength(1)
+    const final = finals[0][3]
+    expect(final).toMatchObject({
+      status: abortAt === 3 ? 'failed' : 'error',
+      testOutcome: 'failed', evidenceStatus: 'incomplete',
+      totalSteps: 3, passedSteps: 2, failedSteps: 1,
+    })
+    expect(final.errorMessage).toContain('first failure: [413] request entity too large')
+    expect(final.errorMessage.length).toBeLessThanOrEqual(4000)
+    if (abortAt === 3) {
+      expect(final.errorMessage).toContain('1/3 step report(s) failed to persist')
+      expect(final.errorMessage).not.toContain('shutting down')
+    } else {
+      expect(final.errorMessage).toContain('step evidence uploads stopped because the agent is shutting down (1/3 uploaded)')
+    }
+    expect(result.e2eConfigurationCompletion).toEqual({ executionId: 'exec-1' })
+    mockClient.reportE2eTestStep.mockReset().mockResolvedValue(undefined)
   })
 
   it('should report error (not passed) when the test passed but every step report failed to persist', async () => {

@@ -504,8 +504,12 @@ async function executePlaywrightSubprocessMode(
   // Keep recovered counts below, but skip step/screenshot uploads entirely.
   const stepsToReport = shutdownInterrupted ? [] : subprocessResult.steps
   let uploadedSteps = 0
+  let skippedSteps = 0
   for (let i = 0; i < stepsToReport.length; i++) {
-    if (params.signal?.aborted) break
+    if (params.signal?.aborted) {
+      skippedSteps = stepsToReport.length - i
+      break
+    }
     // An in-flight upload may finish: the shutdown margin reserves one full API retry budget for it.
     const step = stepsToReport[i]
     try {
@@ -536,9 +540,9 @@ async function executePlaywrightSubprocessMode(
     }
   }
 
-  // A signal during the final successful upload leaves no missing evidence.
-  const evidenceUploadInterrupted = !shutdownInterrupted && Boolean(params.signal?.aborted)
-    && uploadedSteps < subprocessResult.steps.length
+  // Rejected uploads were attempted; only steps skipped at the loop boundary
+  // count as interrupted evidence uploads, even if the final upload saw a signal.
+  const evidenceUploadInterrupted = !shutdownInterrupted && skippedSteps > 0
   const duration = Date.now() - startTime
   // On timeout the subprocess now resolves (no throw) so partial per-test
   // failures — reported as steps just above — are never lost. Reflect reality:
@@ -589,15 +593,16 @@ async function executePlaywrightSubprocessMode(
       ? `Tests passed but ${stepReportNote}; evidence is incomplete (first failure: ${firstStepReportFailureReason})`
       : undefined
   } else {
-    const note = shutdownInterrupted
-      ? (uploadedSteps > 0 || stepReportFailures > 0
-        ? ` (step evidence uploads stopped because the agent is shutting down (${uploadedSteps}/${subprocessResult.steps.length} uploaded))`
-        : ' (step evidence was not uploaded because the agent is shutting down)')
+    const interruptionNote = shutdownInterrupted
+      ? 'step evidence was not uploaded because the agent is shutting down'
       : evidenceUploadInterrupted
-      ? ` (step evidence uploads stopped because the agent is shutting down (${uploadedSteps}/${subprocessResult.steps.length} uploaded))`
-      : stepReportNote
-      ? ` (${stepReportNote}; first failure: ${firstStepReportFailureReason})`
-      : ''
+      ? `step evidence uploads stopped because the agent is shutting down (${uploadedSteps}/${subprocessResult.steps.length} uploaded)`
+      : undefined
+    const notes = [
+      interruptionNote,
+      stepReportNote && `${stepReportNote}; first failure: ${firstStepReportFailureReason}`,
+    ].filter(Boolean)
+    const note = notes.length > 0 ? ` (${notes.join('; ')})` : ''
     let output = subprocessResult.success && evidenceUploadInterrupted
       ? 'Tests passed; evidence is incomplete'
       : subprocessResult.errorOutput
