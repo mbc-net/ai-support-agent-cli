@@ -884,8 +884,61 @@ describe('e2e-test-executor', () => {
 
   // --- Playwright subprocess mode tests ---
 
+  it.each(['before', 'environment', 'environment-reject', 'running', 'support', 'support-reject'])(
+    'stops playwright preparation on shutdown (%s)', async stage => {
+      const controller = new AbortController()
+      if (stage === 'before') controller.abort()
+      if (stage.startsWith('environment')) mockClient.getE2eEnvironmentVariables.mockImplementationOnce(async () => {
+        controller.abort()
+        if (stage.endsWith('reject')) throw new Error('request failed')
+        return {}
+      })
+      mockClient.updateE2eExecutionStatus.mockImplementationOnce(async () => {
+        if (stage === 'running') controller.abort()
+      })
+      if (stage.startsWith('support')) mockClient.getE2eSupportFiles.mockImplementationOnce(async () => {
+        controller.abort()
+        if (stage.endsWith('reject')) throw new Error('request failed')
+        return []
+      })
+      const result = await executeE2eTest({ ...baseOptions, signal: controller.signal,
+        payload: { ...baseOptions.payload, executionMethod: 'playwright', playwrightScript: 'test script' },
+      })
+      expect(mockClient.getE2eEnvironmentVariables).toHaveBeenCalledTimes(stage === 'before' ? 0 : 1)
+      expect(mockClient.getE2eSupportFiles).toHaveBeenCalledTimes(stage.startsWith('support') ? 1 : 0)
+      expect(playwrightSubprocessExecutor.runPlaywrightSubprocess).not.toHaveBeenCalled()
+      expect(mockClient.reportE2eTestStep).not.toHaveBeenCalled()
+      const statuses = mockClient.updateE2eExecutionStatus.mock.calls.map((call: any[]) => call[3])
+      expect(statuses.filter((value: any) => value.status === 'running')).toHaveLength(
+        stage === 'running' || stage.startsWith('support') ? 1 : 0)
+      const finals = statuses.filter((value: any) => value.status !== 'running')
+      expect(finals).toHaveLength(1)
+      expect(finals[0]).toMatchObject({ status: 'error', totalSteps: 0, passedSteps: 0, failedSteps: 0, evidenceStatus: 'incomplete' })
+      expect(finals[0]).not.toHaveProperty('testOutcome')
+      expect(finals[0].errorMessage).toMatch(/^Playwright subprocess stopped because the agent is shutting down.*preparation/)
+      expect(result.e2eConfigurationCompletion).toEqual({ executionId: 'exec-1' })
+    })
+
+  it.each(['ai', 'script', 'hybrid'])('ignores shutdown signal in %s mode', async executionMethod => {
+    const controller = new AbortController()
+    controller.abort()
+    if (executionMethod === 'ai') {
+      ;(chatExecutor.executeChatCommand as jest.Mock).mockResolvedValueOnce({ success: true, data: 'done' })
+    } else {
+      ;(playwrightTestRunner.runPlaywrightScript as jest.Mock).mockResolvedValueOnce({
+        success: true, totalSteps: 1, passedSteps: 1, failedSteps: 0, steps: [],
+      })
+    }
+    await executeE2eTest({ ...baseOptions, signal: controller.signal,
+      payload: { ...baseOptions.payload, executionMethod, ...(executionMethod !== 'ai' && { playwrightScript: 'test script' }) },
+    })
+    expect(mockClient.getE2eEnvironmentVariables).toHaveBeenCalledTimes(1)
+    expect(mockClient.updateE2eExecutionStatus).toHaveBeenCalledWith('mbc', 'MBC_01', 'exec-1', expect.objectContaining({ status: 'running' }))
+    expect(executionMethod === 'ai' ? chatExecutor.executeChatCommand : playwrightTestRunner.runPlaywrightScript).toHaveBeenCalled()
+  })
+
   it.each([
-    [1, false], [1, true], [3, false], [undefined, false],
+    [1, false], [1, true], [3, false], [3, true], [undefined, false],
   ])('stops step uploads on shutdown and reports the persisted count (abortAt=%s, reject=%s)', async (abortAt, reject) => {
     const controller = new AbortController()
     ;(playwrightSubprocessExecutor.runPlaywrightSubprocess as jest.Mock).mockResolvedValueOnce({
@@ -912,30 +965,50 @@ describe('e2e-test-executor', () => {
     expect(finalCalls).toHaveLength(1)
     const final = finalCalls[0][3]
     expect(final).toMatchObject({ totalSteps: 3, passedSteps: 3, failedSteps: 0 })
-    if (abortAt !== undefined) {
+    if (abortAt !== undefined && (abortAt < 3 || reject)) {
       expect(final).toMatchObject({ status: 'error', evidenceStatus: 'incomplete' })
-      expect(final).not.toHaveProperty('testOutcome')
-      expect(final.errorMessage.startsWith('Playwright subprocess stopped because the agent is shutting down')).toBe(true)
-      expect(final.errorMessage.endsWith(`(step evidence uploads stopped because the agent is shutting down (${reject ? 0 : abortAt}/3 uploaded))`)).toBe(true)
+      expect(final.testOutcome).toBe('passed')
+      expect(final.errorMessage).not.toContain('0 test(s) failed')
+      expect(final.errorMessage.endsWith(`(step evidence uploads stopped because the agent is shutting down (${reject ? abortAt! - 1 : abortAt}/3 uploaded))`)).toBe(true)
       expect(final.errorMessage.length).toBeLessThanOrEqual(4000)
-      expect(result.e2eConfigurationCompletion).toBeUndefined()
+      expect(result.e2eConfigurationCompletion).toEqual({ executionId: 'exec-1' })
     } else {
       expect(final).toMatchObject({ status: 'passed', testOutcome: 'passed' })
       expect(final).not.toHaveProperty('evidenceStatus')
       expect(final).not.toHaveProperty('errorMessage')
     }
+    expect(result.e2eConfigurationCompletion).toEqual({ executionId: 'exec-1' })
     mockClient.reportE2eTestStep.mockReset().mockResolvedValue(undefined)
   })
 
+  it('retains failed test outcome when shutdown stops evidence uploads', async () => {
+    const controller = new AbortController()
+    ;(playwrightSubprocessExecutor.runPlaywrightSubprocess as jest.Mock).mockResolvedValueOnce({
+      success: false, totalTests: 2, passedTests: 1, failedTests: 1,
+      steps: [{ title: 'ok', status: 'passed' }, { title: 'failed', status: 'failed' }],
+      errorOutput: 'assertion failed',
+    })
+    mockClient.reportE2eTestStep.mockImplementationOnce(async () => { controller.abort() })
+    const result = await executeE2eTest({ ...baseOptions, signal: controller.signal,
+      payload: { ...baseOptions.payload, executionMethod: 'playwright', playwrightScript: 'test script' },
+    })
+    expect(mockClient.reportE2eTestStep).toHaveBeenCalledTimes(1)
+    expect(mockClient.updateE2eExecutionStatus).toHaveBeenLastCalledWith('mbc', 'MBC_01', 'exec-1', expect.objectContaining({
+      status: 'error', testOutcome: 'failed', evidenceStatus: 'incomplete', errorMessage: expect.stringContaining('1/2 uploaded'),
+    }))
+    expect(result.e2eConfigurationCompletion).toEqual({ executionId: 'exec-1' })
+  })
+
   it.each([
-    [false, false], [true, false], [false, true], [true, true],
-  ])('reports shutdown once without uploading step evidence or a test outcome (partial=%s, timeoutRace=%s)', async (partial, timeoutRace) => {
+    [false, false, false], [true, false, false], [false, true, false], [true, true, false],
+    [false, true, true], [true, true, true],
+  ])('reports shutdown once without uploading step evidence or a test outcome (partial=%s, timeoutRace=%s, bothFlags=%s)', async (partial, timeoutRace, bothFlags) => {
     const controller = new AbortController()
     const shutdownNote = 'Playwright subprocess stopped because the agent is shutting down'
     ;(playwrightSubprocessExecutor.runPlaywrightSubprocess as jest.Mock).mockImplementationOnce(async () => {
       controller.abort()
       return {
-        success: false, ...(timeoutRace ? { timedOut: true } : { aborted: true }), totalTests: partial ? 1 : 0,
+        success: false, ...(timeoutRace ? { timedOut: true, ...(bothFlags && { aborted: true }) } : { aborted: true }), totalTests: partial ? 1 : 0,
         passedTests: partial ? 1 : 0, failedTests: 0,
         steps: partial ? [{ title: 'completed step', status: 'passed', screenshotBase64: 'screenshot' }] : [],
         errorOutput: (timeoutRace ? 'Playwright subprocess timed out after 120000ms' : shutdownNote) + '\n' + 'x'.repeat(5000),
@@ -953,12 +1026,14 @@ describe('e2e-test-executor', () => {
     expect(finalCalls).toHaveLength(1)
     const final = finalCalls[0][3]
     expect(final).toMatchObject({
-      status: 'error', evidenceStatus: 'incomplete', totalSteps: partial ? 1 : 0,
+      status: timeoutRace && partial ? 'failed' : 'error', evidenceStatus: 'incomplete', totalSteps: partial ? 1 : 0,
       passedSteps: partial ? 1 : 0, failedSteps: 0,
     })
-    expect(final).not.toHaveProperty('testOutcome')
-    expect(final.errorMessage.startsWith(shutdownNote)).toBe(true)
-    expect(final.errorMessage).toContain('step evidence was not uploaded because the agent is shutting down')
+    if (timeoutRace && partial) expect(final.testOutcome).toBe('failed')
+    else expect(final).not.toHaveProperty('testOutcome')
+    expect(final.errorMessage.startsWith(timeoutRace ? 'Playwright subprocess timed out' : shutdownNote)).toBe(true)
+    if (!timeoutRace) expect(final.errorMessage).toContain('step evidence was not uploaded because the agent is shutting down')
+    if (timeoutRace && partial) expect(final.errorMessage).toContain('0/1 uploaded')
     expect(final.errorMessage.length).toBeLessThanOrEqual(4000)
     expect(result.e2eConfigurationCompletion).toBeUndefined()
   })

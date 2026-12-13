@@ -532,7 +532,8 @@ export const SHUTDOWN_DRAIN_TIMEOUT_MS = 300_000 // 5 minutes
  * resolution takes at most SIGKILL_GRACE_MS (5s) + FORCE_RESOLVE_AFTER_SIGKILL_MS
  * (5s). Keep this 10s stop allowance checked against the real executor constants
  * by the shutdown margin invariant test (avoids importing the executor here).
- * Shutdown skips remaining step evidence uploads, but one in-flight upload,
+ * Every Playwright preparation request and step upload checks shutdown first.
+ * After abort, only one in-flight request (preparation or evidence upload),
  * the final status request, and transport submitResult must finish before
  * the command leaves inFlightCommands.
  * Each uses API_MAX_RETRIES total attempts plus exponential backoff before all
