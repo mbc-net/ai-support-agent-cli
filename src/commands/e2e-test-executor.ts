@@ -471,11 +471,14 @@ async function executePlaywrightSubprocessMode(
   let firstStepReportFailureReason: string | undefined
   // A timeout may win the subprocess stop race just before shutdown aborts.
   // Treat the active shutdown signal identically to a subprocess abort result.
-  const shutdownInterrupted = Boolean(subprocessResult.aborted || params.signal?.aborted)
+  let shutdownInterrupted = Boolean(subprocessResult.aborted || params.signal?.aborted)
   // Shutdown reserves the remaining drain budget for final status + submitResult.
   // Keep recovered counts below, but skip step/screenshot uploads entirely.
   const stepsToReport = shutdownInterrupted ? [] : subprocessResult.steps
+  let uploadedSteps = 0
   for (let i = 0; i < stepsToReport.length; i++) {
+    if (params.signal?.aborted) break
+    // An in-flight upload may finish: the shutdown margin reserves one full API retry budget for it.
     const step = stepsToReport[i]
     try {
       await client.reportE2eTestStep(tenantCode, projectCode, executionId, {
@@ -491,6 +494,7 @@ async function executePlaywrightSubprocessMode(
         // screenshotPath is a local filesystem path that the API cannot access;
         // do not send it as screenshotUrl — omit it from the API payload entirely.
       })
+      uploadedSteps++
     } catch (err: unknown) {
       stepReportFailures++
       // Bounded: a non-Axios error (or a huge server message) must not blow up
@@ -504,6 +508,8 @@ async function executePlaywrightSubprocessMode(
     }
   }
 
+  // Also catch shutdown during the final upload, when there is no next iteration.
+  shutdownInterrupted = shutdownInterrupted || Boolean(params.signal?.aborted)
   const duration = Date.now() - startTime
   // On timeout the subprocess now resolves (no throw) so partial per-test
   // failures — reported as steps just above — are never lost. Reflect reality:
@@ -554,7 +560,9 @@ async function executePlaywrightSubprocessMode(
       : undefined
   } else {
     const note = shutdownInterrupted
-      ? ' (step evidence was not uploaded because the agent is shutting down)'
+      ? (uploadedSteps > 0 || stepReportFailures > 0
+        ? ` (step evidence uploads stopped because the agent is shutting down (${uploadedSteps}/${subprocessResult.steps.length} uploaded))`
+        : ' (step evidence was not uploaded because the agent is shutting down)')
       : stepReportNote
       ? ` (${stepReportNote}; first failure: ${firstStepReportFailureReason})`
       : ''

@@ -408,7 +408,7 @@ export class ProjectAgent {
   private async doShutdown(drainTimeoutMs?: number): Promise<void> {
     this.transportState.draining = true
     const drainBudgetMs = drainTimeoutMs ?? SHUTDOWN_DRAIN_TIMEOUT_MS
-    // Default 300s drain minus the 86s margin gives 214s before abort.
+    // Default 300s drain minus the 119s margin gives 181s before abort.
     // A budget shorter than the margin schedules immediate abort (0ms).
     const abortTimer = setTimeout(
       () => this.transportState.shutdownAbortController?.abort(),

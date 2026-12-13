@@ -666,14 +666,14 @@ describe('shutdown message drain timeout value', () => {
 })
 
 describe('constant invariants', () => {
-  it('Playwright shutdown margin covers stopping and both API requests including retries', () => {
-    // updateE2eExecutionStatus (putVoid) and submitResult (postVoid) both use
+  it('Playwright shutdown margin covers stopping, one step upload and both final API requests including retries', () => {
+    // reportE2eTestStep (postVoid), updateE2eExecutionStatus (putVoid), and submitResult (postVoid) use
     // the default ApiClient RetryStrategy. Jitter can only shorten the delay.
     let requestBudgetMs = API_MAX_RETRIES * API_REQUEST_TIMEOUT
     for (let attempt = 0; attempt < API_MAX_RETRIES - 1; attempt++) {
       requestBudgetMs += calculateBackoff({ baseDelayMs: API_BASE_DELAY_MS, attempt, jitter: false })
     }
-    const worstCaseMs = SIGKILL_GRACE_MS + FORCE_RESOLVE_AFTER_SIGKILL_MS + 2 * requestBudgetMs
+    const worstCaseMs = SIGKILL_GRACE_MS + FORCE_RESOLVE_AFTER_SIGKILL_MS + 3 * requestBudgetMs
     expect(PLAYWRIGHT_SHUTDOWN_ABORT_MARGIN_MS).toBeGreaterThanOrEqual(worstCaseMs)
     expect(PLAYWRIGHT_SHUTDOWN_ABORT_MARGIN_MS).toBeLessThan(SHUTDOWN_DRAIN_TIMEOUT_MS)
     expect(PLAYWRIGHT_SHUTDOWN_ABORT_MARGIN_MS).toBeLessThan(FORK_SHUTDOWN_DRAIN_TIMEOUT_MS)
