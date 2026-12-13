@@ -2863,12 +2863,18 @@ describe('e2e-test-executor', () => {
   })
 
   it.each([
+    ['1', 1_000],
     ['900', 900_000],
     ['1200', 1_200_000],
     ['0', undefined],
     ['1201', undefined],
     ['2.5', undefined],
     ['invalid', undefined],
+    ['-5', undefined],
+    ['0900', undefined],
+    [' 900', undefined],
+    ['1e3', undefined],
+    ['', undefined],
     [undefined, undefined],
   ])('applies a bounded Playwright subprocess timeout for %s', async (value, timeoutMs) => {
     const run = jest.mocked(playwrightSubprocessExecutor.runPlaywrightSubprocess)

@@ -40,7 +40,8 @@ const TRUNCATED_HEAD_MARKER = '[...truncated] '
 const TIMEOUT_NOTE_PREFIX = 'Playwright subprocess timed out'
 
 const PLAYWRIGHT_SUBPROCESS_TIMEOUT_KEY = 'E2E_PLAYWRIGHT_SUBPROCESS_TIMEOUT_SECONDS'
-// Leave time for environment and artifact handling before the API's 30-minute stale-run recovery.
+// Applies to both the subprocess and each test. Leave time for environment and
+// artifact handling before the API's 30-minute stale-run recovery.
 const PLAYWRIGHT_SUBPROCESS_MAX_SECONDS = 20 * 60
 
 /**
