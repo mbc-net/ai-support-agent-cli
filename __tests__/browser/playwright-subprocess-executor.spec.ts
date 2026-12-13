@@ -1439,7 +1439,7 @@ describe('runPlaywrightSubprocess', () => {
     // testDir must point at the run directory itself so relative imports resolve
     expect(config).toContain('testDir: __dirname')
     // Settings carried over from playwright.subprocess.config.js
-    expect(config).toContain('timeout: 120_000')
+    expect(config).toMatch(/timeout: (?:120000|120_000),/)
     expect(config).toContain('headless: true')
     // Automatic Playwright screenshots are disabled — steps attach their own
     // screenshots explicitly via testInfo.attach() (see RUN_CONFIG_TEMPLATE comment).
@@ -1449,6 +1449,36 @@ describe('runPlaywrightSubprocess', () => {
     expect(config).toContain("reporter: [['json', { outputFile: process.env.E2E_JSON_OUTPUT")
     expect(config).toContain('workers: 1')
   })
+
+  it('should apply a 900-second subprocess timeout to each test in the per-run config', async () => {
+    const capture: SpawnCapture = {}
+    setupSpawn({
+      resultJson: makePlaywrightJson([{ title: 'Test', status: 'passed' }]),
+      capture,
+    })
+
+    await runPlaywrightSubprocess({
+      script: "await page.goto('/')",
+      executionId: uniqueExecutionId('config-timeout'),
+      timeoutMs: 900_000,
+    })
+
+    expect(capture.files?.['playwright.config.js']).toContain('timeout: 900000,')
+    expect(capture.files?.['playwright.config.js']).toContain('actionTimeout: 15000')
+    expect(capture.files?.['playwright.config.js']).toContain('navigationTimeout: 30000')
+  })
+
+  it.each([0, -5, 2.5, NaN, Infinity, '900000; process.exit()'])(
+    'should reject an invalid timeoutMs (%s) before spawning', async (timeoutMs) => {
+      setupSpawn({ resultJson: makePlaywrightJson([{ title: 'Test', status: 'passed' }]) })
+      await expect(runPlaywrightSubprocess({
+        script: "await page.goto('/')",
+        executionId: uniqueExecutionId('invalid-timeout'),
+        timeoutMs: timeoutMs as number,
+      })).rejects.toThrow(/Invalid timeoutMs/)
+      expect(mockSpawn).not.toHaveBeenCalled()
+    },
+  )
 
   it('should bound per-action and navigation waits below the whole-subprocess timeout in the per-run config', async () => {
     const capture: SpawnCapture = {}
