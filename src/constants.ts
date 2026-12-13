@@ -528,9 +528,10 @@ export const SSH_NO_HOST_CHECK_FLAGS = '-o StrictHostKeyChecking=no -o UserKnown
  */
 export const SHUTDOWN_DRAIN_TIMEOUT_MS = 300_000 // 5 minutes
 /**
- * Stop Playwright before the drain deadline: SIGKILL_GRACE_MS (5s) plus
- * FORCE_RESOLVE_AFTER_SIGKILL_MS (5s) leave another 30s for partial step
- * evidence and the final execution status to be reported before transport closes.
+ * Stop Playwright before the drain deadline: SIGINT -> SIGKILL -> forced
+ * resolution takes at most SIGKILL_GRACE_MS (5s) + FORCE_RESOLVE_AFTER_SIGKILL_MS
+ * (5s). Shutdown skips step evidence uploads, leaving one final status request
+ * (at most API_REQUEST_TIMEOUT, 10s) and another 20s of slack before transport closes.
  */
 export const PLAYWRIGHT_SHUTDOWN_ABORT_MARGIN_MS = 40_000
 /** Poll interval while waiting for in-flight commands to finish draining. */

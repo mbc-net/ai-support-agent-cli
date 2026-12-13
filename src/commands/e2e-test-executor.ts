@@ -469,8 +469,11 @@ async function executePlaywrightSubprocessMode(
   // body-size rejection) is surfaced in the aggregate errorMessage so an
   // operator can see WHY evidence is missing without reading agent logs.
   let firstStepReportFailureReason: string | undefined
-  for (let i = 0; i < subprocessResult.steps.length; i++) {
-    const step = subprocessResult.steps[i]
+  // Shutdown reserves the remaining drain budget for one final status request.
+  // Keep recovered counts below, but skip step/screenshot uploads entirely.
+  const stepsToReport = subprocessResult.aborted ? [] : subprocessResult.steps
+  for (let i = 0; i < stepsToReport.length; i++) {
+    const step = stepsToReport[i]
     try {
       await client.reportE2eTestStep(tenantCode, projectCode, executionId, {
         testCaseId,
@@ -547,7 +550,9 @@ async function executePlaywrightSubprocessMode(
       ? `Tests passed but ${stepReportNote}; evidence is incomplete (first failure: ${firstStepReportFailureReason})`
       : undefined
   } else {
-    const note = stepReportNote
+    const note = subprocessResult.aborted
+      ? ' (step evidence was not uploaded because the agent is shutting down)'
+      : stepReportNote
       ? ` (${stepReportNote}; first failure: ${firstStepReportFailureReason})`
       : ''
     const output = subprocessResult.errorOutput
@@ -558,13 +563,14 @@ async function executePlaywrightSubprocessMode(
   }
 
   // Design 9.3: carry the test's own outcome separately from the execution
-  // status. testOutcome is omitted when the test never produced a result.
+  // status. testOutcome is omitted when shutdown interrupted the run or the
+  // test never produced a result.
   // evidenceStatus is sent ONLY as 'incomplete' (a step report was rejected,
   // the run timed out, or there is no evidence at all): 'complete' is reserved for the API after
   // the S3 manifest check (phase C), so in phase A it is never sent and an
   // absent value means legacy. Older API versions without these DTO fields
   // strip them (whitelist), which is harmless.
-  const testOutcome = subprocessResult.success
+  const testOutcome = subprocessResult.aborted ? undefined : subprocessResult.success
     ? 'passed'
     : producedNoResult ? undefined : 'failed'
   // A timeout or shutdown means the run was cut short: even recovered partial results are

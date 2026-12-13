@@ -884,7 +884,7 @@ describe('e2e-test-executor', () => {
 
   // --- Playwright subprocess mode tests ---
 
-  it.each([false, true])('reports shutdown as error and preserves partial evidence (partial=%s)', async partial => {
+  it.each([false, true])('reports shutdown once without uploading step evidence or a test outcome (partial=%s)', async partial => {
     const controller = new AbortController()
     const shutdownNote = 'Playwright subprocess stopped because the agent is shutting down'
     ;(playwrightSubprocessExecutor.runPlaywrightSubprocess as jest.Mock).mockImplementationOnce(async () => {
@@ -892,7 +892,7 @@ describe('e2e-test-executor', () => {
       return {
         success: false, aborted: true, totalTests: partial ? 1 : 0,
         passedTests: partial ? 1 : 0, failedTests: 0,
-        steps: partial ? [{ title: 'completed step', status: 'passed' }] : [],
+        steps: partial ? [{ title: 'completed step', status: 'passed', screenshotBase64: 'screenshot' }] : [],
         errorOutput: shutdownNote + '\n' + 'x'.repeat(5000),
       }
     })
@@ -901,15 +901,21 @@ describe('e2e-test-executor', () => {
     } as ExecuteE2eTestOptions)
     expect(playwrightSubprocessExecutor.runPlaywrightSubprocess).toHaveBeenCalledWith(
       expect.objectContaining({ signal: controller.signal }))
-    const final = mockClient.updateE2eExecutionStatus.mock.calls.at(-1)[3]
-    expect(final).toMatchObject({ status: 'error', evidenceStatus: 'incomplete', totalSteps: partial ? 1 : 0 })
-    expect(final.errorMessage).toContain(shutdownNote)
+    expect(mockClient.reportE2eTestStep).not.toHaveBeenCalled()
+    const finalCalls = mockClient.updateE2eExecutionStatus.mock.calls.filter(
+      (call: unknown[]) => (call[3] as Record<string, unknown>).status !== 'running',
+    )
+    expect(finalCalls).toHaveLength(1)
+    const final = finalCalls[0][3]
+    expect(final).toMatchObject({
+      status: 'error', evidenceStatus: 'incomplete', totalSteps: partial ? 1 : 0,
+      passedSteps: partial ? 1 : 0, failedSteps: 0,
+    })
+    expect(final).not.toHaveProperty('testOutcome')
+    expect(final.errorMessage.startsWith(shutdownNote)).toBe(true)
+    expect(final.errorMessage).toContain('step evidence was not uploaded because the agent is shutting down')
     expect(final.errorMessage.length).toBeLessThanOrEqual(4000)
     expect(result.e2eConfigurationCompletion).toBeUndefined()
-    if (partial) {
-      expect(mockClient.reportE2eTestStep).toHaveBeenCalledWith('mbc', 'MBC_01', 'exec-1',
-        expect.objectContaining({ action: 'completed step', status: 'passed' }))
-    } else expect(mockClient.reportE2eTestStep).not.toHaveBeenCalled()
   })
 
 
