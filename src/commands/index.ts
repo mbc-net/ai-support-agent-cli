@@ -18,6 +18,8 @@ import { executeShellCommand } from './shell-executor'
 
 /** Options for command execution */
 export interface ExecuteCommandOptions extends AgentExecutionContext {
+  /** Deadline-driven shutdown cancellation, used only by Playwright subprocesses. */
+  signal?: AbortSignal
   commandId?: string
   client?: ApiClient
   /**
@@ -264,6 +266,7 @@ const COMMAND_HANDLERS: Record<AgentCommandType, CommandHandler> = {
       client: opts.client,
       getOrCreateBrowserSession: opts.getOrCreateBrowserSession,
       closeBrowserSession: opts.closeBrowserSession,
+      signal: opts.signal,
       ...forwardAgentExecutionContext(opts, { activeChatMode }),
     })
   },

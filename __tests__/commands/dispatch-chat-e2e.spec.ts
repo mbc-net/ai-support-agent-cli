@@ -198,6 +198,14 @@ describe('commands/dispatch — chat and e2e_test happy paths', () => {
   })
 
   describe('e2e_test command happy path', () => {
+    it('forwards the shutdown signal from dispatch to executeE2eTest', async () => {
+      const signal = new AbortController().signal
+      await executeCommand('e2e_test', { executionMethod: 'playwright' }, {
+        commandId: 'shutdown-command', client: {} as ApiClient, signal,
+      } as any)
+      expect(mockExecuteE2eTest).toHaveBeenCalledWith(expect.objectContaining({ signal }))
+    })
+
     it('should call executeE2eTest when commandId and client are provided', async () => {
       const mockClient = {} as ApiClient
 

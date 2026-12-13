@@ -2031,6 +2031,109 @@ describe('runPlaywrightSubprocess', () => {
     }
   }
 
+  it('does not spawn with an already aborted shutdown signal', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    const executionId = uniqueExecutionId('already-aborted')
+    const result = await runPlaywrightSubprocess({ script: 'test', executionId, signal: controller.signal })
+    expect(mockSpawn).not.toHaveBeenCalled()
+    expect(result).toMatchObject({ success: false, aborted: true, steps: [] })
+    expect(result.timedOut).not.toBe(true)
+    expect(result.errorOutput).toContain('agent is shutting down')
+    expect(nodeFs.existsSync(runDirFor(executionId))).toBe(false)
+  })
+
+  it('does not spawn when shutdown aborts during async file preparation', async () => {
+    const controller = new AbortController()
+    const writeFile = fs.writeFile.bind(fs)
+    const spy = jest.spyOn(fs, 'writeFile').mockImplementationOnce((...args: any[]) => {
+      controller.abort()
+      return (writeFile as any)(...args)
+    })
+    const executionId = uniqueExecutionId('setup-aborted')
+    try {
+      const result = await runPlaywrightSubprocess({ script: 'test', executionId, signal: controller.signal })
+      expect(mockSpawn).not.toHaveBeenCalled()
+      expect(result).toMatchObject({ success: false, aborted: true })
+      expect(result.errorOutput).toContain('agent is shutting down')
+      expect(nodeFs.existsSync(runDirFor(executionId))).toBe(false)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('removes the shutdown listener after a normal exit and does not interrupt the completed process', async () => {
+    const controller = new AbortController()
+    const removeListener = jest.spyOn(controller.signal, 'removeEventListener')
+    setupSpawn({ resultJson: makePlaywrightJson([{ title: 'test', status: 'passed' }]) })
+    const result = await runPlaywrightSubprocess({
+      script: 'test', executionId: uniqueExecutionId('non-aborted'), signal: controller.signal,
+    })
+    expect(result.success).toBe(true)
+    expect(removeListener).toHaveBeenCalledWith('abort', expect.any(Function))
+    controller.abort()
+    const child = mockSpawn.mock.results[0].value
+    expect(child.kill).not.toHaveBeenCalled()
+  })
+
+  it('recovers partial results after a shutdown abort sends SIGINT', async () => {
+    const controller = new AbortController()
+    const child = new EventEmitter() as any
+    child.stdout = new EventEmitter()
+    child.stderr = new EventEmitter()
+    let outputPath: string
+    child.kill = jest.fn((signal: string) => {
+      if (signal === 'SIGINT') {
+        nodeFs.writeFileSync(outputPath, makePlaywrightJson([{ title: 'completed step', status: 'passed' }]))
+        process.nextTick(() => child.emit('close', null))
+      }
+    })
+    mockSpawn.mockImplementation(((_bin: string, _args: string[], opts: any) => {
+      outputPath = opts.env.E2E_JSON_OUTPUT
+      return child
+    }) as any)
+    const executionId = uniqueExecutionId('abort-partial')
+    const promise = runPlaywrightSubprocess({ script: 'test', executionId, signal: controller.signal })
+    await waitForSpawn()
+    controller.abort()
+    expect(child.kill).toHaveBeenCalledWith('SIGINT')
+    const result = await promise
+    expect(result).toMatchObject({ success: false, aborted: true, passedTests: 1 })
+    expect(result.steps).toHaveLength(1)
+    expect(result.timedOut).not.toBe(true)
+    expect(result.errorOutput).toContain('agent is shutting down')
+    expect(result.errorOutput).toContain('partial results recovered')
+    expect(nodeFs.existsSync(runDirFor(executionId))).toBe(false)
+  })
+
+  it('escalates a shutdown abort and force-resolves without close, without the timeout firing again', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    try {
+      const controller = new AbortController()
+      const child = new EventEmitter() as any
+      child.stdout = new EventEmitter()
+      child.stderr = new EventEmitter()
+      child.kill = jest.fn()
+      mockSpawn.mockReturnValue(child)
+      const promise = runPlaywrightSubprocess({
+        script: 'test', executionId: uniqueExecutionId('abort-force'), timeoutMs: 100, signal: controller.signal,
+      })
+      await waitForSpawn()
+      controller.abort()
+      expect(child.kill.mock.calls).toEqual([['SIGINT']])
+      jest.advanceTimersByTime(SIGKILL_GRACE_MS)
+      expect(child.kill.mock.calls).toEqual([['SIGINT'], ['SIGKILL']])
+      jest.advanceTimersByTime(FORCE_RESOLVE_AFTER_SIGKILL_MS)
+      jest.useRealTimers()
+      const result = await promise
+      expect(result).toMatchObject({ success: false, aborted: true, steps: [] })
+      expect(result.timedOut).not.toBe(true)
+      expect(result.errorOutput).toContain('agent is shutting down')
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
   it('should recover partial results (not reject) when it times out but a partial result.json was flushed by the graceful SIGINT', async () => {
     // The real cause of an E2E timeout is usually that ONE test hung waiting for
     // an element while OTHER tests already recorded real assertion failures.

@@ -884,6 +884,35 @@ describe('e2e-test-executor', () => {
 
   // --- Playwright subprocess mode tests ---
 
+  it.each([false, true])('reports shutdown as error and preserves partial evidence (partial=%s)', async partial => {
+    const controller = new AbortController()
+    const shutdownNote = 'Playwright subprocess stopped because the agent is shutting down'
+    ;(playwrightSubprocessExecutor.runPlaywrightSubprocess as jest.Mock).mockImplementationOnce(async () => {
+      controller.abort()
+      return {
+        success: false, aborted: true, totalTests: partial ? 1 : 0,
+        passedTests: partial ? 1 : 0, failedTests: 0,
+        steps: partial ? [{ title: 'completed step', status: 'passed' }] : [],
+        errorOutput: shutdownNote + '\n' + 'x'.repeat(5000),
+      }
+    })
+    const result = await executeE2eTest({ ...baseOptions, signal: controller.signal,
+      payload: { ...baseOptions.payload, executionMethod: 'playwright', playwrightScript: 'test script' },
+    } as ExecuteE2eTestOptions)
+    expect(playwrightSubprocessExecutor.runPlaywrightSubprocess).toHaveBeenCalledWith(
+      expect.objectContaining({ signal: controller.signal }))
+    const final = mockClient.updateE2eExecutionStatus.mock.calls.at(-1)[3]
+    expect(final).toMatchObject({ status: 'error', evidenceStatus: 'incomplete', totalSteps: partial ? 1 : 0 })
+    expect(final.errorMessage).toContain(shutdownNote)
+    expect(final.errorMessage.length).toBeLessThanOrEqual(4000)
+    expect(result.e2eConfigurationCompletion).toBeUndefined()
+    if (partial) {
+      expect(mockClient.reportE2eTestStep).toHaveBeenCalledWith('mbc', 'MBC_01', 'exec-1',
+        expect.objectContaining({ action: 'completed step', status: 'passed' }))
+    } else expect(mockClient.reportE2eTestStep).not.toHaveBeenCalled()
+  })
+
+
   it('should use playwright subprocess mode when executionMethod is playwright', async () => {
     ;(playwrightSubprocessExecutor.runPlaywrightSubprocess as jest.Mock).mockResolvedValue({
       success: true,

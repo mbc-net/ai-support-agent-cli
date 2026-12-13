@@ -527,6 +527,12 @@ export const SSH_NO_HOST_CHECK_FLAGS = '-o StrictHostKeyChecking=no -o UserKnown
  * instead of an explicit release.
  */
 export const SHUTDOWN_DRAIN_TIMEOUT_MS = 300_000 // 5 minutes
+/**
+ * Stop Playwright before the drain deadline: SIGKILL_GRACE_MS (5s) plus
+ * FORCE_RESOLVE_AFTER_SIGKILL_MS (5s) leave another 30s for partial step
+ * evidence and the final execution status to be reported before transport closes.
+ */
+export const PLAYWRIGHT_SHUTDOWN_ABORT_MARGIN_MS = 40_000
 /** Poll interval while waiting for in-flight commands to finish draining. */
 export const SHUTDOWN_DRAIN_POLL_INTERVAL_MS = 250
 /**

@@ -34,10 +34,11 @@ const TRUNCATED_HEAD_MARKER = '[...truncated] '
 
 /**
  * Leading line(s) the Playwright subprocess executor prepends to errorOutput on
- * a timeout (`Playwright subprocess timed out after …`). They state the cause
+ * a timeout or shutdown interruption. They state the cause
  * and must survive tail-keeping truncation of the stderr that follows them.
  */
 const TIMEOUT_NOTE_PREFIX = 'Playwright subprocess timed out'
+const SHUTDOWN_NOTE_PREFIX = 'Playwright subprocess stopped because the agent is shutting down'
 
 const PLAYWRIGHT_SUBPROCESS_TIMEOUT_KEY = 'E2E_PLAYWRIGHT_SUBPROCESS_TIMEOUT_SECONDS'
 // Applies to both the subprocess and each test. Leave time for environment and
@@ -61,14 +62,14 @@ function truncateWithinLimit(text: string, limit: number): string {
 }
 
 /**
- * Bound the Playwright errorOutput to `limit` chars: leading timeout note
+ * Bound the Playwright errorOutput to `limit` chars: leading timeout/shutdown note
  * line(s) are kept verbatim, and only the stderr after them is cut (tail kept).
  */
 function boundErrorOutput(output: string, limit: number): string {
   if (output.length <= limit) return output
   const lines = output.split('\n')
   let noteLines = 0
-  while (noteLines < lines.length && lines[noteLines].startsWith(TIMEOUT_NOTE_PREFIX)) noteLines++
+  while (noteLines < lines.length && (lines[noteLines].startsWith(TIMEOUT_NOTE_PREFIX) || lines[noteLines].startsWith(SHUTDOWN_NOTE_PREFIX))) noteLines++
   if (noteLines === 0) return truncateKeepingTail(output, limit)
   const head = lines.slice(0, noteLines).join('\n')
   const rest = lines.slice(noteLines).join('\n')
@@ -77,6 +78,8 @@ function boundErrorOutput(output: string, limit: number): string {
 
 /** Options for E2E test execution */
 export interface ExecuteE2eTestOptions extends AgentExecutionContext {
+  /** Only the Playwright subprocess mode consumes shutdown cancellation. */
+  signal?: AbortSignal
   onChildProcess?: (child: import('child_process').ChildProcess) => void
   onTerminationUnconfirmed?: () => void
   payload: Record<string, unknown>
@@ -434,6 +437,7 @@ async function executePlaywrightSubprocessMode(
   try {
     subprocessResult = await runPlaywrightSubprocess({
       onChildProcess: params.onChildProcess,
+      signal: params.signal,
       script: playwrightScript,
       executionId,
       baseUrl: targetUrl,
@@ -514,7 +518,10 @@ async function executePlaywrightSubprocessMode(
   // that is an execution error, not a test failure (design 9.3 row 5).
   const producedNoResult = !subprocessResult.success && subprocessResult.steps.length === 0
   let finalStatus: string
-  if (subprocessResult.success) {
+  if (subprocessResult.aborted) {
+    // Shutdown interrupts execution even when some tests already completed.
+    finalStatus = 'error'
+  } else if (subprocessResult.success) {
     finalStatus = stepReportNote ? 'error' : 'passed'
   } else if (producedNoResult) {
     finalStatus = 'error'
@@ -560,10 +567,10 @@ async function executePlaywrightSubprocessMode(
   const testOutcome = subprocessResult.success
     ? 'passed'
     : producedNoResult ? undefined : 'failed'
-  // A timeout means the run was cut short: even recovered partial results are
+  // A timeout or shutdown means the run was cut short: even recovered partial results are
   // not the full evidence.
-  if (subprocessResult.timedOut || producedNoResult) params.onTerminationUnconfirmed?.()
-  const evidenceIncomplete = stepReportNote !== undefined || producedNoResult || Boolean(subprocessResult.timedOut)
+  if (subprocessResult.aborted || subprocessResult.timedOut || producedNoResult) params.onTerminationUnconfirmed?.()
+  const evidenceIncomplete = stepReportNote !== undefined || producedNoResult || Boolean(subprocessResult.timedOut || subprocessResult.aborted)
 
   await reportExecutionStatus(
     client, tenantCode, projectCode, executionId,

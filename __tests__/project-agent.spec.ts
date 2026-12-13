@@ -2,6 +2,7 @@ import { ApiClient } from '../src/api-client'
 import { AppSyncSubscriber } from '../src/appsync-subscriber'
 import {
   CONFIG_SYNC_DEBOUNCE_MS,
+  PLAYWRIGHT_SHUTDOWN_ABORT_MARGIN_MS,
   REPLICA_STANDBY_RETRY_DELAY_MS,
   SHUTDOWN_DRAIN_POLL_INTERVAL_MS,
   SHUTDOWN_DRAIN_TIMEOUT_MS,
@@ -17,7 +18,7 @@ import { detectChannelFromVersion, detectInstallMethod, isNewerVersion, performU
 
 jest.mock('../src/api-client')
 jest.mock('../src/appsync-subscriber')
-jest.mock('../src/commands')
+jest.mock('../src/commands', () => ({ executeCommand: jest.fn() }))
 jest.mock('../src/logger')
 jest.mock('../src/chat-mode-detector', () => ({
   ...jest.requireActual('../src/chat-mode-detector'),
@@ -2502,6 +2503,75 @@ describe('ProjectAgent', () => {
       triggerCommand(commandId)
       return (result) => resolveExec(result)
     }
+
+    it.each([undefined, 60_000])('aborts the dispatched signal only at drain deadline minus margin (timeout=%s)', async (drainTimeoutMs) => {
+      const agent = new ProjectAgent(project, 'agent-1', options)
+      agent.start()
+      await jest.advanceTimersByTimeAsync(100)
+      const resolveExec = startStuckCommand('cmd-playwright-long')
+      await jest.advanceTimersByTimeAsync(100)
+      const signal = mockedExecuteCommand.mock.calls[0][2]?.signal
+      expect(signal).toBeInstanceOf(AbortSignal)
+      const abortListener = jest.fn()
+      signal!.addEventListener('abort', abortListener)
+      const shutdownPromise = agent.shutdown({ drainTimeoutMs })
+      const abortAfterMs = (drainTimeoutMs ?? SHUTDOWN_DRAIN_TIMEOUT_MS) - PLAYWRIGHT_SHUTDOWN_ABORT_MARGIN_MS
+      await jest.advanceTimersByTimeAsync(abortAfterMs - 1)
+      expect(signal!.aborted).toBe(false)
+      await jest.advanceTimersByTimeAsync(1)
+      expect(signal!.aborted).toBe(true)
+      expect(abortListener).toHaveBeenCalledTimes(1)
+      resolveExec({ success: false, data: 'stopped' })
+      await jest.advanceTimersByTimeAsync(SHUTDOWN_DRAIN_POLL_INTERVAL_MS)
+      await shutdownPromise
+      expect(mockClient.releaseSelf).toHaveBeenCalledTimes(1)
+    })
+
+    it('clears the shutdown abort timer when the command drains before the deadline', async () => {
+      const agent = new ProjectAgent(project, 'agent-1', options)
+      agent.start()
+      await jest.advanceTimersByTimeAsync(100)
+      const resolveExec = startStuckCommand('cmd-playwright-short')
+      await jest.advanceTimersByTimeAsync(100)
+      const signal = mockedExecuteCommand.mock.calls[0][2]?.signal
+      expect(signal).toBeInstanceOf(AbortSignal)
+      const shutdownPromise = agent.shutdown()
+      await jest.advanceTimersByTimeAsync(120_000)
+      expect(signal!.aborted).toBe(false)
+      resolveExec({ success: true, data: 'ok' })
+      await jest.advanceTimersByTimeAsync(SHUTDOWN_DRAIN_POLL_INTERVAL_MS)
+      await shutdownPromise
+      await jest.advanceTimersByTimeAsync(SHUTDOWN_DRAIN_TIMEOUT_MS)
+      expect(signal!.aborted).toBe(false)
+    })
+
+    it('aborts on the next timer turn when a custom drain budget is shorter than the margin', async () => {
+      const agent = new ProjectAgent(project, 'agent-1', options)
+      agent.start()
+      await jest.advanceTimersByTimeAsync(100)
+      const resolveExec = startStuckCommand('cmd-short-budget')
+      await jest.advanceTimersByTimeAsync(100)
+      const signal = mockedExecuteCommand.mock.calls[0][2]!.signal!
+      const shutdownPromise = agent.shutdown({ drainTimeoutMs: 5_000 })
+      expect(signal.aborted).toBe(false)
+      await jest.advanceTimersByTimeAsync(0)
+      expect(signal.aborted).toBe(true)
+      resolveExec({ success: false, data: 'stopped' })
+      await jest.advanceTimersByTimeAsync(SHUTDOWN_DRAIN_POLL_INTERVAL_MS)
+      await shutdownPromise
+    })
+
+    it('clears the shutdown abort timer even when waiting for the drain rejects', async () => {
+      const agent = new ProjectAgent(project, 'agent-1', options)
+      const internal = agent as unknown as {
+        waitForDrain: (timeoutMs: number) => Promise<never>
+        transportState: { shutdownAbortController: AbortController }
+      }
+      jest.spyOn(internal, 'waitForDrain').mockRejectedValueOnce(new Error('drain failed'))
+      await expect(agent.shutdown()).rejects.toThrow('drain failed')
+      await jest.advanceTimersByTimeAsync(SHUTDOWN_DRAIN_TIMEOUT_MS)
+      expect(internal.transportState.shutdownAbortController.signal.aborted).toBe(false)
+    })
 
     it('waits for an in-flight command to finish before disconnecting the transport', async () => {
       const agent = new ProjectAgent(project, 'agent-1', options)

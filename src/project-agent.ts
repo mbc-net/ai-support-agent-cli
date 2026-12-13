@@ -32,6 +32,7 @@ import {
   DOCKER_RESTART_EXIT_CODE,
   INITIAL_CONFIG_SYNC_MAX_RETRIES,
   INITIAL_CONFIG_SYNC_RETRY_DELAY_MS,
+  PLAYWRIGHT_SHUTDOWN_ABORT_MARGIN_MS,
   REGISTER_AUTH_ERROR_DELAY_MS,
   REGISTER_RETRY_BASE_DELAY_MS,
   REGISTER_RETRY_MAX_DELAY_MS,
@@ -101,6 +102,7 @@ export class ProjectAgent {
     authRejectedTransports: new Set(),
     inFlightCommands: new Set(),
     draining: false,
+    shutdownAbortController: new AbortController(),
   }
 
   private transportDeps: TransportDeps
@@ -405,6 +407,12 @@ export class ProjectAgent {
 
   private async doShutdown(drainTimeoutMs?: number): Promise<void> {
     this.transportState.draining = true
+    const drainBudgetMs = drainTimeoutMs ?? SHUTDOWN_DRAIN_TIMEOUT_MS
+    const abortTimer = setTimeout(
+      () => this.transportState.shutdownAbortController?.abort(),
+      Math.max(0, drainBudgetMs - PLAYWRIGHT_SHUTDOWN_ABORT_MARGIN_MS),
+    )
+    abortTimer.unref()
     // Cancel any config-sync debounce timer that was already armed by a
     // CONFIG_UPDATE notification received just before draining started. The
     // `state.draining` guard in agent-transport.ts's CONFIG_UPDATE handler
@@ -426,7 +434,7 @@ export class ProjectAgent {
     this.cancelRegisterLoop()
     this.clearAlertTimers()
 
-    const drainResult = await this.waitForDrain(drainTimeoutMs ?? SHUTDOWN_DRAIN_TIMEOUT_MS)
+    const drainResult = await this.waitForDrain(drainBudgetMs).finally(() => clearTimeout(abortTimer))
 
     if (!drainResult.drained) {
       logger.warn(
