@@ -114,10 +114,10 @@ export const FORCE_RESOLVE_AFTER_SIGKILL_MS = 5_000
 
 /**
  * Per-action wait cap (locator resolution, click, fill, etc.) applied via the
- * per-run config `use.actionTimeout`. Bounding this well below the per-test
- * `timeout` (120s) is the key to the observability fix: a single element that
- * never appears fails ITS test quickly instead of pinning the test to 120s and
- * letting the whole-subprocess timeout kill everything at once. Aligned with
+ * per-run config `use.actionTimeout`. The per-test `timeout` defaults to 120s
+ * and can be changed via E2E_PLAYWRIGHT_SUBPROCESS_TIMEOUT_SECONDS. With a
+ * longer per-test budget, this cap lets a missing element fail its test early
+ * instead of waiting for the whole-subprocess timeout to kill everything. Aligned with
  * the AI browser mode's single-selector wait (SELECTOR_TIMEOUT_SINGLE_MS=10s),
  * with headroom for slower CI.
  */
@@ -440,13 +440,14 @@ function parsePlaywrightJsonOutput(jsonContent: string): PlaywrightSubprocessRes
  * Per-run Playwright config written into the run directory.
  *
  * Mirrors the settings of the repo-level `playwright.subprocess.config.js`
- * (timeout, use.headless/trace/baseURL, JSON reporter, workers), except
+ * (use.headless/trace/baseURL, JSON reporter, workers), except the per-test
+ * timeout follows the resolved subprocess timeout for each run (default 120s), and
  * `testDir` points at the run directory itself (`__dirname`) so the spec
  * can relative-import support files expanded alongside it, and `use.screenshot`
  * is intentionally `'off'` here (see comment below) instead of the mirrored
  * file's `'only-on-failure'`.
  */
-function buildRunConfig(includeHttpCredentials: boolean): string {
+function buildRunConfig(includeHttpCredentials: boolean, timeoutMs: number): string {
   // Only reference process.env — never the plaintext values — so the config
   // body on disk never contains the Basic-auth username/password. Emitted only
   // when httpCredentials was supplied so an unauthenticated run has no
@@ -465,14 +466,14 @@ module.exports = defineConfig({
   // directory the agent process happened to be started from instead of the
   // per-execution runDir, and is never cleaned up by cleanupRunDir.
   outputDir: path.join(__dirname, 'test-results'),
-  timeout: 120_000,
+  timeout: ${timeoutMs},
   use: {
     headless: true,
-    // Bound per-action / navigation waits BELOW the per-test timeout (120s) so a
-    // single element that never appears fails its own test quickly, instead of
-    // pinning that test to 120s and triggering a whole-subprocess kill that
-    // loses every already-recorded per-test failure. expect()'s default 5s
-    // assertion timeout is left as-is.
+    // Per-test timeout defaults to 120s and can be changed via
+    // E2E_PLAYWRIGHT_SUBPROCESS_TIMEOUT_SECONDS. With a longer per-test budget,
+    // these fixed caps let a missing element fail its own test early instead
+    // of waiting for a whole-subprocess kill that loses recorded failures.
+    // expect()'s default 5s assertion timeout is left as-is.
     actionTimeout: ${E2E_ACTION_TIMEOUT_MS},
     navigationTimeout: ${E2E_NAVIGATION_TIMEOUT_MS},
     // Screenshots are captured explicitly inside test.step() via
@@ -716,6 +717,10 @@ export async function runPlaywrightSubprocess(
     httpCredentials,
   } = options
 
+  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
+    throw new Error('Invalid timeoutMs: must be a positive integer')
+  }
+
   // Sanitize executionId to prevent path traversal
   if (!/^[a-zA-Z0-9_-]+$/.test(executionId)) {
     throw new Error(
@@ -745,7 +750,7 @@ export async function runPlaywrightSubprocess(
 
     // Write the test script and the per-run Playwright config
     await fs.writeFile(specFile, script, { encoding: 'utf-8', mode: RUN_FILE_MODE })
-    await fs.writeFile(configFile, buildRunConfig(httpCredentials !== undefined), { encoding: 'utf-8', mode: RUN_FILE_MODE })
+    await fs.writeFile(configFile, buildRunConfig(httpCredentials !== undefined, timeoutMs), { encoding: 'utf-8', mode: RUN_FILE_MODE })
 
     // Write the harness-level step-screenshot preload module unless disabled.
     // When present, its path is injected into the child's NODE_OPTIONS below.

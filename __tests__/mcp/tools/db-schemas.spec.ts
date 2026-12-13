@@ -61,6 +61,10 @@ describe('db-schemas tool', () => {
       registerDbSchemasTool(mockServer, mockClient)
 
       const result = await toolCallback({ name: 'MAIN' })
+      expect(mockConnection.query.mock.calls).toEqual([
+        ['START TRANSACTION READ ONLY'], [expect.stringContaining('INFORMATION_SCHEMA.COLUMNS')], ['ROLLBACK'],
+      ])
+      expect(mysql2.createConnection).toHaveBeenLastCalledWith(expect.objectContaining({ multipleStatements: false }))
       expect(result).toEqual({
         content: [{
           type: 'text',
@@ -95,6 +99,10 @@ describe('db-schemas tool', () => {
       registerDbSchemasTool(mockServer, mockApiClient)
 
       const result = await toolCallback({ name: 'MAIN' })
+      expect(mockClient2.query.mock.calls).toEqual([
+        ['BEGIN READ ONLY'],
+        [{ text: expect.stringContaining('information_schema.columns'), queryMode: 'extended' }], ['ROLLBACK'],
+      ])
       expect(result).toEqual({
         content: [{
           type: 'text',
@@ -142,6 +150,31 @@ describe('db-schemas tool', () => {
       expect(opts.host).toBe('127.0.0.1')
       expect(opts.port).toBe(16000)
       expect(close).toHaveBeenCalled()
+    })
+
+    it.each(['mysql', 'postgresql'])('rolls back failed %s schema reads', async (engine) => {
+      const query = jest.fn().mockImplementation(async (sql) => {
+        if (typeof sql === 'object' || /information_schema/i.test(sql)) throw new Error('schema failed')
+        return engine === 'mysql' ? [[]] : { rows: [] }
+      })
+      const end = jest.fn().mockResolvedValue(undefined)
+      require('mysql2/promise').createConnection.mockResolvedValue({ query, end })
+      require('pg').Client.mockImplementation(() => ({ query, end, connect: jest.fn().mockResolvedValue(undefined) }))
+      const server = {
+        tool: jest.fn().mockImplementation((_n, _d, _s, cb) => { toolCallback = cb }),
+      } as unknown as McpServer
+      const client = {
+        getDbCredentials: jest.fn().mockResolvedValue({
+          name: 'MAIN', engine, host: 'localhost', port: 1234,
+          database: 'test', user: 'user', password: 'pass',
+        }),
+      } as unknown as ApiClient
+      registerDbSchemasTool(server, client)
+      expect(await toolCallback({ name: 'MAIN' })).toEqual({
+        content: [{ type: 'text', text: 'Error: schema failed' }], isError: true,
+      })
+      expect(query).toHaveBeenLastCalledWith('ROLLBACK')
+      expect(end).toHaveBeenCalledTimes(1)
     })
 
     it('should handle errors', async () => {
