@@ -2137,6 +2137,91 @@ describe('runPlaywrightSubprocess', () => {
     expect(child.kill).not.toHaveBeenCalled()
   })
 
+  it('keeps completed results when shutdown arrives after exit but before close', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    try {
+      const controller = new AbortController()
+      const child = new EventEmitter() as any
+      child.stdout = new EventEmitter()
+      child.stderr = new EventEmitter()
+      child.kill = jest.fn()
+      mockSpawn.mockImplementation(((_bin: string, _args: string[], opts: any) => {
+        nodeFs.writeFileSync(opts.env.E2E_JSON_OUTPUT, makePlaywrightJson([
+          { title: 'completed test', status: 'passed' },
+        ]))
+        return child
+      }) as any)
+      const executionId = uniqueExecutionId('abort-after-exit-close')
+      const promise = runPlaywrightSubprocess({
+        script: 'test', executionId, timeoutMs: 100, signal: controller.signal,
+      })
+      await waitForSpawn()
+      child.emit('exit', 0, null)
+      controller.abort()
+      expect(child.kill).not.toHaveBeenCalled()
+      // The old execution timeout must not interrupt the completed child either.
+      jest.advanceTimersByTime(101)
+      expect(child.kill).not.toHaveBeenCalled()
+      child.emit('close', 0)
+      const result = await promise
+      expect(result).toMatchObject({ success: true, totalTests: 1, passedTests: 1, failedTests: 0 })
+      expect(result.aborted).not.toBe(true)
+      expect(result.timedOut).not.toBe(true)
+      expect(result.steps).toHaveLength(1)
+      expect(result.errorOutput).toBeUndefined()
+      expect(jest.getTimerCount()).toBe(0)
+      expect(nodeFs.existsSync(runDirFor(executionId))).toBe(false)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it.each([0, 1, null])('resolves normally within the final deadline after exit code %s when close never arrives', async (code) => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate'] })
+    try {
+      const controller = new AbortController()
+      const child = new EventEmitter() as any
+      child.stdout = new EventEmitter()
+      child.stderr = new EventEmitter()
+      child.kill = jest.fn()
+      mockSpawn.mockImplementation(((_bin: string, _args: string[], opts: any) => {
+        nodeFs.writeFileSync(opts.env.E2E_JSON_OUTPUT, makePlaywrightJson([
+          { title: 'completed test', status: code === 0 ? 'passed' : 'failed', error: code === 0 ? undefined : 'Assertion failed' },
+        ]))
+        return child
+      }) as any)
+      const executionId = uniqueExecutionId('abort-after-exit-deadline')
+      const removeListener = jest.spyOn(controller.signal, 'removeEventListener')
+      const promise = runPlaywrightSubprocess({
+        script: 'test', executionId, timeoutMs: 100, signal: controller.signal,
+      })
+      await waitForSpawn()
+      child.stderr.emit('data', Buffer.from('Child diagnostics'))
+      child.emit('exit', code, code === null ? 'SIGTERM' : null)
+      controller.abort()
+      jest.advanceTimersByTime(FORCE_RESOLVE_AFTER_SIGKILL_MS - 1)
+      // JSON is only read and the run directory removed after resolution.
+      expect(nodeFs.existsSync(runDirFor(executionId))).toBe(true)
+      jest.advanceTimersByTime(1)
+      const result = await promise
+      expect(child.kill).not.toHaveBeenCalled()
+      expect(result).toMatchObject({
+        success: code === 0, totalTests: 1, passedTests: code === 0 ? 1 : 0, failedTests: code === 0 ? 0 : 1,
+      })
+      expect(result.aborted).not.toBe(true)
+      expect(result.timedOut).not.toBe(true)
+      expect(result.steps).toHaveLength(1)
+      expect(result.errorOutput).toBe(code === 0 ? undefined : 'Child diagnostics')
+      expect(removeListener).toHaveBeenCalledWith('abort', expect.any(Function))
+      expect(jest.getTimerCount()).toBe(0)
+      expect(nodeFs.existsSync(runDirFor(executionId))).toBe(false)
+      child.emit('close', code)
+      expect(child.kill).not.toHaveBeenCalled()
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
   it('recovers partial results after a shutdown abort sends SIGINT', async () => {
     const controller = new AbortController()
     const child = new EventEmitter() as any

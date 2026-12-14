@@ -981,6 +981,12 @@ function spawnPlaywright(
 
     let timedOut = false
     let aborted = false
+    let exited = false
+    let exitCode: number | null = null
+    child.on('exit', (code) => {
+      exited = true
+      exitCode = code
+    })
     let sigkillTimer: ReturnType<typeof setTimeout> | undefined
     let forceResolveTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -1009,9 +1015,21 @@ function spawnPlaywright(
       clearAllTimers()
       reject(err)
     }
+    const resolveNormalExit = (code: number | null): void => {
+      // Playwright exits with non-zero on test failures, which is expected.
+      // Let the JSON output determine success, preserving stderr on failure.
+      logger.info(`[playwright-subprocess] Process exited with code ${code}`)
+      settleResolve({ errorOutput: code !== 0 ? stderrOutput : '', timedOut: false, aborted: false, started: true })
+    }
 
     const stop = (becauseShutdown: boolean): void => {
       if (settled || timedOut || aborted) return
+      if (becauseShutdown && exited) {
+        clearTimeout(timer)
+        // Bound pipe draining to 5s, within the 119s shutdown margin's 10s stop budget.
+        forceResolveTimer = setTimeout(() => resolveNormalExit(exitCode), FORCE_RESOLVE_AFTER_SIGKILL_MS)
+        return
+      }
       aborted = becauseShutdown
       timedOut = !becauseShutdown
       clearTimeout(timer)
@@ -1068,10 +1086,7 @@ function spawnPlaywright(
         settleResolve({ errorOutput: stderrOutput, timedOut, aborted, started: true })
         return
       }
-      // Playwright exits with non-zero on test failures, which is expected
-      // We resolve in all cases and let the JSON output determine success
-      logger.info(`[playwright-subprocess] Process exited with code ${code}`)
-      settleResolve({ errorOutput: code !== 0 ? stderrOutput : '', timedOut: false, started: true })
+      resolveNormalExit(code)
     })
 
     child.on('error', (err) => {
