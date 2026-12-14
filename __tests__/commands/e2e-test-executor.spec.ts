@@ -911,13 +911,12 @@ describe('e2e-test-executor', () => {
     )
   })
 
-  it.each(['before', 'environment', 'environment-reject', 'running', 'support', 'support-reject'])(
+  it.each(['before', 'environment', 'running', 'support', 'support-reject'])(
     'stops playwright preparation on shutdown (%s)', async stage => {
       const controller = new AbortController()
       if (stage === 'before') controller.abort()
       if (stage.startsWith('environment')) mockClient.getE2eEnvironmentVariables.mockImplementationOnce(async () => {
         controller.abort()
-        if (stage.endsWith('reject')) throw new Error('request failed')
         return {}
       })
       mockClient.updateE2eExecutionStatus.mockImplementationOnce(async () => {
@@ -931,7 +930,8 @@ describe('e2e-test-executor', () => {
       const result = await executeE2eTest({ ...baseOptions, signal: controller.signal,
         payload: { ...baseOptions.payload, executionMethod: 'playwright', playwrightScript: 'test script' },
       })
-      expect(mockClient.getE2eEnvironmentVariables).toHaveBeenCalledTimes(stage === 'before' ? 0 : 1)
+      expect(mockClient.getE2eEnvironmentVariables).toHaveBeenCalledTimes(1)
+      expect(mockClient.getE2eEnvironmentVariables).toHaveBeenCalledWith('cmd-1', 'agent-1')
       expect(mockClient.getE2eSupportFiles).toHaveBeenCalledTimes(stage.startsWith('support') ? 1 : 0)
       expect(playwrightSubprocessExecutor.runPlaywrightSubprocess).not.toHaveBeenCalled()
       expect(mockClient.reportE2eTestStep).not.toHaveBeenCalled()
@@ -942,7 +942,35 @@ describe('e2e-test-executor', () => {
       expect(finals).toHaveLength(1)
       expect(finals[0]).toMatchObject({ status: 'error', totalSteps: 0, passedSteps: 0, failedSteps: 0, evidenceStatus: 'incomplete' })
       expect(finals[0]).not.toHaveProperty('testOutcome')
-      expect(finals[0].errorMessage).toMatch(/^Playwright subprocess stopped because the agent is shutting down.*preparation/)
+      expect(finals[0].errorMessage).toBe(
+        'Playwright subprocess stopped because the agent is shutting down during preparation; no subprocess was started',
+      )
+      expect(result.e2eConfigurationCompletion).toEqual({ executionId: 'exec-1' })
+    })
+
+  it.each(['before', 'during'])(
+    'preserves admission failure when shutdown occurs %s admission', async stage => {
+      const controller = new AbortController()
+      if (stage === 'before') controller.abort()
+      mockClient.getE2eEnvironmentVariables.mockImplementationOnce(async () => {
+        if (stage === 'during') controller.abort()
+        throw new Error('request failed')
+      })
+      const result = await executeE2eTest({ ...baseOptions, signal: controller.signal,
+        payload: { ...baseOptions.payload, executionMethod: 'playwright', playwrightScript: 'test script' },
+      })
+      const message = 'E2E configuration admission or variable retrieval failed'
+      expect(mockClient.getE2eEnvironmentVariables).toHaveBeenCalledTimes(1)
+      expect(mockClient.getE2eEnvironmentVariables).toHaveBeenCalledWith('cmd-1', 'agent-1')
+      expect(result.success).toBe(false)
+      expect(result.error).toBe(message)
+      expect(mockClient.updateE2eExecutionStatus).toHaveBeenCalledTimes(1)
+      expect(mockClient.updateE2eExecutionStatus).toHaveBeenCalledWith(
+        'mbc', 'MBC_01', 'exec-1', expect.objectContaining({ status: 'error', errorMessage: message }),
+      )
+      expect(mockClient.getE2eSupportFiles).not.toHaveBeenCalled()
+      expect(playwrightSubprocessExecutor.runPlaywrightSubprocess).not.toHaveBeenCalled()
+      expect(mockClient.reportE2eTestStep).not.toHaveBeenCalled()
       expect(result.e2eConfigurationCompletion).toEqual({ executionId: 'exec-1' })
     })
 

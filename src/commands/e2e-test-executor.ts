@@ -210,15 +210,14 @@ async function executeE2eTestInner(
   const preparationInterrupted = (): boolean =>
     Boolean(playwrightScript && executionMethod === 'playwright' && options.signal?.aborted)
   const preparation = { client, tenantCode, projectCode, executionId, testCaseId, startTime }
-  if (preparationInterrupted()) return reportPlaywrightPreparationInterrupted(preparation)
 
   // Every mode must pass command-bound admission, including jobs without an
   // environment. Otherwise old AI/script jobs could start after cutover.
+  // Always send admission: 33s admission + 33s final status + 33s submitResult = 99s, within the 119s shutdown margin.
   let environmentVariables: Record<string, string>
   try {
     environmentVariables = await client.getE2eEnvironmentVariables(options.commandId, agentId)
   } catch {
-    if (preparationInterrupted()) return reportPlaywrightPreparationInterrupted(preparation)
     const message = 'E2E configuration admission or variable retrieval failed'
     logger.error(`[e2e_test] ${message}`)
     await reportExecutionStatus(client, tenantCode, projectCode, executionId, 'error', Date.now() - startTime, message, testCaseId)
