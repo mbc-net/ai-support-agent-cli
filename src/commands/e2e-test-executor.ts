@@ -34,10 +34,11 @@ const TRUNCATED_HEAD_MARKER = '[...truncated] '
 
 /**
  * Leading line(s) the Playwright subprocess executor prepends to errorOutput on
- * a timeout (`Playwright subprocess timed out after …`). They state the cause
+ * a timeout or shutdown interruption. They state the cause
  * and must survive tail-keeping truncation of the stderr that follows them.
  */
 const TIMEOUT_NOTE_PREFIX = 'Playwright subprocess timed out'
+const SHUTDOWN_NOTE_PREFIX = 'Playwright subprocess stopped because the agent is shutting down'
 
 const PLAYWRIGHT_SUBPROCESS_TIMEOUT_KEY = 'E2E_PLAYWRIGHT_SUBPROCESS_TIMEOUT_SECONDS'
 // Applies to both the subprocess and each test. Leave time for environment and
@@ -61,14 +62,14 @@ function truncateWithinLimit(text: string, limit: number): string {
 }
 
 /**
- * Bound the Playwright errorOutput to `limit` chars: leading timeout note
+ * Bound the Playwright errorOutput to `limit` chars: leading timeout/shutdown note
  * line(s) are kept verbatim, and only the stderr after them is cut (tail kept).
  */
 function boundErrorOutput(output: string, limit: number): string {
   if (output.length <= limit) return output
   const lines = output.split('\n')
   let noteLines = 0
-  while (noteLines < lines.length && lines[noteLines].startsWith(TIMEOUT_NOTE_PREFIX)) noteLines++
+  while (noteLines < lines.length && (lines[noteLines].startsWith(TIMEOUT_NOTE_PREFIX) || lines[noteLines].startsWith(SHUTDOWN_NOTE_PREFIX))) noteLines++
   if (noteLines === 0) return truncateKeepingTail(output, limit)
   const head = lines.slice(0, noteLines).join('\n')
   const rest = lines.slice(noteLines).join('\n')
@@ -77,6 +78,8 @@ function boundErrorOutput(output: string, limit: number): string {
 
 /** Options for E2E test execution */
 export interface ExecuteE2eTestOptions extends AgentExecutionContext {
+  /** Only the Playwright subprocess mode consumes shutdown cancellation. */
+  signal?: AbortSignal
   onChildProcess?: (child: import('child_process').ChildProcess) => void
   onTerminationUnconfirmed?: () => void
   payload: Record<string, unknown>
@@ -204,8 +207,13 @@ async function executeE2eTestInner(
 
   const testCaseId = parseString(payload.testCaseId) ?? undefined
 
+  const preparationInterrupted = (): boolean =>
+    Boolean(playwrightScript && executionMethod === 'playwright' && options.signal?.aborted)
+  const preparation = { client, tenantCode, projectCode, executionId, testCaseId, startTime }
+
   // Every mode must pass command-bound admission, including jobs without an
   // environment. Otherwise old AI/script jobs could start after cutover.
+  // Always send admission: 33s admission + 33s final status + 33s submitResult = 99s, within the 119s shutdown margin.
   let environmentVariables: Record<string, string>
   try {
     environmentVariables = await client.getE2eEnvironmentVariables(options.commandId, agentId)
@@ -216,12 +224,16 @@ async function executeE2eTestInner(
     return errorResult(message)
   }
 
+  if (preparationInterrupted()) return reportPlaywrightPreparationInterrupted(preparation)
+
   // API にステータス running を報告
   await reportExecutionStatus(
     client, tenantCode, projectCode, executionId, 'running',
     undefined, undefined, testCaseId,
     steps?.length ? { totalSteps: steps.length } : undefined,
   )
+
+  if (preparationInterrupted()) return reportPlaywrightPreparationInterrupted(preparation)
 
   // スクリプト実行モード判定
   if (playwrightScript && executionMethod === 'playwright') {
@@ -361,6 +373,19 @@ interface PlaywrightSubprocessModeParams extends ExecuteE2eTestOptions {
   startTime: number
 }
 
+/** No child was started: use the same terminal-report path as timeout validation errors. */
+async function reportPlaywrightPreparationInterrupted(
+  params: Pick<PlaywrightSubprocessModeParams, 'client' | 'tenantCode' | 'projectCode' | 'executionId' | 'testCaseId' | 'startTime'>,
+): Promise<CommandResult> {
+  const message = `${SHUTDOWN_NOTE_PREFIX} during preparation; no subprocess was started`
+  await reportExecutionStatus(
+    params.client, params.tenantCode, params.projectCode, params.executionId,
+    'error', Date.now() - params.startTime, message, params.testCaseId,
+    { totalSteps: 0, passedSteps: 0, failedSteps: 0, evidenceStatus: 'incomplete' },
+  )
+  return errorResult(message)
+}
+
 /**
  * Playwright subprocess モード
  *
@@ -373,6 +398,8 @@ async function executePlaywrightSubprocessMode(
     client, tenantCode, projectCode, executionId, testCaseId, playwrightScript, targetUrl, basicAuth,
     startTime,
   } = params
+
+  if (params.signal?.aborted) return reportPlaywrightPreparationInterrupted(params)
 
   const { environmentVariables } = params
   const configuredTimeout = environmentVariables?.[PLAYWRIGHT_SUBPROCESS_TIMEOUT_KEY]
@@ -417,6 +444,7 @@ async function executePlaywrightSubprocessMode(
   // プロジェクト共有サポートファイル（lib/ 等）の取得。環境変数取得の「失敗→error」とは
   // 意図的に異なり、取得失敗は実行エラーにしない（旧 API サーバー相手でも import を
   // 使わない spec は従来どおり動く必要があるため）。
+  if (params.signal?.aborted) return reportPlaywrightPreparationInterrupted(params)
   let supportFiles: E2eSupportFile[] = []
   try {
     supportFiles = await client.getE2eSupportFiles(tenantCode, projectCode)
@@ -426,6 +454,8 @@ async function executePlaywrightSubprocessMode(
     )
   }
 
+  if (params.signal?.aborted) return reportPlaywrightPreparationInterrupted(params)
+
   // captureStepScreenshots defaults to true; only an explicit `false`
   // (boolean or the string "false") disables the harness-level auto-capture.
   const captureStepScreenshots = parseBooleanDefaultTrue(params.payload.captureStepScreenshots)
@@ -434,6 +464,7 @@ async function executePlaywrightSubprocessMode(
   try {
     subprocessResult = await runPlaywrightSubprocess({
       onChildProcess: params.onChildProcess,
+      signal: params.signal,
       script: playwrightScript,
       executionId,
       baseUrl: targetUrl,
@@ -454,6 +485,10 @@ async function executePlaywrightSubprocessMode(
     return errorResult(`Playwright subprocess error: ${errorMessage}`)
   }
 
+  // Preparation can also be interrupted while the runner writes its files.
+  // No child was started, so there is no termination left to confirm.
+  if (subprocessResult.notStarted) return reportPlaywrightPreparationInterrupted(params)
+
   // Report each step. These per-step reports carry the RECOVERED partial
   // failures (the true cause on a timeout) to the API, so a failure here is not
   // cosmetic — it means real evidence may never reach the operator. Escalate to
@@ -465,8 +500,21 @@ async function executePlaywrightSubprocessMode(
   // body-size rejection) is surfaced in the aggregate errorMessage so an
   // operator can see WHY evidence is missing without reading agent logs.
   let firstStepReportFailureReason: string | undefined
-  for (let i = 0; i < subprocessResult.steps.length; i++) {
-    const step = subprocessResult.steps[i]
+  // Only the subprocess result describes execution interruption; a later signal
+  // stops evidence uploads without discarding the test outcome. Timeout wins a stop race.
+  const shutdownInterrupted = Boolean(subprocessResult.aborted && !subprocessResult.timedOut)
+  // Shutdown reserves the remaining drain budget for final status + submitResult.
+  // Keep recovered counts below, but skip step/screenshot uploads entirely.
+  const stepsToReport = shutdownInterrupted ? [] : subprocessResult.steps
+  let uploadedSteps = 0
+  let skippedSteps = 0
+  for (let i = 0; i < stepsToReport.length; i++) {
+    if (params.signal?.aborted) {
+      skippedSteps = stepsToReport.length - i
+      break
+    }
+    // An in-flight upload may finish: the shutdown margin reserves one full API retry budget for it.
+    const step = stepsToReport[i]
     try {
       await client.reportE2eTestStep(tenantCode, projectCode, executionId, {
         testCaseId,
@@ -481,6 +529,7 @@ async function executePlaywrightSubprocessMode(
         // screenshotPath is a local filesystem path that the API cannot access;
         // do not send it as screenshotUrl — omit it from the API payload entirely.
       })
+      uploadedSteps++
     } catch (err: unknown) {
       stepReportFailures++
       // Bounded: a non-Axios error (or a huge server message) must not blow up
@@ -494,6 +543,9 @@ async function executePlaywrightSubprocessMode(
     }
   }
 
+  // Rejected uploads were attempted; only steps skipped at the loop boundary
+  // count as interrupted evidence uploads, even if the final upload saw a signal.
+  const evidenceUploadInterrupted = !shutdownInterrupted && skippedSteps > 0
   const duration = Date.now() - startTime
   // On timeout the subprocess now resolves (no throw) so partial per-test
   // failures — reported as steps just above — are never lost. Reflect reality:
@@ -514,7 +566,11 @@ async function executePlaywrightSubprocessMode(
   // that is an execution error, not a test failure (design 9.3 row 5).
   const producedNoResult = !subprocessResult.success && subprocessResult.steps.length === 0
   let finalStatus: string
-  if (subprocessResult.success) {
+  if (shutdownInterrupted || (evidenceUploadInterrupted && !subprocessResult.timedOut)) {
+    // Missing evidence is an execution error (design 9.3). A timeout retains its
+    // existing status/outcome rules even when shutdown skips partial evidence.
+    finalStatus = 'error'
+  } else if (subprocessResult.success) {
     finalStatus = stepReportNote ? 'error' : 'passed'
   } else if (producedNoResult) {
     finalStatus = 'error'
@@ -535,35 +591,48 @@ async function executePlaywrightSubprocessMode(
   // (itself bounded via the 500-char reason) is never cut and the whole
   // message stays within the same limit reportExecutionStatus enforces.
   let errorMessage: string | undefined
-  if (subprocessResult.success) {
+  if (subprocessResult.success && !shutdownInterrupted && !evidenceUploadInterrupted) {
     errorMessage = stepReportNote
       ? `Tests passed but ${stepReportNote}; evidence is incomplete (first failure: ${firstStepReportFailureReason})`
       : undefined
   } else {
-    const note = stepReportNote
-      ? ` (${stepReportNote}; first failure: ${firstStepReportFailureReason})`
-      : ''
-    const output = subprocessResult.errorOutput
+    const interruptionNote = shutdownInterrupted
+      ? 'step evidence was not uploaded because the agent is shutting down'
+      : evidenceUploadInterrupted
+      ? `step evidence uploads stopped because the agent is shutting down (${uploadedSteps}/${subprocessResult.steps.length} uploaded)`
+      : undefined
+    const notes = [
+      interruptionNote,
+      stepReportNote && `${stepReportNote}; first failure: ${firstStepReportFailureReason}`,
+    ].filter(Boolean)
+    const note = notes.length > 0 ? ` (${notes.join('; ')})` : ''
+    let output = subprocessResult.success && evidenceUploadInterrupted
+      ? 'Tests passed; evidence is incomplete'
+      : subprocessResult.errorOutput
       ?? (producedNoResult
         ? 'Playwright subprocess produced no test results'
         : `${subprocessResult.failedTests} test(s) failed`)
+    if (shutdownInterrupted && !output.startsWith(SHUTDOWN_NOTE_PREFIX)) {
+      output = `${SHUTDOWN_NOTE_PREFIX}\n${output}`
+    }
     errorMessage = boundErrorOutput(output, E2E_ERROR_MESSAGE_MAX_LENGTH - note.length) + note
   }
 
   // Design 9.3: carry the test's own outcome separately from the execution
-  // status. testOutcome is omitted when the test never produced a result.
+  // status. testOutcome is omitted when shutdown interrupted the run or the
+  // test never produced a result.
   // evidenceStatus is sent ONLY as 'incomplete' (a step report was rejected,
   // the run timed out, or there is no evidence at all): 'complete' is reserved for the API after
   // the S3 manifest check (phase C), so in phase A it is never sent and an
   // absent value means legacy. Older API versions without these DTO fields
   // strip them (whitelist), which is harmless.
-  const testOutcome = subprocessResult.success
+  const testOutcome = shutdownInterrupted ? undefined : subprocessResult.success
     ? 'passed'
     : producedNoResult ? undefined : 'failed'
-  // A timeout means the run was cut short: even recovered partial results are
+  // A timeout or shutdown means the run was cut short: even recovered partial results are
   // not the full evidence.
-  if (subprocessResult.timedOut || producedNoResult) params.onTerminationUnconfirmed?.()
-  const evidenceIncomplete = stepReportNote !== undefined || producedNoResult || Boolean(subprocessResult.timedOut)
+  if (shutdownInterrupted || subprocessResult.timedOut || producedNoResult) params.onTerminationUnconfirmed?.()
+  const evidenceIncomplete = evidenceUploadInterrupted || stepReportNote !== undefined || producedNoResult || Boolean(subprocessResult.timedOut || shutdownInterrupted)
 
   await reportExecutionStatus(
     client, tenantCode, projectCode, executionId,

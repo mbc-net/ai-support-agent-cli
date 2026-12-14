@@ -1,4 +1,7 @@
 import { ChildProcessManager } from '../src/child-process-manager'
+import { API_BASE_DELAY_MS, API_MAX_RETRIES, API_REQUEST_TIMEOUT, PLAYWRIGHT_SHUTDOWN_ABORT_MARGIN_MS, SHUTDOWN_DRAIN_TIMEOUT_MS } from '../src/constants'
+import { FORCE_RESOLVE_AFTER_SIGKILL_MS, SIGKILL_GRACE_MS } from '../src/browser/playwright-subprocess-executor'
+import { calculateBackoff } from '../src/retry-strategy'
 import { AGENT_RELEASE_REQUEST_TIMEOUT_MS, CHILD_PROCESS_MAX_RESTARTS, CHILD_PROCESS_STOP_TIMEOUT_MS, FORK_SHUTDOWN_DRAIN_TIMEOUT_MS, SENTRY_FLUSH_TIMEOUT_MS, SHUTDOWN_GRACE_PERIOD_SECONDS } from '../src/constants'
 
 jest.mock('child_process', () => ({
@@ -663,6 +666,19 @@ describe('shutdown message drain timeout value', () => {
 })
 
 describe('constant invariants', () => {
+  it('Playwright shutdown margin covers stopping, one step upload and both final API requests including retries', () => {
+    // reportE2eTestStep (postVoid), updateE2eExecutionStatus (putVoid), and submitResult (postVoid) use
+    // the default ApiClient RetryStrategy. Jitter can only shorten the delay.
+    let requestBudgetMs = API_MAX_RETRIES * API_REQUEST_TIMEOUT
+    for (let attempt = 0; attempt < API_MAX_RETRIES - 1; attempt++) {
+      requestBudgetMs += calculateBackoff({ baseDelayMs: API_BASE_DELAY_MS, attempt, jitter: false })
+    }
+    const worstCaseMs = SIGKILL_GRACE_MS + FORCE_RESOLVE_AFTER_SIGKILL_MS + 3 * requestBudgetMs
+    expect(PLAYWRIGHT_SHUTDOWN_ABORT_MARGIN_MS).toBeGreaterThanOrEqual(worstCaseMs)
+    expect(PLAYWRIGHT_SHUTDOWN_ABORT_MARGIN_MS).toBeLessThan(SHUTDOWN_DRAIN_TIMEOUT_MS)
+    expect(PLAYWRIGHT_SHUTDOWN_ABORT_MARGIN_MS).toBeLessThan(FORK_SHUTDOWN_DRAIN_TIMEOUT_MS)
+  })
+
   it('CHILD_PROCESS_STOP_TIMEOUT_MS was raised to comfortably exceed the new (300s) fork drain budget', () => {
     // Guards against the constant silently regressing back toward the old
     // 14000ms value, which would no longer leave any margin over the raised

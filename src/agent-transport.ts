@@ -57,6 +57,8 @@ export interface TransportState {
    * Defaults to false.
    */
   draining: boolean
+  /** Shared with already-dispatched Playwright commands; aborted near the drain deadline. */
+  shutdownAbortController?: AbortController
 }
 
 export interface TransportDeps {
@@ -570,6 +572,7 @@ async function processCommand(
     const e2eBrowserOwner = ctx.transportState.vsCodeWs
     const result = await executeCommand(detail.type, trustedPayload, {
       commandId,
+      signal: ctx.transportState.shutdownAbortController?.signal,
       client: deps.client,
       serverConfig: ctx.configSyncState.serverConfig ?? undefined,
       activeChatMode: ctx.configSyncState.activeChatMode,
