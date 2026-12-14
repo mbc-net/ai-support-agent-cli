@@ -1944,7 +1944,11 @@ describe('runPlaywrightSubprocess', () => {
 
   it('should ignore errors during run directory cleanup', async () => {
     setupSpawn({ resultJson: makePlaywrightJson([{ title: 'Test', status: 'passed' }]) })
-    const rmSpy = jest.spyOn(fs, 'rm').mockRejectedValueOnce(new Error('Permission denied'))
+    const rm = fs.rm.bind(fs)
+    const rmSpy = jest.spyOn(fs, 'rm').mockImplementation((target, options) => {
+      if (options?.recursive) return Promise.reject(new Error('Permission denied'))
+      return rm(target, options)
+    })
 
     // Should not throw despite rm failure
     const result = await runPlaywrightSubprocess({
@@ -2060,6 +2064,63 @@ describe('runPlaywrightSubprocess', () => {
     } finally {
       spy.mockRestore()
     }
+  })
+
+  it('ignores stale result.json when shutdown aborts during support file preparation', async () => {
+    const executionId = uniqueExecutionId('stale-setup-abort')
+    const runDir = runDirFor(executionId)
+    const resultFile = path.join(runDir, 'result.json')
+    await fs.mkdir(runDir, { recursive: true })
+    await fs.writeFile(resultFile, makePlaywrightJson([
+      { title: 'Previous test one', status: 'passed' },
+      { title: 'Previous test two', status: 'passed' },
+    ]))
+
+    const controller = new AbortController()
+    const writeFile = fs.writeFile.bind(fs)
+    const writeSpy = jest.spyOn(fs, 'writeFile').mockImplementationOnce((...args: any[]) => {
+      controller.abort()
+      return (writeFile as any)(...args)
+    })
+    const readSpy = jest.spyOn(fs, 'readFile')
+    try {
+      const result = await runPlaywrightSubprocess({
+        script: 'test', executionId, signal: controller.signal,
+        supportFiles: [{ path: 'lib/helper.ts', content: 'export {}' }],
+      })
+      expect(result).toMatchObject({
+        success: false, aborted: true, totalTests: 0, passedTests: 0, failedTests: 0, steps: [],
+      })
+      expect(result.errorOutput).toBe('Playwright subprocess stopped because the agent is shutting down')
+      expect(mockSpawn).not.toHaveBeenCalled()
+      expect(readSpy).not.toHaveBeenCalledWith(resultFile, 'utf-8')
+      expect(nodeFs.existsSync(runDir)).toBe(false)
+    } finally {
+      writeSpy.mockRestore()
+      readSpy.mockRestore()
+    }
+  })
+
+  it('ignores stale result.json when the child exits without writing JSON', async () => {
+    const executionId = uniqueExecutionId('stale-no-json')
+    const runDir = runDirFor(executionId)
+    await fs.mkdir(runDir, { recursive: true })
+    await fs.writeFile(path.join(runDir, 'result.json'), makePlaywrightJson([
+      { title: 'Previous test one', status: 'passed' },
+      { title: 'Previous test two', status: 'passed' },
+    ]))
+    const capture: SpawnCapture = {}
+    setupSpawn({ exitCode: 1, stderrData: 'Child crashed before reporting', capture })
+
+    const result = await runPlaywrightSubprocess({ script: 'test', executionId })
+
+    expect(result).toMatchObject({
+      success: false, totalTests: 0, passedTests: 0, failedTests: 0, steps: [],
+      errorOutput: 'Child crashed before reporting',
+    })
+    expect(mockSpawn).toHaveBeenCalledTimes(1)
+    expect(capture.files).not.toHaveProperty('result.json')
+    expect(nodeFs.existsSync(runDir)).toBe(false)
   })
 
   it('removes the shutdown listener after a normal exit and does not interrupt the completed process', async () => {

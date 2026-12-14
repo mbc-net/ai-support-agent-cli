@@ -771,6 +771,10 @@ export async function runPlaywrightSubprocess(
     await fs.writeFile(specFile, script, { encoding: 'utf-8', mode: RUN_FILE_MODE })
     await fs.writeFile(configFile, buildRunConfig(httpCredentials !== undefined, timeoutMs), { encoding: 'utf-8', mode: RUN_FILE_MODE })
 
+    // A previous attempt with this executionId may have died before cleanup.
+    // Only accept JSON written by the child for this attempt.
+    await fs.rm(resultFile, { force: true })
+
     // Write the harness-level step-screenshot preload module unless disabled.
     // When present, its path is injected into the child's NODE_OPTIONS below.
     let patchModulePath: string | undefined
@@ -780,10 +784,12 @@ export async function runPlaywrightSubprocess(
     }
 
     // Run Playwright subprocess
-    const { errorOutput, timedOut, aborted } = await spawnPlaywright(
+    const { errorOutput, timedOut, aborted, started } = await spawnPlaywright(
       specFile, configFile, resultFile, baseUrl, timeoutMs, envVars, executionId, patchModulePath,
       httpCredentials, options.onChildProcess, options.signal,
     )
+
+    if (!started) return abortedResult()
 
     const stopNote = aborted ? SHUTDOWN_NOTE : `Playwright subprocess timed out after ${timeoutMs}ms`
 
@@ -847,6 +853,8 @@ export async function runPlaywrightSubprocess(
 
 /** Outcome of a spawned Playwright run. */
 interface SpawnPlaywrightOutcome {
+  /** False only when shutdown prevented the child from being spawned. */
+  started: boolean
   /**
    * Accumulated stderr. Non-empty on a non-zero exit or a timeout (so the true
    * cause is preserved); empty string on a clean pass.
@@ -882,7 +890,7 @@ function spawnPlaywright(
   return new Promise((resolve, reject) => {
     // Setup writes can race with shutdown; never launch an already cancelled run.
     if (signal?.aborted) {
-      resolve({ errorOutput: '', timedOut: false, aborted: true })
+      resolve({ errorOutput: '', timedOut: false, aborted: true, started: false })
       return
     }
     // Resolve the agent's bundled node_modules so the spec can import @playwright/test
@@ -1038,6 +1046,7 @@ function spawnPlaywright(
             `[playwright-subprocess] ${note}; force-resolving to avoid an indefinite hang`,
           )
           settleResolve({
+            started: true,
             errorOutput: stderrOutput ? `${note}\n${stderrOutput}` : note,
             timedOut,
             aborted,
@@ -1056,13 +1065,13 @@ function spawnPlaywright(
         logger.info(
           `[playwright-subprocess] Stopped process exited with code ${code}`,
         )
-        settleResolve({ errorOutput: stderrOutput, timedOut, aborted })
+        settleResolve({ errorOutput: stderrOutput, timedOut, aborted, started: true })
         return
       }
       // Playwright exits with non-zero on test failures, which is expected
       // We resolve in all cases and let the JSON output determine success
       logger.info(`[playwright-subprocess] Process exited with code ${code}`)
-      settleResolve({ errorOutput: code !== 0 ? stderrOutput : '', timedOut: false })
+      settleResolve({ errorOutput: code !== 0 ? stderrOutput : '', timedOut: false, started: true })
     })
 
     child.on('error', (err) => {
