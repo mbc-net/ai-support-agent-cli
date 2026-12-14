@@ -2041,7 +2041,7 @@ describe('runPlaywrightSubprocess', () => {
     const executionId = uniqueExecutionId('already-aborted')
     const result = await runPlaywrightSubprocess({ script: 'test', executionId, signal: controller.signal })
     expect(mockSpawn).not.toHaveBeenCalled()
-    expect(result).toMatchObject({ success: false, aborted: true, steps: [] })
+    expect(result).toMatchObject({ success: false, aborted: true, notStarted: true, steps: [] })
     expect(result.timedOut).not.toBe(true)
     expect(result.errorOutput).toContain('agent is shutting down')
     expect(nodeFs.existsSync(runDirFor(executionId))).toBe(false)
@@ -2058,7 +2058,7 @@ describe('runPlaywrightSubprocess', () => {
     try {
       const result = await runPlaywrightSubprocess({ script: 'test', executionId, signal: controller.signal })
       expect(mockSpawn).not.toHaveBeenCalled()
-      expect(result).toMatchObject({ success: false, aborted: true })
+      expect(result).toMatchObject({ success: false, aborted: true, notStarted: true })
       expect(result.errorOutput).toContain('agent is shutting down')
       expect(nodeFs.existsSync(runDirFor(executionId))).toBe(false)
     } finally {
@@ -2089,7 +2089,7 @@ describe('runPlaywrightSubprocess', () => {
         supportFiles: [{ path: 'lib/helper.ts', content: 'export {}' }],
       })
       expect(result).toMatchObject({
-        success: false, aborted: true, totalTests: 0, passedTests: 0, failedTests: 0, steps: [],
+        success: false, aborted: true, notStarted: true, totalTests: 0, passedTests: 0, failedTests: 0, steps: [],
       })
       expect(result.errorOutput).toBe('Playwright subprocess stopped because the agent is shutting down')
       expect(mockSpawn).not.toHaveBeenCalled()
@@ -2245,6 +2245,7 @@ describe('runPlaywrightSubprocess', () => {
     expect(child.kill).toHaveBeenCalledWith('SIGINT')
     const result = await promise
     expect(result).toMatchObject({ success: false, aborted: true, passedTests: 1 })
+    expect(result).not.toHaveProperty('notStarted')
     expect(result.steps).toHaveLength(1)
     expect(result.timedOut).not.toBe(true)
     expect(result.errorOutput).toContain('agent is shutting down')
@@ -2273,6 +2274,7 @@ describe('runPlaywrightSubprocess', () => {
       jest.useRealTimers()
       const result = await promise
       expect(result).toMatchObject({ success: false, aborted: true, steps: [] })
+      expect(result).not.toHaveProperty('notStarted')
       expect(result.timedOut).not.toBe(true)
       expect(result.errorOutput).toContain('agent is shutting down')
     } finally {

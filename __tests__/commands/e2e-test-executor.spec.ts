@@ -884,6 +884,33 @@ describe('e2e-test-executor', () => {
 
   // --- Playwright subprocess mode tests ---
 
+  it('acknowledges completion when shutdown stopped preparation before the subprocess started', async () => {
+    const controller = new AbortController()
+    ;(playwrightSubprocessExecutor.runPlaywrightSubprocess as jest.Mock).mockImplementationOnce(async () => {
+      controller.abort()
+      return {
+        success: false, aborted: true, notStarted: true,
+        totalTests: 0, passedTests: 0, failedTests: 0, steps: [],
+        errorOutput: 'Playwright subprocess stopped because the agent is shutting down',
+      }
+    })
+    const result = await executeE2eTest({ ...baseOptions, signal: controller.signal,
+      payload: { ...baseOptions.payload, executionMethod: 'playwright', playwrightScript: 'test script' },
+    })
+    const finals = mockClient.updateE2eExecutionStatus.mock.calls
+      .map((call: any[]) => call[3]).filter((status: any) => status.status !== 'running')
+    expect(finals).toHaveLength(1)
+    expect(finals[0]).toMatchObject({
+      status: 'error', totalSteps: 0, passedSteps: 0, failedSteps: 0, evidenceStatus: 'incomplete',
+    })
+    expect(finals[0]).not.toHaveProperty('testOutcome')
+    expect(mockClient.reportE2eTestStep).not.toHaveBeenCalled()
+    expect(result.e2eConfigurationCompletion).toEqual({ executionId: 'exec-1' })
+    expect(finals[0].errorMessage).toBe(
+      'Playwright subprocess stopped because the agent is shutting down during preparation; no subprocess was started',
+    )
+  })
+
   it.each(['before', 'environment', 'environment-reject', 'running', 'support', 'support-reject'])(
     'stops playwright preparation on shutdown (%s)', async stage => {
       const controller = new AbortController()

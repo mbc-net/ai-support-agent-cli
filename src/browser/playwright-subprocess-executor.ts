@@ -87,6 +87,8 @@ export interface PlaywrightSubprocessResult {
   timedOut?: boolean
   /** True when the agent shutdown signal stopped this run. */
   aborted?: boolean
+  /** True when shutdown interrupted preparation before any subprocess was started. */
+  notStarted?: true
 }
 
 /** Default timeout for subprocess execution (120 seconds) */
@@ -102,6 +104,7 @@ function abortedResult(): PlaywrightSubprocessResult {
     failedTests: 0,
     steps: [],
     aborted: true,
+    notStarted: true,
     errorOutput: SHUTDOWN_NOTE,
   }
 }

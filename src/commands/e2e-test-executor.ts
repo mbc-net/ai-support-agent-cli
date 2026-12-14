@@ -486,6 +486,10 @@ async function executePlaywrightSubprocessMode(
     return errorResult(`Playwright subprocess error: ${errorMessage}`)
   }
 
+  // Preparation can also be interrupted while the runner writes its files.
+  // No child was started, so there is no termination left to confirm.
+  if (subprocessResult.notStarted) return reportPlaywrightPreparationInterrupted(params)
+
   // Report each step. These per-step reports carry the RECOVERED partial
   // failures (the true cause on a timeout) to the API, so a failure here is not
   // cosmetic — it means real evidence may never reach the operator. Escalate to
