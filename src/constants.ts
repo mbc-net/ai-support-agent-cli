@@ -527,6 +527,23 @@ export const SSH_NO_HOST_CHECK_FLAGS = '-o StrictHostKeyChecking=no -o UserKnown
  * instead of an explicit release.
  */
 export const SHUTDOWN_DRAIN_TIMEOUT_MS = 300_000 // 5 minutes
+/**
+ * Stop Playwright before the drain deadline: SIGINT -> SIGKILL -> forced
+ * resolution takes at most SIGKILL_GRACE_MS (5s) + FORCE_RESOLVE_AFTER_SIGKILL_MS
+ * (5s). Keep this 10s stop allowance checked against the real executor constants
+ * by the shutdown margin invariant test (avoids importing the executor here).
+ * Every Playwright preparation request and step upload checks shutdown first.
+ * After abort, only one in-flight request (preparation or evidence upload),
+ * the final status request, and transport submitResult must finish before
+ * the command leaves inFlightCommands.
+ * Each uses API_MAX_RETRIES total attempts plus exponential backoff before all
+ * but the last attempt; jitter only reduces those delays. Currently each costs
+ * at most 3 * 10s + 1s + 2s = 33s, giving 10s + 3 * 33s + 10s = 119s.
+ * The final 10s covers drain polling, local cleanup, and scheduling overhead.
+ */
+export const PLAYWRIGHT_SHUTDOWN_ABORT_MARGIN_MS = 10_000 + 3 * (
+  API_MAX_RETRIES * API_REQUEST_TIMEOUT + API_BASE_DELAY_MS * (2 ** Math.max(0, API_MAX_RETRIES - 1) - 1)
+) + 10_000
 /** Poll interval while waiting for in-flight commands to finish draining. */
 export const SHUTDOWN_DRAIN_POLL_INTERVAL_MS = 250
 /**

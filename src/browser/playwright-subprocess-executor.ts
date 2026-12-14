@@ -16,6 +16,7 @@ import { logger } from '../logger'
 import type { E2eSupportFile } from '../types'
 
 export interface PlaywrightSubprocessOptions {
+  signal?: AbortSignal
   onChildProcess?: (child: import('child_process').ChildProcess) => void
   script: string
   executionId: string
@@ -84,10 +85,29 @@ export interface PlaywrightSubprocessResult {
    * failed) from "timed out with nothing recovered" (report as error).
    */
   timedOut?: boolean
+  /** True when the agent shutdown signal stopped this run. */
+  aborted?: boolean
+  /** True when shutdown interrupted preparation before any subprocess was started. */
+  notStarted?: true
 }
 
 /** Default timeout for subprocess execution (120 seconds) */
 const DEFAULT_TIMEOUT_MS = 120_000
+
+const SHUTDOWN_NOTE = 'Playwright subprocess stopped because the agent is shutting down'
+
+function abortedResult(): PlaywrightSubprocessResult {
+  return {
+    success: false,
+    totalTests: 0,
+    passedTests: 0,
+    failedTests: 0,
+    steps: [],
+    aborted: true,
+    notStarted: true,
+    errorOutput: SHUTDOWN_NOTE,
+  }
+}
 
 /**
  * Grace period after a timeout SIGINT before escalating to SIGKILL.
@@ -721,6 +741,8 @@ export async function runPlaywrightSubprocess(
     throw new Error('Invalid timeoutMs: must be a positive integer')
   }
 
+  if (options.signal?.aborted) return abortedResult()
+
   // Sanitize executionId to prevent path traversal
   if (!/^[a-zA-Z0-9_-]+$/.test(executionId)) {
     throw new Error(
@@ -752,6 +774,10 @@ export async function runPlaywrightSubprocess(
     await fs.writeFile(specFile, script, { encoding: 'utf-8', mode: RUN_FILE_MODE })
     await fs.writeFile(configFile, buildRunConfig(httpCredentials !== undefined, timeoutMs), { encoding: 'utf-8', mode: RUN_FILE_MODE })
 
+    // A previous attempt with this executionId may have died before cleanup.
+    // Only accept JSON written by the child for this attempt.
+    await fs.rm(resultFile, { force: true })
+
     // Write the harness-level step-screenshot preload module unless disabled.
     // When present, its path is injected into the child's NODE_OPTIONS below.
     let patchModulePath: string | undefined
@@ -761,24 +787,26 @@ export async function runPlaywrightSubprocess(
     }
 
     // Run Playwright subprocess
-    const { errorOutput, timedOut } = await spawnPlaywright(
+    const { errorOutput, timedOut, aborted, started } = await spawnPlaywright(
       specFile, configFile, resultFile, baseUrl, timeoutMs, envVars, executionId, patchModulePath,
-      httpCredentials, options.onChildProcess,
+      httpCredentials, options.onChildProcess, options.signal,
     )
 
-    const timeoutNote = `Playwright subprocess timed out after ${timeoutMs}ms`
+    if (!started) return abortedResult()
+
+    const stopNote = aborted ? SHUTDOWN_NOTE : `Playwright subprocess timed out after ${timeoutMs}ms`
 
     // Read and parse the JSON output
     let jsonContent: string
     try {
       jsonContent = await fs.readFile(resultFile, 'utf-8')
     } catch {
-      // No JSON at all. On timeout this is a true hard death (even the graceful
-      // SIGINT could not flush anything): surface the timeout as the cause,
+      // No JSON at all. A stopped run has no recoverable evidence (even the graceful
+      // SIGINT could not flush anything): surface the stopping reason as the cause,
       // with the accumulated stderr appended when present. Do not swallow it.
-      if (timedOut) {
+      if (timedOut || aborted) {
         logger.warn(
-          `[playwright-subprocess] JSON output not found after timeout for execution ${executionId}`,
+          `[playwright-subprocess] JSON output not found after stopping execution ${executionId}`,
         )
         return {
           success: false,
@@ -786,8 +814,8 @@ export async function runPlaywrightSubprocess(
           passedTests: 0,
           failedTests: 0,
           steps: [],
-          timedOut: true,
-          errorOutput: errorOutput ? `${timeoutNote}\n${errorOutput}` : timeoutNote,
+          ...(aborted ? { aborted: true } : { timedOut: true }),
+          errorOutput: errorOutput ? `${stopNote}\n${errorOutput}` : stopNote,
         }
       }
       logger.warn(`[playwright-subprocess] JSON output not found for execution ${executionId}`)
@@ -803,17 +831,15 @@ export async function runPlaywrightSubprocess(
 
     const result = parsePlaywrightJsonOutput(jsonContent)
 
-    // Timed out but a partial result.json WAS flushed by the graceful SIGINT:
-    // keep the recovered per-test failures, but force success=false, mark
-    // timedOut, and prepend the timeout note to errorOutput so the timeout is
-    // never hidden behind the partial results.
-    if (timedOut) {
-      const note = `${timeoutNote} (partial results recovered)`
+    // A stopped run can still flush partial evidence through graceful SIGINT.
+    // Keep that evidence and always surface the stopping reason.
+    if (timedOut || aborted) {
+      const note = `${stopNote} (partial results recovered)`
       const detail = errorOutput || result.errorOutput
       return {
         ...result,
         success: false,
-        timedOut: true,
+        ...(aborted ? { aborted: true } : { timedOut: true }),
         errorOutput: detail ? `${note}\n${detail}` : note,
       }
     }
@@ -830,6 +856,8 @@ export async function runPlaywrightSubprocess(
 
 /** Outcome of a spawned Playwright run. */
 interface SpawnPlaywrightOutcome {
+  /** False only when shutdown prevented the child from being spawned. */
+  started: boolean
   /**
    * Accumulated stderr. Non-empty on a non-zero exit or a timeout (so the true
    * cause is preserved); empty string on a clean pass.
@@ -837,12 +865,13 @@ interface SpawnPlaywrightOutcome {
   errorOutput: string
   /** True when the whole-subprocess timeout fired (graceful SIGINT was sent). */
   timedOut: boolean
+  aborted?: boolean
 }
 
 /**
  * Spawn the Playwright CLI process and wait for it to finish.
  *
- * On timeout it does NOT reject: it sends SIGINT first so Playwright can flush
+ * On timeout or shutdown abort it does NOT reject: it sends SIGINT first so Playwright can flush
  * a partial `result.json`, waits `SIGKILL_GRACE_MS`, then force-kills if still
  * alive, and finally resolves with `{ timedOut: true }` plus the accumulated
  * stderr so the caller can recover the partial results and surface the cause.
@@ -859,8 +888,14 @@ function spawnPlaywright(
   patchModulePath: string | undefined,
   httpCredentials: { username: string; password: string } | undefined,
   onChildProcess?: (child: import('child_process').ChildProcess) => void,
+  signal?: AbortSignal,
 ): Promise<SpawnPlaywrightOutcome> {
   return new Promise((resolve, reject) => {
+    // Setup writes can race with shutdown; never launch an already cancelled run.
+    if (signal?.aborted) {
+      resolve({ errorOutput: '', timedOut: false, aborted: true, started: false })
+      return
+    }
     // Resolve the agent's bundled node_modules so the spec can import @playwright/test
     const agentRootDir = path.join(__dirname, '..', '..')
     const nodeModulesDir = path.join(agentRootDir, 'node_modules')
@@ -919,8 +954,6 @@ function spawnPlaywright(
       stdio: ['ignore', 'pipe', 'pipe'],
     })
 
-    onChildProcess?.(child)
-
     let stderrOutput = ''
     child.stderr?.on('data', (chunk: Buffer) => {
       const text = chunk.toString()
@@ -950,6 +983,13 @@ function spawnPlaywright(
     })
 
     let timedOut = false
+    let aborted = false
+    let exited = false
+    let exitCode: number | null = null
+    child.on('exit', (code) => {
+      exited = true
+      exitCode = code
+    })
     let sigkillTimer: ReturnType<typeof setTimeout> | undefined
     let forceResolveTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -962,6 +1002,7 @@ function spawnPlaywright(
     let settled = false
     const clearAllTimers = (): void => {
       clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
       if (sigkillTimer) clearTimeout(sigkillTimer)
       if (forceResolveTimer) clearTimeout(forceResolveTimer)
     }
@@ -977,9 +1018,24 @@ function spawnPlaywright(
       clearAllTimers()
       reject(err)
     }
+    const resolveNormalExit = (code: number | null): void => {
+      // Playwright exits with non-zero on test failures, which is expected.
+      // Let the JSON output determine success, preserving stderr on failure.
+      logger.info(`[playwright-subprocess] Process exited with code ${code}`)
+      settleResolve({ errorOutput: code !== 0 ? stderrOutput : '', timedOut: false, aborted: false, started: true })
+    }
 
-    const timer = setTimeout(() => {
-      timedOut = true
+    const stop = (becauseShutdown: boolean): void => {
+      if (settled || timedOut || aborted) return
+      if (becauseShutdown && exited) {
+        clearTimeout(timer)
+        // Bound pipe draining to 5s, within the 119s shutdown margin's 10s stop budget.
+        forceResolveTimer = setTimeout(() => resolveNormalExit(exitCode), FORCE_RESOLVE_AFTER_SIGKILL_MS)
+        return
+      }
+      aborted = becauseShutdown
+      timedOut = !becauseShutdown
+      clearTimeout(timer)
       // Graceful first: SIGINT lets Playwright run onEnd and flush a partial
       // result.json (SIGKILL would kill it before that, discarding every
       // already-recorded per-test failure — the real cause of the timeout).
@@ -991,7 +1047,7 @@ function spawnPlaywright(
       // safeguard below still prevents a hang, and the timeout is surfaced as an
       // error rather than silently lost. No platform branching is needed.
       logger.warn(
-        `[playwright-subprocess] Timeout after ${timeoutMs}ms, sending SIGINT for graceful shutdown`,
+        `[playwright-subprocess] ${aborted ? SHUTDOWN_NOTE : `Timeout after ${timeoutMs}ms`}, sending SIGINT for graceful shutdown`,
       )
       child.kill('SIGINT')
       // Escalate to SIGKILL only if the process is still alive after the grace
@@ -1006,38 +1062,42 @@ function spawnPlaywright(
         // still holds the inherited stdio pipes may never emit `close`. Force
         // the Promise to settle after this window so the agent can never hang.
         forceResolveTimer = setTimeout(() => {
-          const note = `Playwright subprocess timed out after ${timeoutMs}ms and did not exit after SIGKILL`
+          const note = `${aborted ? SHUTDOWN_NOTE : `Playwright subprocess timed out after ${timeoutMs}ms`} and did not exit after SIGKILL`
           logger.error(
             `[playwright-subprocess] ${note}; force-resolving to avoid an indefinite hang`,
           )
           settleResolve({
+            started: true,
             errorOutput: stderrOutput ? `${note}\n${stderrOutput}` : note,
-            timedOut: true,
+            timedOut,
+            aborted,
           })
         }, FORCE_RESOLVE_AFTER_SIGKILL_MS)
       }, SIGKILL_GRACE_MS)
-    }, timeoutMs)
+    }
+    const timer = setTimeout(() => stop(false), timeoutMs)
+    const onAbort = (): void => stop(true)
 
     child.on('close', (code) => {
-      if (timedOut) {
+      if (timedOut || aborted) {
         // Do NOT reject: the graceful SIGINT may have flushed a partial
         // result.json. Resolve with the accumulated stderr (the true cause) so
         // runPlaywrightSubprocess can read and report whatever was recovered.
         logger.info(
-          `[playwright-subprocess] Process exited after timeout with code ${code}`,
+          `[playwright-subprocess] Stopped process exited with code ${code}`,
         )
-        settleResolve({ errorOutput: stderrOutput, timedOut: true })
+        settleResolve({ errorOutput: stderrOutput, timedOut, aborted, started: true })
         return
       }
-      // Playwright exits with non-zero on test failures, which is expected
-      // We resolve in all cases and let the JSON output determine success
-      logger.info(`[playwright-subprocess] Process exited with code ${code}`)
-      settleResolve({ errorOutput: code !== 0 ? stderrOutput : '', timedOut: false })
+      resolveNormalExit(code)
     })
 
     child.on('error', (err) => {
       settleReject(err)
     })
+    signal?.addEventListener('abort', onAbort, { once: true })
+    if (signal?.aborted) onAbort()
+    onChildProcess?.(child)
   })
 }
 
