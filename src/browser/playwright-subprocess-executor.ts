@@ -11,6 +11,7 @@ import { promises as fs } from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 
+import { E2E_STEP_SCREENSHOT_MAX_BYTES } from '../constants'
 import { filterEnvVarsOverride } from '../env-vars-filter'
 import { logger } from '../logger'
 import type { E2eSupportFile } from '../types'
@@ -158,6 +159,13 @@ const E2E_NAVIGATION_TIMEOUT_MS = 30_000
  * (which reads it back) share this single constant so the two never drift.
  */
 export const HARNESS_STEP_SCREENSHOT_PREFIX = 'harness-step-screenshot-'
+
+
+/** Decoded byte length of a base64 string, without decoding it. */
+function base64DecodedLength(base64: string): number {
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0
+  return Math.floor((base64.length * 3) / 4) - padding
+}
 
 /**
  * Env keys this module sets internally for the subprocess. `envVars` may not
@@ -335,6 +343,19 @@ function parsePlaywrightJsonOutput(jsonContent: string): PlaywrightSubprocessRes
                 const attachment = positionalAttachments[idx]
                 screenshotBase64 =
                   attachment && typeof attachment.body === 'string' ? attachment.body : undefined
+              }
+
+              // The API cannot accept a screenshot above its size limit and
+              // would reject the whole step report with it. Drop only the image
+              // so the step result itself is still persisted.
+              if (screenshotBase64 !== undefined) {
+                const decodedBytes = base64DecodedLength(screenshotBase64)
+                if (decodedBytes > E2E_STEP_SCREENSHOT_MAX_BYTES) {
+                  logger.warn(
+                    `[playwright-subprocess] Screenshot for step "${String(nestedStep.title ?? 'unknown')}" is ${decodedBytes} bytes, over the ${E2E_STEP_SCREENSHOT_MAX_BYTES}-byte limit; reporting the step without it.`,
+                  )
+                  screenshotBase64 = undefined
+                }
               }
 
               // VERIFIED LIMITATION (Playwright JSON reporter): a step-level
@@ -544,6 +565,11 @@ const RUN_FILE_MODE = 0o600
  * the step (try/catch; diagnostics go to stderr as `[step-screenshot] ...` and
  * the parent process routes those to `logger.warn`).
  *
+ * Size cap: a fullPage capture larger than {@link E2E_STEP_SCREENSHOT_MAX_BYTES}
+ * is retaken as a viewport capture, and a step whose viewport capture is still
+ * larger gets no screenshot (the API would otherwise reject the whole step
+ * report). Both cases are logged as `[step-screenshot] ...`.
+ *
  * Multi-page: the fixture tracks the most-recently-opened page (popups/tabs),
  * but if that tracked page has been closed (e.g. an OAuth popup that opened then
  * closed) the capture falls back to the still-open initial fixture page instead
@@ -653,17 +679,33 @@ function patchedStep(title, body, opts) {
                 '[step-screenshot] tracked page closed, fell back to initial page for step ' + index,
               )
             }
-            const buf = await picked.page.screenshot({ fullPage: true })
-            await testInfo.attach('${HARNESS_STEP_SCREENSHOT_PREFIX}' + index, {
-              body: buf,
-              contentType: 'image/png',
-            })
+            // The API rejects a screenshot over MAX_BYTES (and with it the
+            // whole step report). A long page can exceed it full-page, so fall
+            // back to the viewport; if even that is too large, attach nothing.
+            const MAX_BYTES = ${E2E_STEP_SCREENSHOT_MAX_BYTES}
+            let buf = await picked.page.screenshot({ fullPage: true })
+            if (buf.length > MAX_BYTES) {
+              console.error(
+                '[step-screenshot] fullPage capture for step ' + JSON.stringify(title) + ' (index ' + index + ') is ' + buf.length + ' bytes, over ' + MAX_BYTES + '; retrying with the viewport only',
+              )
+              buf = await picked.page.screenshot({ fullPage: false })
+            }
+            if (buf.length > MAX_BYTES) {
+              console.error(
+                '[step-screenshot] viewport capture for step ' + JSON.stringify(title) + ' (index ' + index + ') is still ' + buf.length + ' bytes, over ' + MAX_BYTES + '; not attaching a screenshot',
+              )
+            } else {
+              await testInfo.attach('${HARNESS_STEP_SCREENSHOT_PREFIX}' + index, {
+                body: buf,
+                contentType: 'image/png',
+              })
+            }
           }
         } catch (e) {
           // Never fail the step because of screenshot capture, but make the
           // failure observable rather than silently swallowed.
           console.error(
-            '[step-screenshot] capture failed for step "' + title + '" (index ' + index + '): ' + ((e && e.message) || e),
+            '[step-screenshot] capture failed for step ' + JSON.stringify(title) + ' (index ' + index + '): ' + ((e && e.message) || e),
           )
         }
       }
