@@ -286,6 +286,84 @@ test('self-attaching multi-step', async ({ page }, testInfo) => {
     ).toBe('89504e470d0a1a0a')
   }, 60_000)
 
+  // --- step screenshot size cap ---
+  //
+  // A long real-world page (observed: a WordPress top page) produced a fullPage
+  // PNG over the API's 5MB decoded limit, so the step report was rejected with
+  // "request entity too large" and the run ended in error although every step
+  // passed. Random-noise canvases make PNG compression ineffective, so these
+  // pages reliably exceed 5MB when captured full-page (~1280x2400x3 bytes)
+  // while a 1280x720 viewport capture stays well below it (~2.8MB).
+  const API_MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024
+  const noisePage = (height: number) => `
+    await page.setContent('<html><body style="margin:0"><canvas id="c" width="1280" height="${height}"></canvas></body></html>')
+    await page.evaluate(() => {
+      const c = document.getElementById('c') as HTMLCanvasElement
+      const ctx = c.getContext('2d')!
+      const img = ctx.createImageData(c.width, c.height)
+      for (let i = 0; i < img.data.length; i += 4) {
+        img.data[i] = Math.floor(Math.random() * 256)
+        img.data[i + 1] = Math.floor(Math.random() * 256)
+        img.data[i + 2] = Math.floor(Math.random() * 256)
+        img.data[i + 3] = 255
+      }
+      ctx.putImageData(img, 0, 0)
+    })`
+  const pngHeight = (base64: string) => Buffer.from(base64, 'base64').readUInt32BE(20)
+
+  it('falls back to a viewport screenshot when the fullPage capture exceeds the 5MB API limit', async () => {
+    const script = `
+import { test } from '@playwright/test'
+
+test('tall page', async ({ page }) => {
+  await test.step('render tall noise page', async () => {${noisePage(2400)}
+  })
+  await test.step('render small page', async () => {
+    await page.setContent('<html><body><h1>small</h1></body></html>')
+  })
+})
+`
+    const result = await runPlaywrightSubprocess({
+      script,
+      executionId: uniqueExecutionId('harness-oversized-fallback'),
+      timeoutMs: 60_000,
+    })
+
+    expect(result.success).toBe(true)
+    expect(result.steps).toHaveLength(2)
+    const [tall, small] = result.steps
+    // The tall step still has evidence, but within the API limit…
+    expect(tall.screenshotBase64).toBeDefined()
+    expect(Buffer.from(tall.screenshotBase64!, 'base64').length).toBeLessThanOrEqual(API_MAX_SCREENSHOT_BYTES)
+    // …and it is the viewport (720px, Playwright's default), not the full page.
+    expect(pngHeight(tall.screenshotBase64!)).toBe(720)
+    // A small page keeps its normal fullPage screenshot.
+    expect(small.screenshotBase64).toBeDefined()
+  }, 60_000)
+
+  it('attaches no screenshot (and still passes the step) when even the viewport capture exceeds the 5MB API limit', async () => {
+    const script = `
+import { test } from '@playwright/test'
+
+test.use({ viewport: { width: 1280, height: 2400 } })
+
+test('huge viewport', async ({ page }) => {
+  await test.step('render huge noise viewport', async () => {${noisePage(2400)}
+  })
+})
+`
+    const result = await runPlaywrightSubprocess({
+      script,
+      executionId: uniqueExecutionId('harness-oversized-drop'),
+      timeoutMs: 60_000,
+    })
+
+    expect(result.success).toBe(true)
+    expect(result.steps).toHaveLength(1)
+    expect(result.steps[0].status).toBe('passed')
+    expect(result.steps[0].screenshotBase64).toBeUndefined()
+  }, 60_000)
+
   it('captures no step screenshots when captureStepScreenshots is false', async () => {
     // With the harness preload disabled and a git-synced style spec that never
     // attaches its own screenshot, there must be zero screenshots — proving the

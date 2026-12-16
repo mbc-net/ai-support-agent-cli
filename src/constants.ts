@@ -840,3 +840,18 @@ export const CONTAINER_HOME = '/home/node'
  * places.
  */
 export const CONTAINER_AGENT_CONFIG_DIR = `${CONTAINER_HOME}/.ai-support-agent`
+
+/**
+ * Largest step screenshot (decoded bytes) the API accepts. Must equal the API's
+ * `MAX_SCREENSHOT_SIZE` (api `src/common/constants.ts`, 5 MiB): the API rejects a
+ * larger screenshot, and its step-report body cap (8mb) is sized from that
+ * value, so an oversized screenshot makes the API drop the WHOLE step report
+ * ("request entity too large") instead of just the image.
+ *
+ * Enforced wherever a step screenshot is sent: the Playwright preload and the
+ * MCP `report_test_step` tool fall back from a fullPage capture to a viewport
+ * capture and send nothing if that is still too large, and
+ * `parsePlaywrightJsonOutput` drops any screenshot above it (covers specs whose
+ * own attachments are mapped positionally).
+ */
+export const E2E_STEP_SCREENSHOT_MAX_BYTES = 5 * 1024 * 1024

@@ -193,6 +193,56 @@ describe('registerE2eTestStepTool', () => {
     )
   })
 
+  // The API rejects a screenshot that decodes to more than 5 MiB (and the step
+  // report with it), so an oversized fullPage capture of a long page must not
+  // be sent as-is.
+  const API_MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024
+
+  it('should fall back to a viewport screenshot when the fullPage capture exceeds the 5MB API limit', async () => {
+    process.env.AI_SUPPORT_E2E_EXECUTION_ID = 'exec-123'
+    process.env.AI_SUPPORT_AGENT_TENANT_CODE = 'mbc'
+    process.env.AI_SUPPORT_AGENT_PROJECT_CODE = 'MBC_01'
+    mockApiClient.reportE2eTestStep.mockResolvedValue(undefined)
+
+    const fullPage = Buffer.alloc(API_MAX_SCREENSHOT_BYTES + 1, 1)
+    const viewport = Buffer.from('viewport-png')
+    const mockBrowserSession = {
+      screenshot: jest.fn((full: boolean) => Promise.resolve(full ? fullPage : viewport)),
+      isActive: jest.fn().mockReturnValue(true),
+    }
+
+    registerE2eTestStepTool(server as unknown as McpServer, mockApiClient as any, mockBrowserSession as any)
+    const handler = server.tool.mock.calls[0][3]
+    await handler({ stepNumber: 1, action: 'Open long page', status: 'passed' })
+
+    expect(mockBrowserSession.screenshot).toHaveBeenCalledWith(true)
+    expect(mockBrowserSession.screenshot).toHaveBeenCalledWith(false)
+    const callArgs = mockApiClient.reportE2eTestStep.mock.calls[0][3]
+    expect(callArgs.screenshotBase64).toBe(viewport.toString('base64'))
+  })
+
+  it('should report the step without a screenshot when even the viewport capture exceeds the 5MB API limit', async () => {
+    process.env.AI_SUPPORT_E2E_EXECUTION_ID = 'exec-123'
+    process.env.AI_SUPPORT_AGENT_TENANT_CODE = 'mbc'
+    process.env.AI_SUPPORT_AGENT_PROJECT_CODE = 'MBC_01'
+    mockApiClient.reportE2eTestStep.mockResolvedValue(undefined)
+
+    const oversized = Buffer.alloc(API_MAX_SCREENSHOT_BYTES + 1, 1)
+    const mockBrowserSession = {
+      screenshot: jest.fn().mockResolvedValue(oversized),
+      isActive: jest.fn().mockReturnValue(true),
+    }
+
+    registerE2eTestStepTool(server as unknown as McpServer, mockApiClient as any, mockBrowserSession as any)
+    const handler = server.tool.mock.calls[0][3]
+    await handler({ stepNumber: 2, action: 'Open huge page', status: 'passed' })
+
+    expect(mockApiClient.reportE2eTestStep).toHaveBeenCalledTimes(1)
+    const callArgs = mockApiClient.reportE2eTestStep.mock.calls[0][3]
+    expect(callArgs.status).toBe('passed')
+    expect(callArgs.screenshotBase64).toBeUndefined()
+  })
+
   it('should handle non-Error thrown by browser screenshot gracefully', async () => {
     process.env.AI_SUPPORT_E2E_EXECUTION_ID = 'exec-123'
     process.env.AI_SUPPORT_AGENT_TENANT_CODE = 'mbc'
