@@ -1044,6 +1044,81 @@ describe('parsePlaywrightJsonOutput', () => {
     expect(result.steps[1].screenshotBase64).toBe('shot-one')
   })
 
+  // --- step screenshot size cap (API rejects decoded screenshots > 5MB) ---
+  //
+  // The API refuses a step report whose screenshot decodes to more than
+  // MAX_SCREENSHOT_SIZE (5 MiB) and caps the step-report body at 8mb, so an
+  // oversized screenshot loses the WHOLE step report (observed in production:
+  // "request entity too large" → 2/3 step reports not persisted, run marked
+  // error although every step passed). The parser must drop such a screenshot
+  // and keep the step, rather than forward a payload the API cannot accept.
+  const API_MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024
+
+  it('should drop a harness screenshot that decodes to more than 5MB but keep the step and the other screenshots', () => {
+    const warnSpy = jest.spyOn(require('../../src/logger').logger, 'warn').mockImplementation(() => {})
+    const oversized = Buffer.alloc(API_MAX_SCREENSHOT_BYTES + 1, 1).toString('base64')
+    const json = makeNestedStepJson({
+      startTime: '2026-07-23T04:09:18.639Z',
+      steps: [
+        { title: 'tall page', duration: 10 },
+        { title: 'small page', duration: 10 },
+      ],
+      attachments: [
+        { name: `${HARNESS_STEP_SCREENSHOT_PREFIX}0`, contentType: 'image/png', body: oversized },
+        { name: `${HARNESS_STEP_SCREENSHOT_PREFIX}1`, contentType: 'image/png', body: 'shot-one' },
+      ],
+    })
+
+    const result = parsePlaywrightJsonOutput(json)
+
+    expect(result.steps).toHaveLength(2)
+    expect(result.steps[0].status).toBe('passed')
+    expect(result.steps[0].screenshotBase64).toBeUndefined()
+    expect(result.steps[1].screenshotBase64).toBe('shot-one')
+    // Dropping evidence must be observable, never silent.
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('tall page'))
+    warnSpy.mockRestore()
+  })
+
+  it('should drop an oversized screenshot on the positional path (spec self-attached, no harness names) but keep the step', () => {
+    const warnSpy = jest.spyOn(require('../../src/logger').logger, 'warn').mockImplementation(() => {})
+    const oversized = Buffer.alloc(API_MAX_SCREENSHOT_BYTES + 1, 1).toString('base64')
+    const json = makeNestedStepJson({
+      startTime: '2026-07-23T04:09:18.639Z',
+      steps: [
+        { title: 'tall page', duration: 10 },
+        { title: 'small page', duration: 10 },
+      ],
+      attachments: [
+        { name: 'screenshot', contentType: 'image/png', body: oversized },
+        { name: 'screenshot', contentType: 'image/png', body: 'small-shot' },
+      ],
+    })
+
+    const result = parsePlaywrightJsonOutput(json)
+
+    expect(result.steps).toHaveLength(2)
+    expect(result.steps[0].screenshotBase64).toBeUndefined()
+    expect(result.steps[1].screenshotBase64).toBe('small-shot')
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('tall page'))
+    warnSpy.mockRestore()
+  })
+
+  it('should keep a harness screenshot that decodes to exactly 5MB (the API limit is inclusive)', () => {
+    const atLimit = Buffer.alloc(API_MAX_SCREENSHOT_BYTES, 1).toString('base64')
+    const json = makeNestedStepJson({
+      startTime: '2026-07-23T04:09:18.639Z',
+      steps: [{ title: 'at limit', duration: 10 }],
+      attachments: [
+        { name: `${HARNESS_STEP_SCREENSHOT_PREFIX}0`, contentType: 'image/png', body: atLimit },
+      ],
+    })
+
+    const result = parsePlaywrightJsonOutput(json)
+
+    expect(result.steps[0].screenshotBase64).toBe(atLimit)
+  })
+
   it('should map by index regardless of attachment order in the array', () => {
     const json = makeNestedStepJson({
       startTime: '2026-07-23T04:09:18.639Z',
@@ -1715,6 +1790,10 @@ describe('runPlaywrightSubprocess', () => {
     expect(patch).toBeDefined()
     expect(patch).toContain("require('@playwright/test')")
     expect(patch).toContain('fullPage: true')
+    // The 5 MiB API screenshot limit is embedded as a number, with the
+    // viewport fallback (guards the preload without a real browser).
+    expect(patch).toContain('const MAX_BYTES = 5242880')
+    expect(patch).toContain('fullPage: false')
     // ...and injected into the child's NODE_OPTIONS as a QUOTED --require so a
     // temp path containing a space cannot break Node startup.
     expect(capture.env?.NODE_OPTIONS).toContain(`--require "${patchPathFor(executionId)}"`)

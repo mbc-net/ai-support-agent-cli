@@ -2,7 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
 
 import { ApiClient } from '../../api-client'
-import { ENV_VARS } from '../../constants'
+import { E2E_STEP_SCREENSHOT_MAX_BYTES, ENV_VARS } from '../../constants'
 import { logger } from '../../logger'
 import { getActiveSession } from './browser'
 import { BrowserSession } from './browser/browser-session'
@@ -79,9 +79,25 @@ export function registerE2eTestStepTool(
                 `[e2e_test] No active browser session for step ${args.stepNumber} (execution ${executionId}); skipping screenshot`,
               )
             } else {
-              const buffer = await activeSession.screenshot(true)
-              screenshotBase64 = screenshotToBase64(buffer)
-              logger.debug(`[e2e_test] Screenshot captured for step ${args.stepNumber} (${(buffer.length / 1024).toFixed(1)}KB)`)
+              // The API rejects a screenshot over E2E_STEP_SCREENSHOT_MAX_BYTES and
+              // the whole step report with it, so a long page falls back to the
+              // viewport, and the step is reported without a screenshot if even
+              // that is too large.
+              let buffer = await activeSession.screenshot(true)
+              if (buffer.length > E2E_STEP_SCREENSHOT_MAX_BYTES) {
+                logger.warn(
+                  `[e2e_test] fullPage screenshot for step ${args.stepNumber} (execution ${executionId}) is ${buffer.length} bytes, over ${E2E_STEP_SCREENSHOT_MAX_BYTES}; retrying with the viewport only`,
+                )
+                buffer = await activeSession.screenshot(false)
+              }
+              if (buffer.length > E2E_STEP_SCREENSHOT_MAX_BYTES) {
+                logger.warn(
+                  `[e2e_test] viewport screenshot for step ${args.stepNumber} (execution ${executionId}) is still ${buffer.length} bytes, over ${E2E_STEP_SCREENSHOT_MAX_BYTES}; reporting the step without a screenshot`,
+                )
+              } else {
+                screenshotBase64 = screenshotToBase64(buffer)
+                logger.debug(`[e2e_test] Screenshot captured for step ${args.stepNumber} (${(buffer.length / 1024).toFixed(1)}KB)`)
+              }
             }
           } catch (err: unknown) {
             logger.warn(
