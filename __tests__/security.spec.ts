@@ -208,6 +208,18 @@ describe('security', () => {
   })
 
   describe('buildSafeEnv', () => {
+    it('always carries the work-log marker, even when process.env lacks it', () => {
+      const original = process.env[ENV_VARS.WORKLOG_DISABLED]
+      delete process.env[ENV_VARS.WORKLOG_DISABLED]
+      try {
+        expect(buildSafeEnv()[ENV_VARS.WORKLOG_DISABLED]).toBe('1')
+        // The marker is not part of the allowlist itself.
+        expect(SAFE_ENV_KEYS).not.toContain(ENV_VARS.WORKLOG_DISABLED)
+      } finally {
+        if (original !== undefined) process.env[ENV_VARS.WORKLOG_DISABLED] = original
+      }
+    })
+
     it('should only include whitelisted env keys', () => {
       const originalToken = process.env[ENV_VARS.TOKEN]
       process.env[ENV_VARS.TOKEN] = 'secret'
@@ -495,9 +507,10 @@ describe('security regression tests', () => {
       }
     })
 
-    it('should only contain keys from SAFE_ENV_KEYS', () => {
+    it('should only contain keys from SAFE_ENV_KEYS (plus the work-log marker)', () => {
       const env = buildSafeEnv()
       for (const key of Object.keys(env)) {
+        if (key === ENV_VARS.WORKLOG_DISABLED) continue
         expect(SAFE_ENV_KEYS).toContain(key)
       }
     })

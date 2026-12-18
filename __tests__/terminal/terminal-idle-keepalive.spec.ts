@@ -10,6 +10,7 @@
  * These tests MUST FAIL before the fix and PASS after.
  */
 
+import { useTmuxSocketSandbox } from '../helpers/tmux-socket-sandbox'
 import { TerminalSession } from '../../src/terminal/terminal-session'
 import { TerminalSessionManager } from '../../src/terminal/terminal-session-manager'
 
@@ -48,6 +49,9 @@ class MockPty {
 jest.mock('node-pty', () => ({
   spawn: jest.fn(() => new MockPty()),
 }))
+
+// tmux のソケットと識別子のファイルを実際の /tmp/ais-<uid> に置かない
+useTmuxSocketSandbox()
 
 describe('Terminal idle keepalive — PTY must NOT be killed by idle timer', () => {
   beforeEach(() => {

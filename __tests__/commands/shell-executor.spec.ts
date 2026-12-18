@@ -18,6 +18,18 @@ describe('shell-executor', () => {
     expect((result.data as string).trim()).toBe('hello')
   })
 
+  it('runs the shell with the work-log marker visible inside it (agent run)', async () => {
+    const original = process.env[ENV_VARS.WORKLOG_DISABLED]
+    delete process.env[ENV_VARS.WORKLOG_DISABLED]
+    try {
+      const result = await executeShellCommand({ command: `printf %s "$${ENV_VARS.WORKLOG_DISABLED}"` })
+      expect(result.success).toBe(true)
+      expect(result.data).toBe('1')
+    } finally {
+      if (original !== undefined) process.env[ENV_VARS.WORKLOG_DISABLED] = original
+    }
+  })
+
   it('should return error for failing command', async () => {
     const result = await executeShellCommand({ command: 'exit 1' })
     expect(result.success).toBe(false)

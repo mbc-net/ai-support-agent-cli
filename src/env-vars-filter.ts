@@ -76,6 +76,12 @@ const DENYLIST_EXACT = new Set<string>([
   //   この経路では届かないが、「マージ済み env を渡す」実装に変わった瞬間に
   //   静かに悪用可能になるため防御的に先回りして塞ぐ
   'CODEX_SANDBOX_MODE', 'KUBERNETES_SERVICE_HOST',
+  // 端末の tmux の分離（専用ソケット。terminal/tmux-socket.ts）を覆す変数。
+  // TMUX: 設定されていると tmux は「既存のセッションの中」とみなし、入れ子の
+  //   起動を拒んだり、そのセッションを既定の対象にしたりする
+  // TMUX_TMPDIR: 既定のソケットの置き場所を変える（本 CLI は -S で絶対パスを
+  //   渡すので使わないが、ペインの中から起動する tmux の既定を変えられる）
+  'TMUX', 'TMUX_TMPDIR',
 ])
 
 /** プレフィックス一致で拒否する env 名 */

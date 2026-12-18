@@ -239,4 +239,19 @@ describe('filterEnvVarsOverride', () => {
       expect(filterEnvVarsOverride({ ...nearMisses }, ctx)).toEqual(nearMisses)
     })
   })
+
+  describe('端末の tmux の分離と作業記録の印 (defense in depth with api / web)', () => {
+    it('rejects TMUX and TMUX_TMPDIR (専用ソケットの分離を覆させない)', () => {
+      const result = filterEnvVarsOverride(
+        { TMUX: '/tmp/tmux-0/default,1,0', TMUX_TMPDIR: '/tmp/elsewhere', TMUX_PANE_LABEL: 'ok' },
+        ctx,
+      )
+      expect(result).toEqual({ TMUX_PANE_LABEL: 'ok' })
+    })
+
+    it('rejects AI_SUPPORT_WORKLOG_DISABLED (作業記録の印を Web 設定で外させない)', () => {
+      expect(filterEnvVarsOverride({ AI_SUPPORT_WORKLOG_DISABLED: '' }, ctx)).toEqual({})
+      expect(filterEnvVarsOverride({ AI_SUPPORT_WORKLOG_DISABLED: '0' }, ctx)).toEqual({})
+    })
+  })
 })

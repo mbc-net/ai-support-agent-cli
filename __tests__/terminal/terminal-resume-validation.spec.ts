@@ -7,6 +7,7 @@
  * fails with 'not_found' | 'dead' | 'meta_mismatch'.
  */
 
+import { useTmuxSocketSandbox } from '../helpers/tmux-socket-sandbox'
 import * as pty from 'node-pty'
 
 import { SESSION_GRACE_TIMEOUT_MS } from '../../src/terminal/constants'
@@ -56,6 +57,9 @@ const meta: TerminalSessionMeta = {
   projectCode: 'MBC_01',
   userId: 'user-1',
 }
+
+// tmux のソケットと識別子のファイルを実際の /tmp/ais-<uid> に置かない
+useTmuxSocketSandbox()
 
 describe('TerminalSessionManager.resumeSession', () => {
   let manager: TerminalSessionManager

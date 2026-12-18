@@ -191,6 +191,26 @@ describe('VsCodeServer', () => {
       expect(env.XDG_DATA_HOME).toBe('/test/project/.vscode-server/data')
     })
 
+    it('passes the agent-run marker set on process.env by startAgent to code-server, and Web settings cannot remove it', async () => {
+      const original = process.env.AI_SUPPORT_WORKLOG_DISABLED
+      process.env.AI_SUPPORT_WORKLOG_DISABLED = '1'
+      try {
+        mockHealthCheckSuccess()
+        server = new VsCodeServer({
+          projectDir: '/test/project',
+          envVarsOverride: { AI_SUPPORT_WORKLOG_DISABLED: '0' },
+        })
+
+        await server.start()
+
+        const env = (child_process.spawn as jest.Mock).mock.calls[0][2].env as Record<string, string>
+        expect(env.AI_SUPPORT_WORKLOG_DISABLED).toBe('1')
+      } finally {
+        if (original === undefined) delete process.env.AI_SUPPORT_WORKLOG_DISABLED
+        else process.env.AI_SUPPORT_WORKLOG_DISABLED = original
+      }
+    })
+
     it('should skip non-string and empty values in envVarsOverride', async () => {
       mockHealthCheckSuccess()
       server = new VsCodeServer({

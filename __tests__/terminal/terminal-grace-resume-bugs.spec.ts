@@ -22,6 +22,7 @@
  *   precondition for bug #1.
  */
 
+import { useTmuxSocketSandbox } from '../helpers/tmux-socket-sandbox'
 import { TerminalSession } from '../../src/terminal/terminal-session'
 import { TerminalSessionManager } from '../../src/terminal/terminal-session-manager'
 
@@ -82,6 +83,9 @@ class MockPty {
 jest.mock('node-pty', () => ({
   spawn: jest.fn(() => new MockPty()),
 }))
+
+// tmux のソケットと識別子のファイルを実際の /tmp/ais-<uid> に置かない
+useTmuxSocketSandbox()
 
 describe('Terminal grace/resume bug fixes (B-6)', () => {
   let manager: TerminalSessionManager

@@ -1,3 +1,4 @@
+import { useTmuxSocketSandbox } from '../helpers/tmux-socket-sandbox'
 import WebSocket from 'ws'
 
 import { TerminalWebSocket } from '../../src/terminal/terminal-websocket'
@@ -22,6 +23,9 @@ import type { SshCredentials } from '../../src/types'
  * "No PTY" matters: falling back to the agent's own shell would leave the user
  * operating the container while believing they are on the remote host.
  */
+// tmux のソケットと識別子のファイルを実際の /tmp/ais-<uid> に置かない
+useTmuxSocketSandbox()
+
 describe('TerminalWebSocket（登録済みホストへの接続）', () => {
   let server: WebSocket.Server
   let serverPort: number

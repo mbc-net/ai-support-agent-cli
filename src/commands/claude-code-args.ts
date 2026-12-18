@@ -1,6 +1,7 @@
 import os from 'os'
 
 import { CLI_FLAG_VERBOSE } from '../constants'
+import { markWorklogDisabled } from '../worklog/agent-run-marker'
 
 /** CLAUDECODE / CLAUDE_CODE_* 環境変数を除外した env を構築
  *  ただし CLAUDE_CODE_OAUTH_TOKEN は認証に必要なため保持する
@@ -14,6 +15,10 @@ export function buildCleanEnv(): Record<string, string> {
     if (key === 'CLAUDECODE' || (key.startsWith('CLAUDE_CODE_') && key !== 'CLAUDE_CODE_OAUTH_TOKEN')) continue
     if (value !== undefined) cleanEnv[key] = value
   }
+  // AI tool runs (chat / commands / Codex / E2E) are agent runs. Set the
+  // work-log marker explicitly so it holds even for a process.env that never
+  // went through startAgent (see worklog/agent-run-marker).
+  markWorklogDisabled(cleanEnv)
   cachedCleanEnv = cleanEnv
   return { ...cleanEnv }
 }

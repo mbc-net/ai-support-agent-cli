@@ -36,6 +36,16 @@ describe('claude-code-args', () => {
       expect(result).not.toHaveProperty('UNDEFINED_VAR')
     })
 
+    it('adds the work-log marker even when process.env lacks it (AI tool runs are agent runs)', () => {
+      process.env = { HOME: '/home/user' }
+
+      const result = buildCleanEnv()
+
+      expect(result).toHaveProperty(ENV_VARS.WORKLOG_DISABLED, '1')
+      // Cached copies keep it too.
+      expect(buildCleanEnv()).toHaveProperty(ENV_VARS.WORKLOG_DISABLED, '1')
+    })
+
     it('should exclude CLAUDECODE and keep other defined vars', () => {
       process.env = {
         CLAUDECODE: '1',

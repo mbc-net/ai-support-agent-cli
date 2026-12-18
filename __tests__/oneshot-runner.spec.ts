@@ -332,6 +332,21 @@ describe('runOneshotFromEnv', () => {
     exitSpy.mockRestore()
   })
 
+  it('marks the process as an agent run before the command runs (oneshot does not go through startAgent)', async () => {
+    process.env = { ...originalEnv } as NodeJS.ProcessEnv
+    delete process.env.AI_SUPPORT_WORKLOG_DISABLED
+    const exitSpy = jest.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
+    let seenByRunner: string | undefined
+
+    await runOneshotFromEnv(async () => {
+      seenByRunner = process.env.AI_SUPPORT_WORKLOG_DISABLED
+      return 0
+    })
+
+    expect(seenByRunner).toBe('1')
+    exitSpy.mockRestore()
+  })
+
   it('logs and exits 1 when the runner rejects unexpectedly', async () => {
     const exitSpy = jest.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
 

@@ -114,7 +114,13 @@ describe('claude-code-runner', () => {
     it('should keep other environment variables', () => {
       process.env = { NODE_ENV: 'test', HOME: '/home/user', LANG: 'en_US.UTF-8' }
       const result = buildCleanEnv()
-      expect(result).toEqual({ NODE_ENV: 'test', HOME: '/home/user', LANG: 'en_US.UTF-8' })
+      expect(result).toEqual({
+        NODE_ENV: 'test',
+        HOME: '/home/user',
+        LANG: 'en_US.UTF-8',
+        // The work-log marker is always added (see worklog/agent-run-marker).
+        [ENV_VARS.WORKLOG_DISABLED]: '1',
+      })
     })
 
     it('should exclude undefined values', () => {
@@ -943,6 +949,21 @@ describe('claude-code-runner', () => {
       jest.useRealTimers()
       process.env = savedEnv
       _resetCleanEnvCache()
+    })
+
+    it('starts Claude Code with the work-log marker in its environment (agent run)', async () => {
+      const { spawn } = require('child_process')
+      delete process.env[ENV_VARS.WORKLOG_DISABLED]
+      _resetCleanEnvCache()
+      const mockProcess = createMockChildProcess()
+      spawn.mockReturnValue(mockProcess)
+
+      const handle = runClaudeCode({ message: 'hello', sendChunk: jest.fn().mockResolvedValue(undefined) })
+
+      const spawnOptions = spawn.mock.calls[0][2] as { env: Record<string, string> }
+      expect(spawnOptions.env[ENV_VARS.WORKLOG_DISABLED]).toBe('1')
+      mockProcess.emit('close', 0)
+      await handle.result.catch(() => undefined)
     })
 
     it('should resolve with text from result event on success', async () => {

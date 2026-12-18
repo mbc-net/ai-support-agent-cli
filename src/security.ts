@@ -6,6 +6,7 @@ import { ERR_NO_FILE_PATH_SPECIFIED } from './constants'
 import { t } from './i18n'
 import type { CommandResult } from './types'
 import { parseString, pickPresentEnv, stripTrailingSlash } from './utils'
+import { markWorklogDisabled } from './worklog/agent-run-marker'
 
 export const BLOCKED_COMMAND_PATTERNS = [
   /\brm\s+-rf\s+\/(?!\w)/,
@@ -78,7 +79,12 @@ export function getSensitiveHomePaths(): string[] {
 }
 
 export function buildSafeEnv(): Record<string, string> {
-  return pickPresentEnv(SAFE_ENV_KEYS)
+  const env = pickPresentEnv(SAFE_ENV_KEYS)
+  // Outside the allowlist on purpose: shells and terminals started from here
+  // are agent runs, and the work-log hook must see the marker even when the
+  // agent's own process.env does not carry it (see worklog/agent-run-marker).
+  markWorklogDisabled(env)
+  return env
 }
 
 export function validateCommand(command: string): string | null {

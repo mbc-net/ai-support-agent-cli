@@ -20,6 +20,7 @@
  * timers and a mocked node-pty.
  */
 
+import { useTmuxSocketSandbox } from '../helpers/tmux-socket-sandbox'
 import { SESSION_GRACE_TIMEOUT_MS } from '../../src/terminal/constants'
 import { TerminalWebSocket } from '../../src/terminal/terminal-websocket'
 import type { TerminalSessionManager } from '../../src/terminal/terminal-session-manager'
@@ -76,6 +77,9 @@ function makeTerminalWs(): { ws: TerminalWebSocket; manager: TerminalSessionMana
   const ws = new TerminalWebSocket('http://localhost:0', 'token', 'agent-1', '/tmp')
   return { ws, manager: ws.getSessionManager() }
 }
+
+// tmux のソケットと識別子のファイルを実際の /tmp/ais-<uid> に置かない
+useTmuxSocketSandbox()
 
 describe('TerminalWebSocket hook wiring (B-6 round 4)', () => {
   beforeEach(() => {
