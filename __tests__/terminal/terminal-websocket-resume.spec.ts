@@ -14,12 +14,16 @@
  * - re-registering the relay on resume does not double-send stdout
  */
 
+import { useTmuxSocketSandbox } from '../helpers/tmux-socket-sandbox'
 import WebSocket from 'ws'
 
 import { TerminalWebSocket } from '../../src/terminal/terminal-websocket'
 import type { TerminalAgentMessage, TerminalServerMessage } from '../../src/terminal/terminal-websocket'
 
 const META = { tenantCode: 'mbc', projectCode: 'MBC_01', userId: 'user-1' }
+
+// tmux のソケットと識別子のファイルを実際の /tmp/ais-<uid> に置かない
+useTmuxSocketSandbox()
 
 describe('TerminalWebSocket resume protocol', () => {
   let server: WebSocket.Server

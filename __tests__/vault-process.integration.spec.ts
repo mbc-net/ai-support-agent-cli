@@ -38,6 +38,41 @@ describe('vault CLI process supervision', () => {
     expect(result.password).toBe('synthetic-secret')
     expect(result.argv.join(' ')).not.toContain('synthetic-secret')
   })
+  it('keeps the work-log marker in the started process while stripping AI_SUPPORT_AGENT_* variables', async () => {
+    const saved = { marker: process.env.AI_SUPPORT_WORKLOG_DISABLED, token: process.env.AI_SUPPORT_AGENT_TOKEN }
+    process.env.AI_SUPPORT_WORKLOG_DISABLED = '1'
+    process.env.AI_SUPPORT_AGENT_TOKEN = 'synthetic-agent-token'
+    try {
+      const client = new VaultClient(url, scope, credential, publicKey)
+      const dir = mkdtempSync(join(tmpdir(), 'vault-process-'))
+      const file = join(dir, 'env.json')
+      const script = `require('fs').writeFileSync(process.argv[1], JSON.stringify({ marker: process.env.AI_SUPPORT_WORKLOG_DISABLED ?? null, token: process.env.AI_SUPPORT_AGENT_TOKEN ?? null }))`
+      expect(await runWithVault(client, [process.execPath, '-e', script, file])).toBe(0)
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ marker: '1', token: null })
+    } finally {
+      if (saved.marker === undefined) delete process.env.AI_SUPPORT_WORKLOG_DISABLED
+      else process.env.AI_SUPPORT_WORKLOG_DISABLED = saved.marker
+      if (saved.token === undefined) delete process.env.AI_SUPPORT_AGENT_TOKEN
+      else process.env.AI_SUPPORT_AGENT_TOKEN = saved.token
+    }
+  })
+  it('keeps the work-log marker even when the release has a variable of the same name', async () => {
+    const saved = process.env.AI_SUPPORT_WORKLOG_DISABLED
+    process.env.AI_SUPPORT_WORKLOG_DISABLED = '1'
+    try {
+      const claims = { ...scope, id: 'lease', subject: 'subject', releaseId: 'release', digest: 'digest', issuedAt: Date.now(), expiresAt: Date.now() + 10000 }
+      const bundle = { releaseId: 'release', digest: 'digest', variables: [{ name: 'AI_SUPPORT_WORKLOG_DISABLED', secret: false }], lease: { claims } }
+      const client = { request: jest.fn(async () => bundle), materialize: async () => ({ AI_SUPPORT_WORKLOG_DISABLED: '0' }) } as unknown as VaultClient
+      const dir = mkdtempSync(join(tmpdir(), 'vault-process-'))
+      const file = join(dir, 'marker.json')
+      const script = `require('fs').writeFileSync(process.argv[1], JSON.stringify({ marker: process.env.AI_SUPPORT_WORKLOG_DISABLED ?? null }))`
+      expect(await runWithVault(client, [process.execPath, '-e', script, file])).toBe(0)
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ marker: '1' })
+    } finally {
+      if (saved === undefined) delete process.env.AI_SUPPORT_WORKLOG_DISABLED
+      else process.env.AI_SUPPORT_WORKLOG_DISABLED = saved
+    }
+  })
   it('terminates a running process when renewal is explicitly denied', async () => {
     rejectRenewal = true
     const client = new VaultClient(url, scope, credential, publicKey)

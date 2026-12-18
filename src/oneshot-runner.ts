@@ -17,6 +17,7 @@ import { logger } from './logger'
 import { loadPendingResults, savePendingResult, removePendingResult } from './pending-result-store'
 import { type AgentCommand, type AgentCommandType, type CommandResult, errorResult } from './types'
 import { getErrorMessage } from './utils'
+import { markWorklogDisabled } from './worklog/agent-run-marker'
 
 /**
  * Command types the ECS oneshot runner is allowed to execute (Phase 1:
@@ -210,6 +211,9 @@ export async function runOneshot(env: NodeJS.ProcessEnv = process.env): Promise<
  * the slow timeout sweep. The runner is injectable for tests.
  */
 export async function runOneshotFromEnv(runner: () => Promise<number> = runOneshot): Promise<void> {
+  // Oneshot mode does not go through startAgent, so mark this process (and
+  // everything it spawns) as an agent run here, before the command executes.
+  markWorklogDisabled(process.env)
   let exitCode = 1
   try {
     exitCode = await runner()

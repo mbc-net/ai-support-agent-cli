@@ -61,6 +61,13 @@ describe('ChildProcessManager', () => {
         }),
       )
     })
+
+    it('lets the worker inherit process.env (no env option), so the work-log marker set by startAgent reaches it', () => {
+      manager.forkProject(project, 'agent-1', options)
+
+      const forkOptions = fork.mock.calls[0][2] as { env?: unknown }
+      expect(forkOptions).not.toHaveProperty('env')
+    })
   })
 
   describe('hasProject', () => {

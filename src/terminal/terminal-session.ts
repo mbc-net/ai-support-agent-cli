@@ -1,7 +1,7 @@
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
-import { execFile, spawnSync } from 'child_process'
+import { spawnSync } from 'child_process'
 
 import { SSH_NO_HOST_CHECK_FLAGS } from '../constants'
 import { filterEnvVarsOverride } from '../env-vars-filter'
@@ -27,6 +27,19 @@ import {
   buildZshRcContent,
   isZshShell,
 } from './sandbox-init-script'
+import {
+  buildTmuxArgs,
+  ensureTmuxSocketDir,
+  checkTmuxServer,
+  isTmuxNoServerError,
+  isValidTmuxIdentifier,
+  registerTmuxIdentifier,
+  runTmux,
+  snapshotTmuxRegistration,
+  TMUX_COMMAND_TIMEOUT_MS,
+  unregisterTmuxIdentifier,
+  unregisterTmuxIdentifierIfUnchanged,
+} from './tmux-socket'
 
 /**
  * Minimal subset of node-pty's IPty interface used by TerminalSession.
@@ -80,7 +93,7 @@ export function isNodePtyAvailable(): boolean {
 /**
  * tmux バイナリが実行可能かを確認する。
  *
- * `spawnSync('tmux', ['--version'])` ではなく `fs.accessSync` でバイナリパスを
+ * `spawnSync('tmux', ['-V'])` ではなく `fs.accessSync` でバイナリパスを
  * 直接チェックする。Docker コンテナ内の Node.js プロセスは shell init を経由せず
  * 起動するため、process.env.PATH がインタラクティブシェルの PATH と異なり
  * spawnSync がバイナリを見つけられないことがある。
@@ -100,7 +113,8 @@ function isTmuxAvailable(): boolean {
   }
   // PATH ベースのフォールバック（非標準インストール先向け）
   try {
-    const result = spawnSync('tmux', ['--version'], { encoding: 'utf-8' })
+    // `-V` (tmux has no `--version`: it exits 1 with "unknown option").
+    const result = spawnSync('tmux', ['-V'], { encoding: 'utf-8' })
     return result.status === 0
   } catch {
     return false
@@ -141,9 +155,10 @@ export interface TerminalSessionOptions {
    */
   meta?: TerminalSessionMeta
   /**
-   * アタッチ先の tmux セッション名。
-   * 指定された場合はこの名前で tmux new-session -A を実行し、既存セッションがあれば
-   * アタッチする。省略時は ais-{sessionId} を自動生成する。
+   * 端末の識別子（API が渡す `ais-{userHash}-{sessionId}`。再接続の前後で変わらない）。
+   * tmux の専用ソケット（terminal/tmux-socket.ts）はこの値から決まり、同じ値なら
+   * 既存の tmux サーバーのセッションにアタッチする（セッション名は問わない）。
+   * 省略時は ais-{sessionId} を使う。英数字と `-` 以外を含むと拒否する。
    */
   tmuxSessionName?: string
   /**
@@ -192,7 +207,8 @@ export class TerminalSession {
   private readonly ptyProcess: IPty
   private sandboxTmpDir: string | null = null
   private sshKeyFile: string | null = null
-  private tmuxSessionName: string | null = null
+  /** Terminal identifier of the dedicated tmux server (null = no tmux / already killed). */
+  private tmuxIdentifier: string | null = null
   private dataCallback: DataCallback | null = null
   private exitCallback: ExitCallback | null = null
   /**
@@ -250,6 +266,24 @@ export class TerminalSession {
     this.createdAt = Date.now()
     this.lastActivity = this.createdAt
 
+    // Decide on tmux before creating anything on disk, so an invalid identifier
+    // is rejected without leaving a sandbox directory behind.
+    const useTmux = isTmuxAvailable()
+    // Normally the API always supplies tmuxSessionName in the form
+    // `ais-{userHash}-{sessionId}` (owner-partitioned). The `ais-${sessionId}`
+    // default here is only a safety net for standalone agent startup without
+    // the API; it has no owner partition and is intentionally excluded from
+    // the owner-filtered tmux list.
+    const tmuxIdentifier = options.tmuxSessionName ?? `ais-${sessionId}`
+    if (useTmux && !isValidTmuxIdentifier(tmuxIdentifier)) {
+      throw new Error('Invalid tmux session name')
+    }
+    // Fail on an unusable socket directory (another user's, a symlink, ...)
+    // before the sandbox directory with secrets is created.
+    if (useTmux) {
+      ensureTmuxSocketDir()
+    }
+
     const shell = process.env.SHELL ?? '/bin/bash'
     const safeEnv = buildSafeEnv()
     const env: Record<string, string> = {
@@ -261,145 +295,175 @@ export class TerminalSession {
       env.PATH = '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
     }
 
-    // サンドボックス初期化スクリプトを一時ファイルに書き出す
-    const sandboxScript = buildSandboxInitScript(path.resolve(this.cwd))
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'terminal-sandbox-'))
-    this.sandboxTmpDir = tmpDir
+    // From here on the session owns a sandbox directory (rc files, SSH key,
+    // remote credentials). If anything fails before the PTY exists, the
+    // constructor throws and kill()/onExit never run, so clean up here.
+    // 起動に失敗したときに tmux の登録を消してよいか（この試行で新しくサーバーを作る場合だけ）。
+    let createdTmuxServer = false
+    try {
+      // サンドボックス初期化スクリプトを一時ファイルに書き出す
+      const sandboxScript = buildSandboxInitScript(path.resolve(this.cwd))
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'terminal-sandbox-'))
+      this.sandboxTmpDir = tmpDir
 
-    const shellArgs: string[] = []
-    if (isZshShell(shell)) {
-      fs.writeFileSync(path.join(tmpDir, '.zshrc'), buildZshRcContent(sandboxScript))
-      env.ZDOTDIR = tmpDir
-      shellArgs.push('--login')
-    } else {
-      fs.writeFileSync(path.join(tmpDir, '.bashrc'), buildBashRcContent(sandboxScript))
-      shellArgs.push('--rcfile', path.join(tmpDir, '.bashrc'))
-    }
-
-    // Web 設定（CLAUDE_CODE# / ENV#）由来の env オーバーレイを最後にマージ。
-    // 含まれないキーは safeEnv (= process.env から PATH/TERM 等を引き継いだもの) が残る。
-    //
-    // 二層防御: api 側 AgentEnvVarsService が既に denylist フィルタを通している
-    // はずだが、agent 側でも filterEnvVarsOverride を通して PATH/ZDOTDIR 等の
-    // sandbox 関連キーが上書きされないことを保証する。これにより api 側の
-    // regression や別経路からの流入があっても sandbox を維持できる。
-    //
-    // GIT_SSH_KEY_CONTENT_BASE64 は特別扱い: フィルタに通す前に取り出し、
-    // ファイルに書き出して GIT_SSH_COMMAND として設定する。
-    const rawOverride = options.envVarsOverride ?? {}
-    const sshKeyBase64 = rawOverride[GIT_SSH_KEY_ENV_NAME]
-    const overrideWithoutSshKey: Record<string, string> = { ...rawOverride }
-    delete overrideWithoutSshKey[GIT_SSH_KEY_ENV_NAME]
-
-    if (sshKeyBase64) {
-      try {
-        const pemContent = decodeBase64Utf8(sshKeyBase64)
-        // 秘密鍵はセッション専用の一時ディレクトリ（mkdtempSync = 0700、上で確保済み）
-        // の中に置く。`/tmp/ssh-key-<sessionId>` は sessionId が秘密値ではないため
-        // 完全に予測可能で、攻撃者が先にファイル（0666 やシンボリックリンク）を
-        // 作っておくと writeFileSync の mode は新規作成時にしか効かないため、
-        // 秘密鍵がそのモードで書かれる／リンク先へ書き出されてしまう。
-        const sshKeyPath = path.join(tmpDir, 'ssh-key')
-        fs.writeFileSync(sshKeyPath, pemContent, { mode: 0o600 })
-        this.sshKeyFile = sshKeyPath
-        const tenantCode = this.meta?.tenantCode
-        let hostCheckFlags = SSH_NO_HOST_CHECK_FLAGS
-        if (!tenantCode) {
-          logger.warn(`[terminal:${sessionId}] tenantCode is unavailable (no meta on open); falling back to non-TOFU SSH host-key checking`)
-        } else {
-          try {
-            hostCheckFlags = `-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="${resolveKnownHostsPath(tenantCode, GENERAL_KNOWN_HOSTS_ID)}"`
-          } catch (knownHostsError) {
-            logger.warn(`[terminal:${sessionId}] Failed to resolve known_hosts path; falling back to non-TOFU SSH host-key checking: ${getErrorMessage(knownHostsError)}`)
-          }
-        }
-        env.GIT_SSH_COMMAND = `ssh -i "${sshKeyPath}" ${hostCheckFlags}`
-        logger.debug(`[terminal:${sessionId}] SSH key configured for git operations`)
-      } catch {
-        logger.warn(`[terminal:${sessionId}] Failed to set up SSH key for git; continuing without SSH key`)
+      const shellArgs: string[] = []
+      if (isZshShell(shell)) {
+        fs.writeFileSync(path.join(tmpDir, '.zshrc'), buildZshRcContent(sandboxScript))
+        env.ZDOTDIR = tmpDir
+        shellArgs.push('--login')
+      } else {
+        fs.writeFileSync(path.join(tmpDir, '.bashrc'), buildBashRcContent(sandboxScript))
+        shellArgs.push('--rcfile', path.join(tmpDir, '.bashrc'))
       }
+
+      // Web 設定（CLAUDE_CODE# / ENV#）由来の env オーバーレイを最後にマージ。
+      // 含まれないキーは safeEnv (= process.env から PATH/TERM 等を引き継いだもの) が残る。
+      //
+      // 二層防御: api 側 AgentEnvVarsService が既に denylist フィルタを通している
+      // はずだが、agent 側でも filterEnvVarsOverride を通して PATH/ZDOTDIR 等の
+      // sandbox 関連キーが上書きされないことを保証する。これにより api 側の
+      // regression や別経路からの流入があっても sandbox を維持できる。
+      //
+      // GIT_SSH_KEY_CONTENT_BASE64 は特別扱い: フィルタに通す前に取り出し、
+      // ファイルに書き出して GIT_SSH_COMMAND として設定する。
+      const rawOverride = options.envVarsOverride ?? {}
+      const sshKeyBase64 = rawOverride[GIT_SSH_KEY_ENV_NAME]
+      const overrideWithoutSshKey: Record<string, string> = { ...rawOverride }
+      delete overrideWithoutSshKey[GIT_SSH_KEY_ENV_NAME]
+
+      if (sshKeyBase64) {
+        try {
+          const pemContent = decodeBase64Utf8(sshKeyBase64)
+          // 秘密鍵はセッション専用の一時ディレクトリ（mkdtempSync = 0700、上で確保済み）
+          // の中に置く。`/tmp/ssh-key-<sessionId>` は sessionId が秘密値ではないため
+          // 完全に予測可能で、攻撃者が先にファイル（0666 やシンボリックリンク）を
+          // 作っておくと writeFileSync の mode は新規作成時にしか効かないため、
+          // 秘密鍵がそのモードで書かれる／リンク先へ書き出されてしまう。
+          const sshKeyPath = path.join(tmpDir, 'ssh-key')
+          fs.writeFileSync(sshKeyPath, pemContent, { mode: 0o600 })
+          this.sshKeyFile = sshKeyPath
+          const tenantCode = this.meta?.tenantCode
+          let hostCheckFlags = SSH_NO_HOST_CHECK_FLAGS
+          if (!tenantCode) {
+            logger.warn(`[terminal:${sessionId}] tenantCode is unavailable (no meta on open); falling back to non-TOFU SSH host-key checking`)
+          } else {
+            try {
+              hostCheckFlags = `-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="${resolveKnownHostsPath(tenantCode, GENERAL_KNOWN_HOSTS_ID)}"`
+            } catch (knownHostsError) {
+              logger.warn(`[terminal:${sessionId}] Failed to resolve known_hosts path; falling back to non-TOFU SSH host-key checking: ${getErrorMessage(knownHostsError)}`)
+            }
+          }
+          env.GIT_SSH_COMMAND = `ssh -i "${sshKeyPath}" ${hostCheckFlags}`
+          logger.debug(`[terminal:${sessionId}] SSH key configured for git operations`)
+        } catch {
+          logger.warn(`[terminal:${sessionId}] Failed to set up SSH key for git; continuing without SSH key`)
+        }
+      }
+
+      const filteredOverride = filterEnvVarsOverride(overrideWithoutSshKey, {
+        prefix: `[terminal:${sessionId}]`,
+      })
+      for (const [key, value] of Object.entries(filteredOverride)) {
+        env[key] = value
+      }
+
+      // Claude Code 対話モードは ~/.claude.json の oauthAccount キーが
+      // 存在しないと CLAUDE_CODE_OAUTH_TOKEN env を持っていても /login プロンプトを出す。
+      // PTY 起動前に、(1) JSON 破損があれば backup から復元、(2) oauthAccount placeholder
+      // を確保する。両者は ~/.claude.json を触るため順序が重要 (integrity 先 → oauth-sync 後)。
+      ensureClaudeJsonIntegrity()
+      ensureClaudeJsonOAuthAccount(filteredOverride, {
+        prefix: `[terminal:${sessionId}]`,
+      })
+
+      // tmux 自動アタッチ: tmux が利用可能ならターミナルを tmux セッション内で起動する。
+      // tmux が新規ウィンドウ/ペインを開く際に使うシェルを $SHELL で指定するため、
+      // sandbox 制限付きのラッパースクリプトを生成して $SHELL に設定する。
+      const shellQuoted = shellQuote(shell)
+      const argsQuoted = shellArgs.map((a) => shellQuote(a)).join(' ')
+      const wrapperPath = path.join(tmpDir, 'shell-wrapper')
+      fs.writeFileSync(wrapperPath, `#!/bin/sh\nexec ${shellQuoted} ${argsQuoted} "$@"\n`, {
+        mode: 0o700,
+      })
+
+      // 登録済みホストへの対話接続。PTY が動かすのはシェルではなくこの計画の
+      // スクリプト（ssh / aws ssm start-session）。tmux の中で動かすことで、
+      // ローカルシェルと同じように再接続で resume できる。
+      let remoteCommand: string | null = null
+      if (options.remoteShell) {
+        const materialized = materializeRemoteShell(options.remoteShell, tmpDir)
+        remoteCommand = materialized.command
+        // 秘匿値（AWS 一時資格情報等）は env で渡す。コマンドラインに載せると
+        // 同じホストの全プロセスから `ps` で読める。
+        Object.assign(env, materialized.env)
+        logger.info(`[terminal:${sessionId}] remote session command prepared`)
+      }
+
+      let spawnFile: string
+      let spawnArgs: string[]
+      if (useTmux) {
+        // 端末のセッションごとの専用の tmux サーバー（-S の絶対パス）で起動する。
+        // tmux のサーバーは最初のクライアントの環境を引き継ぐので、ここで作った env
+        // （SHELL のラッパー・ZDOTDIR・GIT_SSH_COMMAND・作業記録の印など）が
+        // このセッションのペインに届き、利用者の既定のサーバーにも漏れない。
+        // `new-session -e` は使わない（tmux 3.2 未満でも動くように）。
+        //
+        // サーバーが既にあれば、そのただ 1 つのセッションに -t なしでアタッチする。
+        // フックがセッション名を変えていても、名前で探さないので同じ作業に戻れる
+        // （`new-session -A -s <識別子>` だと改名後は 2 つ目のセッションができる）。
+        // サーバーの有無が分からない（応答しない等）ときは checkTmuxServer が投げ、
+        // 端末を開かずに失敗させる（生きているサーバーに 2 つ目のセッションを作らない）。
+        spawnFile = 'tmux'
+        if (checkTmuxServer(tmuxIdentifier) === 'running') {
+          spawnArgs = buildTmuxArgs(tmuxIdentifier, ['attach-session'])
+        } else {
+          createdTmuxServer = true
+          spawnArgs = buildTmuxArgs(tmuxIdentifier, [
+            'new-session',
+            '-A',
+            '-s', tmuxIdentifier,
+            '-x', String(this.cols),
+            '-y', String(this.rows),
+            // リモート接続では tmux のウィンドウでシェルではなく接続コマンドを動かす。
+            // 接続が終われば tmux セッションも終わり、PTY が閉じる。
+            ...(remoteCommand ? [remoteCommand] : []),
+          ])
+        }
+        registerTmuxIdentifier(tmuxIdentifier)
+        this.tmuxIdentifier = tmuxIdentifier
+        env.SHELL = wrapperPath
+        logger.debug(`[terminal:${sessionId}] tmux session: ${tmuxIdentifier}`)
+      } else if (remoteCommand) {
+        // tmux が無い環境では resume はできないが、接続自体は成立させる
+        // （ローカルシェルの既存挙動と同じ扱い）。
+        logger.warn(`[terminal:${sessionId}] tmux not found; starting the remote session without resume support`)
+        spawnFile = remoteCommand
+        spawnArgs = []
+      } else {
+        logger.warn(`[terminal:${sessionId}] tmux not found; starting shell directly`)
+        spawnFile = shell
+        spawnArgs = shellArgs
+      }
+
+      this.ptyProcess = pty.spawn(spawnFile, spawnArgs, {
+        name: 'xterm-256color',
+        cols: this.cols,
+        rows: this.rows,
+        cwd: this.cwd,
+        env,
+      })
+    } catch (err) {
+      this.cleanupTmpDir()
+      if (this.tmuxIdentifier) {
+        // 既存のサーバーにアタッチしようとして失敗した場合は、そのサーバーは生きて
+        // いるので登録とソケットを残す（消すと一覧・再接続・終了から届かなくなる）。
+        if (createdTmuxServer) {
+          unregisterTmuxIdentifier(this.tmuxIdentifier)
+        }
+        this.tmuxIdentifier = null
+      }
+      throw err
     }
-
-    const filteredOverride = filterEnvVarsOverride(overrideWithoutSshKey, {
-      prefix: `[terminal:${sessionId}]`,
-    })
-    for (const [key, value] of Object.entries(filteredOverride)) {
-      env[key] = value
-    }
-
-    // Claude Code 対話モードは ~/.claude.json の oauthAccount キーが
-    // 存在しないと CLAUDE_CODE_OAUTH_TOKEN env を持っていても /login プロンプトを出す。
-    // PTY 起動前に、(1) JSON 破損があれば backup から復元、(2) oauthAccount placeholder
-    // を確保する。両者は ~/.claude.json を触るため順序が重要 (integrity 先 → oauth-sync 後)。
-    ensureClaudeJsonIntegrity()
-    ensureClaudeJsonOAuthAccount(filteredOverride, {
-      prefix: `[terminal:${sessionId}]`,
-    })
-
-    // tmux 自動アタッチ: tmux が利用可能ならターミナルを tmux セッション内で起動する。
-    // tmux が新規ウィンドウ/ペインを開く際に使うシェルを $SHELL で指定するため、
-    // sandbox 制限付きのラッパースクリプトを生成して $SHELL に設定する。
-    const shellQuoted = shellQuote(shell)
-    const argsQuoted = shellArgs.map((a) => shellQuote(a)).join(' ')
-    const wrapperPath = path.join(tmpDir, 'shell-wrapper')
-    fs.writeFileSync(wrapperPath, `#!/bin/sh\nexec ${shellQuoted} ${argsQuoted} "$@"\n`, {
-      mode: 0o700,
-    })
-
-    // 登録済みホストへの対話接続。PTY が動かすのはシェルではなくこの計画の
-    // スクリプト（ssh / aws ssm start-session）。tmux の中で動かすことで、
-    // ローカルシェルと同じように再接続で resume できる。
-    let remoteCommand: string | null = null
-    if (options.remoteShell) {
-      const materialized = materializeRemoteShell(options.remoteShell, tmpDir)
-      remoteCommand = materialized.command
-      // 秘匿値（AWS 一時資格情報等）は env で渡す。コマンドラインに載せると
-      // 同じホストの全プロセスから `ps` で読める。
-      Object.assign(env, materialized.env)
-      logger.info(`[terminal:${sessionId}] remote session command prepared`)
-    }
-
-    let spawnFile: string
-    let spawnArgs: string[]
-    if (isTmuxAvailable()) {
-      // Normally the API always supplies tmuxSessionName in the form
-      // `ais-{userHash}-{sessionId}` (owner-partitioned). The `ais-${sessionId}`
-      // default here is only a safety net for standalone agent startup without
-      // the API; it has no owner partition and is intentionally excluded from
-      // the owner-filtered tmux list.
-      this.tmuxSessionName = options.tmuxSessionName ?? `ais-${sessionId}`
-      spawnFile = 'tmux'
-      spawnArgs = [
-        'new-session',
-        '-A',
-        '-s', this.tmuxSessionName,
-        '-x', String(this.cols),
-        '-y', String(this.rows),
-        // リモート接続では tmux のウィンドウでシェルではなく接続コマンドを動かす。
-        // 接続が終われば tmux セッションも終わり、PTY が閉じる。
-        ...(remoteCommand ? [remoteCommand] : []),
-      ]
-      env.SHELL = wrapperPath
-      logger.debug(`[terminal:${sessionId}] tmux session: ${this.tmuxSessionName}`)
-    } else if (remoteCommand) {
-      // tmux が無い環境では resume はできないが、接続自体は成立させる
-      // （ローカルシェルの既存挙動と同じ扱い）。
-      logger.warn(`[terminal:${sessionId}] tmux not found; starting the remote session without resume support`)
-      spawnFile = remoteCommand
-      spawnArgs = []
-    } else {
-      logger.warn(`[terminal:${sessionId}] tmux not found; starting shell directly`)
-      spawnFile = shell
-      spawnArgs = shellArgs
-    }
-
-    this.ptyProcess = pty.spawn(spawnFile, spawnArgs, {
-      name: 'xterm-256color',
-      cols: this.cols,
-      rows: this.rows,
-      cwd: this.cwd,
-      env,
-    })
 
     this.pid = this.ptyProcess.pid
 
@@ -514,23 +578,29 @@ export class TerminalSession {
     // 無視され古いウィンドウサイズが残る（周囲がドットで埋まる崩れの原因）。
     // resize ごとに resize-window を明示的に呼んでウィンドウサイズを追従させる。
     // （resize-window は window-size を manual にする副作用があるが、毎回呼ぶため問題ない）
-    if (this.tmuxSessionName) {
-      const name = this.tmuxSessionName
-      execFile(
-        'tmux',
-        ['resize-window', '-t', name, '-x', String(cols), '-y', String(rows)],
-        (err) => {
-          if (!err) return
-          // 「セッションが既に消えている」系は正常な競合なので無視する。
-          const message = getErrorMessage(err)
-          if (/can't find session|no such session|session not found/i.test(message)) {
-            return
-          }
-          // それ以外（tmux バイナリ不在 ENOENT・権限エラー等の恒常的失敗）は
-          // デバッグ困難になるため記録する。resize は高頻度なので debug レベルに留める。
-          logger.debug(`[terminal:${this.sessionId}] tmux resize-window failed: ${message}`)
-        },
-      )
+    // 専用のサーバーにはセッションが 1 つだけなので -t は付けない（tmux の
+    // セッション名はフックが変えることがあり、名前で指すと外れる）。
+    if (this.tmuxIdentifier) {
+      try {
+        runTmux(
+          this.tmuxIdentifier,
+          ['resize-window', '-x', String(cols), '-y', String(rows)],
+          (err) => {
+            if (!err) return
+            // 「セッション・サーバーが既に消えている」系は正常な競合なので無視する。
+            const message = getErrorMessage(err)
+            if (/can't find session|no such session|session not found|no server running|error connecting to/i.test(message)) {
+              return
+            }
+            // それ以外（tmux バイナリ不在 ENOENT・権限エラー等の恒常的失敗）は
+            // デバッグ困難になるため記録する。resize は高頻度なので debug レベルに留める。
+            logger.debug(`[terminal:${this.sessionId}] tmux resize-window failed: ${message}`)
+          },
+        )
+      } catch (err) {
+        // ソケットの置き場所が使えなくなった（所有者・種類の確認に失敗）等。
+        logger.warn(`[terminal:${this.sessionId}] tmux resize-window skipped: ${getErrorMessage(err)}`)
+      }
     }
     this.touchActivity()
   }
@@ -562,16 +632,38 @@ export class TerminalSession {
   }
 
   /**
-   * tmux セッションを kill する（fire-and-forget, エラーは無視）。
-   * tmuxSessionName を null にして二重実行を防ぐ。
+   * このセッションの専用の tmux サーバーを終了する（fire-and-forget）。
+   * サーバーにはこのセッションしか無いので kill-server で終える。終了できた（または
+   * サーバーが既に無い）ときだけ識別子のファイルとソケットを消し、一覧に残らない
+   * ようにする。それ以外の失敗では登録を残し、一覧や Web からの終了で後から拾える
+   * ようにする。tmuxIdentifier を null にして二重実行を防ぐ。
    */
   private killTmuxSession(): void {
-    if (!this.tmuxSessionName) return
-    const name = this.tmuxSessionName
-    this.tmuxSessionName = null
-    execFile('tmux', ['kill-session', '-t', name], () => {
-      // セッションが既に消えていてもエラーを無視する
-    })
+    if (!this.tmuxIdentifier) return
+    const identifier = this.tmuxIdentifier
+    this.tmuxIdentifier = null
+    try {
+      // 終了を待つ間に同じ識別子で開き直されると、新しいサーバーが同じパスに
+      // ソケットと登録を作る。終了前の状態を控え、それが変わっていなければ消す。
+      const before = snapshotTmuxRegistration(identifier)
+      runTmux(
+        identifier,
+        ['kill-server'],
+        (err, _stdout, stderr) => {
+          if (err && !isTmuxNoServerError(err, stderr)) {
+            logger.warn(
+              `[terminal:${this.sessionId}] tmux kill-server failed for ${identifier}; keeping its registration: ${err.message}`,
+            )
+            return
+          }
+          unregisterTmuxIdentifierIfUnchanged(identifier, before)
+        },
+        { timeout: TMUX_COMMAND_TIMEOUT_MS },
+      )
+    } catch (err) {
+      logger.debug(`[terminal:${this.sessionId}] tmux kill-server skipped: ${getErrorMessage(err)}`)
+      unregisterTmuxIdentifier(identifier)
+    }
   }
 
   isAlive(): boolean {

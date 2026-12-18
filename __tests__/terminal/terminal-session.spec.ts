@@ -25,6 +25,22 @@ jest.mock('fs', () => {
   }
 })
 
+// child_process モック: tmux 検出の PATH フォールバック（spawnSync('tmux', ['-V'])）だけを
+// 失敗させる。accessSync を差し替えても、Homebrew などで PATH 上に tmux がある
+// マシンではフォールバックが tmux を見つけてしまうため。tmux 以外の呼び出しは実装へ委譲する。
+jest.mock('child_process', () => {
+  const actual = jest.requireActual<typeof import('child_process')>('child_process')
+  return {
+    ...actual,
+    spawnSync: (command: string, ...rest: unknown[]) => {
+      if (command === 'tmux') {
+        return { pid: 0, output: [], stdout: '', stderr: '', status: 1, signal: null }
+      }
+      return (actual.spawnSync as unknown as (...a: unknown[]) => unknown)(command, ...rest)
+    },
+  }
+})
+
 const FAKE_KNOWN_HOSTS_PATH = '/fake-known-hosts/acme__shared'
 const mockResolveKnownHostsPath = jest.fn().mockReturnValue(FAKE_KNOWN_HOSTS_PATH)
 jest.mock('../../src/utils/known-hosts-store', () => ({
@@ -32,6 +48,7 @@ jest.mock('../../src/utils/known-hosts-store', () => ({
   resolveKnownHostsPath: (...args: unknown[]) => mockResolveKnownHostsPath(...args),
 }))
 
+import { useTmuxSocketSandbox } from '../helpers/tmux-socket-sandbox'
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
@@ -94,6 +111,9 @@ jest.mock('node-pty', () => ({
   }),
 }))
 
+// tmux のソケットと識別子のファイルを実際の /tmp/ais-<uid> に置かない
+useTmuxSocketSandbox()
+
 describe('isNodePtyAvailable', () => {
   it('should return true when node-pty is installed', () => {
     expect(isNodePtyAvailable()).toBe(true)
@@ -101,6 +121,7 @@ describe('isNodePtyAvailable', () => {
 })
 
 // tmux 検出を無効にする: 既存テストは shell 直接起動を前提としているため
+// （PATH フォールバックは上の child_process モックで無効にしている）
 const ENOENT = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
 const mockAccessSync = fs.accessSync as jest.Mock
 
@@ -701,6 +722,18 @@ describe('TerminalSession.cleanupStaleSandboxes', () => {
   const fs = require('fs') as typeof import('fs')
   const path = require('path') as typeof import('path')
 
+  // 本物の os.tmpdir() で動かすと、並行して動く他のテスト（tmux の結合テスト）や
+  // 開発機で動いている端末の terminal-sandbox-* まで消してしまう（maxAgeMs=0 は全削除）。
+  // テストごとに隔離した一時ディレクトリを os.tmpdir() として使う。
+  const realTmpdir = os.tmpdir()
+  let isolatedTmp: string
+  let tmpdirSpy: jest.SpyInstance
+
+  beforeEach(() => {
+    isolatedTmp = fs.mkdtempSync(path.join(realTmpdir, 'cleanup-sandboxes-'))
+    tmpdirSpy = jest.spyOn(os, 'tmpdir').mockReturnValue(isolatedTmp)
+  })
+
   function makeStaleDir(name: string, mtimeMs: number): string {
     const fullPath = path.join(os.tmpdir(), name)
     fs.mkdirSync(fullPath, { recursive: true })
@@ -711,14 +744,17 @@ describe('TerminalSession.cleanupStaleSandboxes', () => {
   }
 
   afterEach(() => {
-    // テストで作った残骸を掃除
-    const tmp = os.tmpdir()
-    for (const name of fs.readdirSync(tmp)) {
-      if (name.startsWith('terminal-sandbox-jest-')) {
-        try {
-          fs.rmSync(path.join(tmp, name), { recursive: true, force: true })
-        } catch { /* ignore */ }
-      }
+    tmpdirSpy.mockRestore()
+    fs.rmSync(isolatedTmp, { recursive: true, force: true })
+  })
+
+  it('本物の os.tmpdir() にある terminal-sandbox-* には触れない', () => {
+    const outside = fs.mkdtempSync(path.join(realTmpdir, 'terminal-sandbox-jest-outside-'))
+    try {
+      TerminalSession.cleanupStaleSandboxes(0)
+      expect(fs.existsSync(outside)).toBe(true)
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true })
     }
   })
 

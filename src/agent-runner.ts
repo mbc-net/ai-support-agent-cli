@@ -23,6 +23,7 @@ import { cleanupStaleServerSetupDirs } from './server-setup/server-setup-runner'
 import { prepareRdpTrustedCaStore } from './rdp/rdp-trusted-ca'
 import { extractTokenId, resolveDirectStartTarget, splitProjectRef } from './utils/token-utils'
 import { TerminalSession } from './terminal/terminal-session'
+import { markWorklogDisabled } from './worklog/agent-run-marker'
 
 export { extractTokenId }
 
@@ -243,6 +244,11 @@ function runSingleProject(
 }
 
 export async function startAgent(options: RunnerOptions): Promise<void> {
+  // First, before anything can spawn: everything this process starts —
+  // forked project workers, in-process agents (runSingleProject), and their
+  // children built from process.env (VS Code server, Playwright) — is an agent
+  // run that the work-log hook must not record.
+  markWorklogDisabled(process.env)
   await initSentry()
 
   // 二重起動防止チェック

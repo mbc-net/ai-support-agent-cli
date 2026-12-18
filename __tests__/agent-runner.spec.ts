@@ -234,6 +234,77 @@ describe('agent-runner', () => {
     jest.restoreAllMocks()
   })
 
+  describe('作業記録の印（AI_SUPPORT_WORKLOG_DISABLED）', () => {
+    const MARKER = ENV_VARS.WORKLOG_DISABLED
+    let original: string | undefined
+
+    beforeEach(() => {
+      original = process.env[MARKER]
+      delete process.env[MARKER]
+    })
+
+    afterEach(() => {
+      if (original === undefined) delete process.env[MARKER]
+      else process.env[MARKER] = original
+    })
+
+    it('startAgent の最初（Sentry の初期化より前）で process.env に付ける', async () => {
+      const { initSentry } = require('../src/sentry')
+      let seenAtInit: string | undefined
+      initSentry.mockImplementationOnce(async () => {
+        seenAtInit = process.env[MARKER]
+      })
+      mockedLoadConfig.mockReturnValue(null)
+
+      const promise = startAgent({ token: 'cli-token', apiUrl: 'http://cli-api' })
+      await jest.advanceTimersByTimeAsync(100)
+      await promise
+
+      expect(seenAtInit).toBe('1')
+      expect(process.env[MARKER]).toBe('1')
+    })
+
+    it('runSingleProject の形（プロセスの中で動かす）でも、エージェントの起動時に印が見える', async () => {
+      let seenAtClient: string | undefined
+      const base = MockApiClient.getMockImplementation()!
+      MockApiClient.mockImplementation((...args: ConstructorParameters<typeof ApiClient>) => {
+        seenAtClient = process.env[MARKER]
+        return base(...args)
+      })
+      mockedLoadConfig.mockReturnValue(null)
+
+      const promise = startAgent({ token: 'cli-token', apiUrl: 'http://cli-api' })
+      await jest.advanceTimersByTimeAsync(100)
+      await promise
+
+      expect(seenAtClient).toBe('1')
+    })
+
+    it('ワーカーを fork する形でも、fork の時点で印が process.env にある（ワーカーが引き継ぐ）', async () => {
+      const seenAtFork: Array<string | undefined> = []
+      mockForkProject.mockImplementation(() => {
+        seenAtFork.push(process.env[MARKER])
+      })
+      const mockConfig = {
+        agentId: 'multi-agent',
+        createdAt: '2024-01-01',
+        projects: [
+          { tenantCode: 'tenant-a', projectCode: 'proj-a', token: 'token-a', apiUrl: 'http://api-a' },
+          { tenantCode: 'tenant-a', projectCode: 'proj-b', token: 'token-b', apiUrl: 'http://api-b' },
+        ],
+      }
+      mockedLoadConfig.mockReturnValue(mockConfig)
+      mockedGetProjectList.mockReturnValue(mockConfig.projects)
+
+      const promise = startAgent({})
+      await jest.advanceTimersByTimeAsync(100)
+      await promise
+
+      expect(seenAtFork).toEqual(['1', '1'])
+      mockForkProject.mockReset()
+    })
+  })
+
   it('should use CLI token/apiUrl and call runSingleProject', async () => {
     mockedLoadConfig.mockReturnValue(null)
 
