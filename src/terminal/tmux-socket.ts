@@ -25,11 +25,12 @@
  *   - `<hash>`    the tmux socket (hash = first 16 hex chars of SHA-256 of
  *                 the identifier — keeps the path far below the 104-byte
  *                 macOS limit)
- *   - `<hash>.id` the identifier itself (0600). Listing enumerates these, so
- *                 sessions are found again after the CLI restarts.
+ *   - `<hash>.id` the identifier (first line) and a generation token written
+ *                 anew by every registration (0600). Listing enumerates
+ *                 these, so sessions are found again after the CLI restarts.
  */
 import { execFile, spawnSync, type ExecFileException } from 'child_process'
-import { createHash } from 'crypto'
+import { createHash, randomUUID } from 'crypto'
 import * as fs from 'fs'
 import * as path from 'path'
 
@@ -271,13 +272,29 @@ function idFilePath(dir: string, identifier: string): string {
   return path.join(dir, `${socketName(identifier)}${ID_FILE_SUFFIX}`)
 }
 
-/** Record the identifier next to its socket so listing finds it after a restart. */
+/**
+ * Record the identifier next to its socket so listing finds it after a
+ * restart. Every call writes a new generation token: opening a terminal
+ * registers before it starts (or attaches to) the server, so a changed token
+ * tells a pending cleanup that the registration is no longer the one it saw.
+ */
 export function registerTmuxIdentifier(identifier: string): void {
   assertValidIdentifier(identifier)
   const dir = ensureTmuxSocketDir()
   const file = idFilePath(dir, identifier)
-  fs.writeFileSync(file, identifier, { mode: 0o600 })
+  fs.writeFileSync(file, `${identifier}\n${randomUUID()}\n`, { mode: 0o600 })
   fs.chmodSync(file, 0o600)
+}
+
+/** [identifier, generation] of an identifier file, or null when it cannot be read. */
+function readIdFile(file: string): [string, string] | null {
+  try {
+    if (!fs.lstatSync(file).isFile()) return null
+    const [identifier = '', generation = ''] = fs.readFileSync(file, 'utf-8').split('\n')
+    return [identifier.trim(), generation.trim()]
+  } catch {
+    return null
+  }
 }
 
 /** Forget the identifier and remove its socket file (both best effort). */
@@ -293,29 +310,26 @@ export function unregisterTmuxIdentifier(identifier: string): void {
   }
 }
 
-/** What a registration looked like when an operation on its server started. */
+/** Which registration was in place when an operation on its server started. */
 export interface TmuxRegistrationSnapshot {
-  socket: { ino: number; dev: number } | null
-  idMtimeMs: number | null
+  /** Generation token of the identifier file, or null when there was none. */
+  generation: string | null
 }
 
-/** Record the identifier's socket and identifier file, before an operation that may end the server. */
+/** Record the identifier's registration, before an operation that may end the server. */
 export function snapshotTmuxRegistration(identifier: string): TmuxRegistrationSnapshot {
   assertValidIdentifier(identifier)
-  const dir = getTmuxSocketDir()
-  const socket = lstatOrNull(path.join(dir, socketName(identifier)))
-  const idFile = lstatOrNull(idFilePath(dir, identifier))
-  return {
-    socket: socket ? { ino: socket.ino, dev: socket.dev } : null,
-    idMtimeMs: idFile ? idFile.mtimeMs : null,
-  }
+  const entry = readIdFile(idFilePath(getTmuxSocketDir(), identifier))
+  return { generation: entry ? entry[1] : null }
 }
 
 /**
  * unregisterTmuxIdentifier, but only while the registration is still the one
  * in `before`. The identifier is stable across reopenings, so by the time an
- * asynchronous kill-server answers, a new server may already have put its
- * own socket at the same path and re-registered: those are left alone.
+ * asynchronous kill-server answers, the terminal may have been opened again:
+ * that re-registers (new generation) before its server starts, and its files
+ * are left alone. Socket inodes are not compared: Linux reuses an inode
+ * number right away, so a new socket can look like the old one.
  * Returns whether the files were removed.
  */
 export function unregisterTmuxIdentifierIfUnchanged(
@@ -323,13 +337,9 @@ export function unregisterTmuxIdentifierIfUnchanged(
   before: TmuxRegistrationSnapshot,
 ): boolean {
   if (!isValidTmuxIdentifier(identifier)) return false
-  const dir = getTmuxSocketDir()
-  const socket = lstatOrNull(path.join(dir, socketName(identifier)))
-  if (socket && !(before.socket && socket.ino === before.socket.ino && socket.dev === before.socket.dev)) {
-    return false
-  }
-  const idFile = lstatOrNull(idFilePath(dir, identifier))
-  if (idFile && (before.idMtimeMs === null || idFile.mtimeMs > before.idMtimeMs)) return false
+  const entry = readIdFile(idFilePath(getTmuxSocketDir(), identifier))
+  const current = entry ? entry[1] : null
+  if (current !== null && current !== before.generation) return false
   unregisterTmuxIdentifier(identifier)
   return true
 }
@@ -347,14 +357,9 @@ export function listRegisteredTmuxIdentifiers(): string[] {
   const identifiers: string[] = []
   for (const entry of fs.readdirSync(dir)) {
     if (!entry.endsWith(ID_FILE_SUFFIX)) continue
-    const file = path.join(dir, entry)
-    let content: string
-    try {
-      if (!fs.lstatSync(file).isFile()) continue
-      content = fs.readFileSync(file, 'utf-8').trim()
-    } catch {
-      continue
-    }
+    const idEntry = readIdFile(path.join(dir, entry))
+    if (!idEntry) continue
+    const content = idEntry[0]
     if (!isValidTmuxIdentifier(content)) continue
     if (`${socketName(content)}${ID_FILE_SUFFIX}` !== entry) continue
     identifiers.push(content)
@@ -396,9 +401,14 @@ function removeOrphanIdFile(identifier: string): void {
  *   server replaces it with a new one);
  * - no socket at all is handled by removeOrphanIdFile;
  * - neither the socket nor the identifier file is younger than the grace
- *   period.
+ *   period;
+ * - the identifier was not registered again meanwhile (same generation).
  */
-function removeStaleTmuxFiles(identifier: string, before: fs.Stats | null): void {
+function removeStaleTmuxFiles(
+  identifier: string,
+  before: fs.Stats | null,
+  registration: TmuxRegistrationSnapshot,
+): void {
   if (!before?.isSocket()) return
   const dir = getTmuxSocketDir()
   const after = lstatOrNull(path.join(dir, socketName(identifier)))
@@ -407,7 +417,7 @@ function removeStaleTmuxFiles(identifier: string, before: fs.Stats | null): void
   if (now - after.mtimeMs < TMUX_STALE_GRACE_MS) return
   const idStat = lstatOrNull(idFilePath(dir, identifier))
   if (idStat && now - idStat.mtimeMs < TMUX_STALE_GRACE_MS) return
-  unregisterTmuxIdentifier(identifier)
+  unregisterTmuxIdentifierIfUnchanged(identifier, registration)
 }
 
 /**
@@ -429,6 +439,7 @@ function probeTmuxSessionDetailed(identifier: string): Promise<ProbeResult> {
   return new Promise((resolve) => {
     try {
       const socketBefore = lstatOrNull(getTmuxSocketPath(identifier))
+      const registration = snapshotTmuxRegistration(identifier)
       runTmux(
         identifier,
         ['list-sessions', '-F', LIST_FORMAT],
@@ -441,7 +452,7 @@ function probeTmuxSessionDetailed(identifier: string): Promise<ProbeResult> {
             }
             if (isTmuxNoServerError(err, stderr)) {
               if (socketBefore) {
-                removeStaleTmuxFiles(identifier, socketBefore)
+                removeStaleTmuxFiles(identifier, socketBefore, registration)
               } else {
                 removeOrphanIdFile(identifier)
               }

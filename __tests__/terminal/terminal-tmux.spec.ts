@@ -467,10 +467,7 @@ describe('tmux auto-attach', () => {
       // The old server is gone; a new one takes the same path and re-registers before the callback runs.
       fs.rmSync(socket)
       fs.writeFileSync(socket, 'new server')
-      const idFile = `${socket}.id`
-      const later = new Date(Date.now() + 5000)
       registerTmuxIdentifier(id)
-      fs.utimesSync(idFile, later, later)
       answer?.(null, '', '')
       expect(listRegisteredTmuxIdentifiers()).toEqual([id])
       expect(fs.existsSync(socket)).toBe(true)

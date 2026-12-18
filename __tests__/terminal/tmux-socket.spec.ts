@@ -235,7 +235,9 @@ describe('tmux-socket', () => {
       const socket = getTmuxSocketPath('ais-0123456789ab-one')
       const st = fs.statSync(`${socket}.id`)
       expect(st.mode & 0o777).toBe(0o600)
-      expect(fs.readFileSync(`${socket}.id`, 'utf-8')).toBe('ais-0123456789ab-one')
+      const [identifier, generation] = fs.readFileSync(`${socket}.id`, 'utf-8').split('\n')
+      expect(identifier).toBe('ais-0123456789ab-one')
+      expect(generation).toMatch(/^[0-9a-f-]{36}$/)
       expect(listRegisteredTmuxIdentifiers()).toEqual(['ais-0123456789ab-one'])
     })
 
@@ -347,7 +349,7 @@ describe('tmux-socket', () => {
   describe('unregisterTmuxIdentifierIfUnchanged', () => {
     const ID = 'ais-0123456789ab-gen'
 
-    it('removes the files while they are the ones snapshotted', () => {
+    it('removes the files while the registration is the one snapshotted', () => {
       registerTmuxIdentifier(ID)
       fs.writeFileSync(getTmuxSocketPath(ID), '')
       const before = snapshotTmuxRegistration(ID)
@@ -365,22 +367,23 @@ describe('tmux-socket', () => {
       expect(listRegisteredTmuxIdentifiers()).toEqual([])
     })
 
-    it('keeps a socket that a new server put at the same path', () => {
+    it('keeps the files of a reopened terminal (re-registered, new socket at the same path — even with a reused inode)', () => {
       registerTmuxIdentifier(ID)
       fs.writeFileSync(getTmuxSocketPath(ID), '')
       const before = snapshotTmuxRegistration(ID)
+      // The old server is gone; reopening re-registers, then the new server creates its socket.
       fs.rmSync(getTmuxSocketPath(ID))
+      registerTmuxIdentifier(ID)
       fs.writeFileSync(getTmuxSocketPath(ID), 'new')
       expect(unregisterTmuxIdentifierIfUnchanged(ID, before)).toBe(false)
       expect(fs.existsSync(getTmuxSocketPath(ID))).toBe(true)
       expect(listRegisteredTmuxIdentifiers()).toEqual([ID])
     })
 
-    it('keeps an identifier file written again after the snapshot (re-registered)', () => {
+    it('keeps a registration written again after the snapshot even within the same millisecond', () => {
       registerTmuxIdentifier(ID)
       const before = snapshotTmuxRegistration(ID)
-      const later = new Date(Date.now() + 5000)
-      fs.utimesSync(`${getTmuxSocketPath(ID)}.id`, later, later)
+      registerTmuxIdentifier(ID)
       expect(unregisterTmuxIdentifierIfUnchanged(ID, before)).toBe(false)
       expect(listRegisteredTmuxIdentifiers()).toEqual([ID])
     })
@@ -388,14 +391,21 @@ describe('tmux-socket', () => {
     it('keeps files that appeared although there were none at the snapshot', () => {
       ensureTmuxSocketDir()
       const before = snapshotTmuxRegistration(ID)
+      expect(before.generation).toBeNull()
       registerTmuxIdentifier(ID)
       fs.writeFileSync(getTmuxSocketPath(ID), '')
       expect(unregisterTmuxIdentifierIfUnchanged(ID, before)).toBe(false)
       expect(listRegisteredTmuxIdentifiers()).toEqual([ID])
     })
 
+    it('still lists an identifier file written by an earlier version (identifier only)', () => {
+      ensureTmuxSocketDir()
+      fs.writeFileSync(`${getTmuxSocketPath(ID)}.id`, ID, { mode: 0o600 })
+      expect(listRegisteredTmuxIdentifiers()).toEqual([ID])
+    })
+
     it('does nothing for an invalid identifier', () => {
-      expect(unregisterTmuxIdentifierIfUnchanged('ais bad', { socket: null, idMtimeMs: null })).toBe(false)
+      expect(unregisterTmuxIdentifierIfUnchanged('ais bad', { generation: null })).toBe(false)
     })
   })
 
@@ -587,6 +597,22 @@ describe('tmux-socket', () => {
         expect(listRegisteredTmuxIdentifiers()).toEqual([ID])
         expect(fs.existsSync(socket)).toBe(true)
         await closeSocket(replacementServer)
+      })
+
+      it('keeps the files when the terminal was opened again during the probe (new generation)', async () => {
+        registerTmuxIdentifier(ID)
+        socketServer = await listenOnSocket(getTmuxSocketPath(ID))
+        advanceClock(TMUX_STALE_GRACE_MS + 1000)
+        mockTmux(() => {
+          registerTmuxIdentifier(ID)
+          // Pretend the new registration is old enough to pass the grace check.
+          const old = new Date(Date.now() - TMUX_STALE_GRACE_MS * 2)
+          fs.utimesSync(`${getTmuxSocketPath(ID)}.id`, old, old)
+          return [new Error('Command failed'), '', 'no server running on x']
+        })
+        await expect(probeTmuxSession(ID)).resolves.toBeNull()
+        expect(listRegisteredTmuxIdentifiers()).toEqual([ID])
+        expect(fs.existsSync(getTmuxSocketPath(ID))).toBe(true)
       })
 
       it('keeps the identifier when the socket vanished during the probe', async () => {
