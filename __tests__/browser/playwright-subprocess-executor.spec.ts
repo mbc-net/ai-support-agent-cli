@@ -1475,6 +1475,25 @@ describe('runPlaywrightSubprocess', () => {
     expect(mockSpawn).not.toHaveBeenCalled()
   })
 
+  it('passes the agent-run marker set on process.env by startAgent to the Playwright process', async () => {
+    const original = process.env.AI_SUPPORT_WORKLOG_DISABLED
+    process.env.AI_SUPPORT_WORKLOG_DISABLED = '1'
+    try {
+      const capture: SpawnCapture = {}
+      setupSpawn({
+        resultJson: makePlaywrightJson([{ title: 'Test 1', status: 'passed', duration: 100 }]),
+        capture,
+      })
+
+      await runPlaywrightSubprocess({ script: "await page.goto('/')", executionId: uniqueExecutionId('marker') })
+
+      expect(capture.env?.AI_SUPPORT_WORKLOG_DISABLED).toBe('1')
+    } finally {
+      if (original === undefined) delete process.env.AI_SUPPORT_WORKLOG_DISABLED
+      else process.env.AI_SUPPORT_WORKLOG_DISABLED = original
+    }
+  })
+
   // --- run directory expansion ---
 
   it('should write the script to test.spec.ts inside the run directory and run playwright', async () => {

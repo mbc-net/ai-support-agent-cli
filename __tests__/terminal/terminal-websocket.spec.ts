@@ -1,3 +1,4 @@
+import { useTmuxSocketSandbox } from '../helpers/tmux-socket-sandbox'
 import WebSocket from 'ws'
 
 import { WS_CLOSE_CODE_AUTH_REJECTED } from '../../src/constants'
@@ -5,6 +6,41 @@ import { logger } from '../../src/logger'
 import * as wsConstants from '../../src/terminal/constants'
 import { TerminalWebSocket } from '../../src/terminal/terminal-websocket'
 import type { TerminalAgentMessage, TerminalServerMessage } from '../../src/terminal/terminal-websocket'
+
+// tmux のソケットと識別子のファイルを実際の /tmp/ais-<uid> に置かない
+useTmuxSocketSandbox()
+
+// true の間は tmux が無い環境として動かす（tmux のバイナリパスの確認と、PATH
+// フォールバックの `tmux -V` を失敗させる）。それ以外の呼び出しは実装へ委譲する。
+let mockTmuxAbsent = false
+jest.mock('fs', () => {
+  const actual = jest.requireActual<typeof import('fs')>('fs')
+  return {
+    ...actual,
+    accessSync: (file: unknown, mode?: number) => {
+      if (mockTmuxAbsent && typeof file === 'string' && /\/tmux$/.test(file)) {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      }
+      return actual.accessSync(file as string, mode)
+    },
+  }
+})
+jest.mock('child_process', () => {
+  const actual = jest.requireActual<typeof import('child_process')>('child_process')
+  return {
+    ...actual,
+    spawnSync: (command: string, ...rest: unknown[]) => {
+      if (mockTmuxAbsent && command === 'tmux') {
+        return { pid: 0, output: [], stdout: '', stderr: '', status: 1, signal: null }
+      }
+      return (actual.spawnSync as unknown as (...a: unknown[]) => unknown)(command, ...rest)
+    },
+  }
+})
+
+afterEach(() => {
+  mockTmuxAbsent = false
+})
 
 describe('TerminalWebSocket', () => {
   let server: WebSocket.Server
@@ -709,17 +745,31 @@ describe('TerminalWebSocket', () => {
   })
 
   it('should still create a session for a valid (safe) sessionId (no regression)', (done) => {
+    // tmux が無い環境として動かす。'_' は安全な sessionId だが tmux の識別子には
+    // 使えないため、tmux があるマシン（CI の /usr/bin/tmux、Homebrew の tmux）では
+    // セッションが作られず、このテストが結果を左右されてしまう。
+    mockTmuxAbsent = true
+    const finish = (err?: unknown) => done(err)
+
     server.on('connection', (ws) => {
       ws.on('message', (data) => {
         const msg = JSON.parse(data.toString()) as TerminalAgentMessage
         if (msg.type === 'ready') {
-          expect(msg.sessionId).toBe('valid-session-id_123')
-          const manager = terminalWs.getSessionManager()
-          expect(manager.getSession('valid-session-id_123')?.isAlive()).toBe(true)
+          try {
+            expect(msg.sessionId).toBe('valid-session-id_123')
+            const manager = terminalWs.getSessionManager()
+            expect(manager.getSession('valid-session-id_123')?.isAlive()).toBe(true)
+          } catch (err) {
+            finish(err)
+            return
+          }
 
           const closeMsg: TerminalServerMessage = { type: 'close', sessionId: msg.sessionId }
           ws.send(JSON.stringify(closeMsg))
-          done()
+          finish()
+        }
+        if (msg.type === 'error') {
+          finish(new Error(`Unexpected error: ${msg.error}`))
         }
       })
 

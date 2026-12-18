@@ -6,6 +6,7 @@
  * Complements the integration-style tests in terminal-session.spec.ts.
  */
 
+import { useTmuxSocketSandbox } from '../helpers/tmux-socket-sandbox'
 import { TerminalSessionManager } from '../../src/terminal/terminal-session-manager'
 import type { TerminalSession } from '../../src/terminal/terminal-session'
 
@@ -40,6 +41,9 @@ jest.mock('node-pty', () => ({
     return lastMockPty
   }),
 }))
+
+// tmux のソケットと識別子のファイルを実際の /tmp/ais-<uid> に置かない
+useTmuxSocketSandbox()
 
 describe('TerminalSessionManager', () => {
   let manager: TerminalSessionManager

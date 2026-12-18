@@ -29,6 +29,7 @@
  * not exist yet, so the suite fails today by design.
  */
 
+import { useTmuxSocketSandbox } from '../helpers/tmux-socket-sandbox'
 import * as constants from '../../src/terminal/constants'
 import { TerminalSessionManager } from '../../src/terminal/terminal-session-manager'
 
@@ -77,6 +78,9 @@ class MockPty {
 jest.mock('node-pty', () => ({
   spawn: jest.fn(() => new MockPty()),
 }))
+
+// tmux のソケットと識別子のファイルを実際の /tmp/ais-<uid> に置かない
+useTmuxSocketSandbox()
 
 describe('Terminal grace / resume on WebSocket disconnect (B-1 failing tests)', () => {
   let manager: TerminalSessionManager

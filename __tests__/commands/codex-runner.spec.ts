@@ -359,6 +359,28 @@ describe('codex-runner', () => {
       jest.clearAllMocks()
     })
 
+    it('starts Codex with the work-log marker in its environment (agent run)', async () => {
+      const { spawn } = require('child_process')
+      const { _resetCleanEnvCache } = require('../../src/commands/claude-code-args') as {
+        _resetCleanEnvCache: () => void
+      }
+      const original = process.env.AI_SUPPORT_WORKLOG_DISABLED
+      delete process.env.AI_SUPPORT_WORKLOG_DISABLED
+      _resetCleanEnvCache()
+      try {
+        const mockProcess = createMockChildProcess()
+        spawn.mockReturnValue(mockProcess)
+        const handle = runCodex({ message: 'hello', sendChunk: jest.fn().mockResolvedValue(undefined) })
+        const spawnOptions = spawn.mock.calls[0][2] as { env: Record<string, string> }
+        expect(spawnOptions.env.AI_SUPPORT_WORKLOG_DISABLED).toBe('1')
+        mockProcess.emit('close', 0)
+        await handle.result.catch(() => undefined)
+      } finally {
+        if (original !== undefined) process.env.AI_SUPPORT_WORKLOG_DISABLED = original
+        _resetCleanEnvCache()
+      }
+    })
+
     it('should resolve with text on success (code 0)', async () => {
       const { spawn } = require('child_process')
       const mockProcess = createMockChildProcess()

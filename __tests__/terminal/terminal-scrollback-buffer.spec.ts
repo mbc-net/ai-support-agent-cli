@@ -6,6 +6,7 @@
  * capped at SCROLLBACK_BUFFER_MAX_BYTES by dropping the OLDEST bytes.
  */
 
+import { useTmuxSocketSandbox } from '../helpers/tmux-socket-sandbox'
 import { SCROLLBACK_BUFFER_MAX_BYTES } from '../../src/terminal/constants'
 import { TerminalSession } from '../../src/terminal/terminal-session'
 import type { TerminalSessionMeta } from '../../src/terminal/terminal-session'
@@ -55,6 +56,9 @@ jest.mock('node-pty', () => ({
     return mockPtyInstance
   }),
 }))
+
+// tmux のソケットと識別子のファイルを実際の /tmp/ais-<uid> に置かない
+useTmuxSocketSandbox()
 
 describe('TerminalSession scrollback ring buffer', () => {
   let session: TerminalSession

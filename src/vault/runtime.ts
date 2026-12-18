@@ -4,6 +4,8 @@ import { open, lstat, realpath, unlink, readFile, writeFile, rename } from 'fs/p
 import { dirname, resolve } from 'path'
 import { promisify } from 'util'
 
+import { ENV_VARS } from '../constants'
+
 export const VAULT_CLOCK_SKEW_MS = 30000
 
 export interface VaultScope { tenantCode: string; projectCode: string; serviceCode: string; environment: string }
@@ -135,6 +137,10 @@ export async function runWithVault(client: VaultClient, command: string[], workl
   if (bundle.lease.claims.expiresAt <= Date.now()) throw new Error('Vault lease expired before startup')
   const env = { ...process.env, ...values }
   for (const key of Object.keys(env)) if (/^(VAULT_|AI_SUPPORT_AGENT_)/.test(key)) delete env[key]
+  // The agent's work-log marker must reach the command even if the release
+  // has a variable of the same name (see worklog/agent-run-marker.ts).
+  const worklogMarker = process.env[ENV_VARS.WORKLOG_DISABLED]
+  if (worklogMarker !== undefined) env[ENV_VARS.WORKLOG_DISABLED] = worklogMarker
   const child = spawn(command[0], command.slice(1), { env, stdio: 'inherit', shell: false, detached: true })
   const exited = new Promise<number>((resolveExit, reject) => { child.once('exit', (code, signal) => resolveExit(code ?? (signal === 'SIGINT' ? 130 : 143))); child.once('error', reject) })
   void exited.catch(() => {})

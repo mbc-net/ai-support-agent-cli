@@ -91,6 +91,13 @@ export const ENV_VARS = {
   CODEX_API_KEY: 'CODEX_API_KEY',
   CODEX_ACCESS_TOKEN: 'CODEX_ACCESS_TOKEN',
   CODEX_HOME: 'CODEX_HOME',
+  // Marks every process the agent starts (AI tools, shells, terminals) as an
+  // agent run so that the AI work-log hook does not record it. Deliberately
+  // NOT under AI_SUPPORT_AGENT_*: `vault run` strips that prefix from the
+  // command's environment, and this marker must survive it. Still under
+  // AI_SUPPORT_*, which the Web env-override filter rejects, so a Web setting
+  // cannot remove or overwrite it. See src/worklog/agent-run-marker.ts.
+  WORKLOG_DISABLED: 'AI_SUPPORT_WORKLOG_DISABLED',
 } as const
 
 export const CONFIG_DIR = (() => {

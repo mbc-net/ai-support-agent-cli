@@ -1,5 +1,5 @@
 import * as path from 'path'
-import { execFile, type ExecFileException } from 'child_process'
+import { type ExecFileException } from 'child_process'
 
 import WebSocket from 'ws'
 
@@ -22,6 +22,18 @@ import {
 } from './remote-shell'
 import { resolveKnownHostsPath } from '../utils/known-hosts-store'
 import type { SshCredentials } from '../types'
+import {
+  isTmuxNoServerError,
+  isValidTmuxIdentifier,
+  listTmuxSessionsDetailed,
+  runTmux,
+  snapshotTmuxRegistration,
+  TMUX_COMMAND_TIMEOUT_MS,
+  unregisterTmuxIdentifierIfUnchanged,
+  type TmuxSessionInfo,
+} from './tmux-socket'
+
+export type { TmuxSessionInfo }
 
 const MIN_TERMINAL_SIZE = 1
 const MAX_TERMINAL_SIZE = 1000
@@ -38,23 +50,9 @@ function clampTerminalSize(value: number): number {
  * unchecked `as NodeJS.ErrnoException` cast.
  */
 function describeTmuxExecError(err: ExecFileException): string {
-  return isErrnoException(err, 'ENOENT') ? 'tmux not found' : err.message
-}
-
-/**
- * Information about a single tmux session.
- */
-export interface TmuxSessionInfo {
-  /** Session name (e.g. "ais-abc123") */
-  name: string
-  /** Number of windows in the session */
-  windows: number
-  /** Whether the session is currently attached */
-  attached: boolean
-  /** Session creation time as Unix timestamp (seconds since epoch) */
-  created: number
-  /** Last activity time as Unix timestamp (seconds since epoch) */
-  activity: number
+  if (isErrnoException(err, 'ENOENT')) return 'tmux not found'
+  if (err.killed) return `tmux did not respond within ${TMUX_COMMAND_TIMEOUT_MS} ms`
+  return err.message
 }
 
 /**
@@ -448,15 +446,38 @@ export class TerminalWebSocket extends BaseWebSocketConnection<TerminalServerMes
         ? { ...(msg.envVarsOverride ?? {}), ...(providerEnvVars ?? {}) }
         : undefined
 
-    const session = this.manager.createSessionWithId(serverSessionId, {
-      cols: msg.cols,
-      rows: msg.rows,
-      cwd,
-      envVarsOverride,
-      meta: msg.meta,
-      tmuxSessionName: msg.tmuxSessionName,
-      ...(remoteShell ? { remoteShell } : {}),
-    })
+    // 端末の識別子（tmux の専用ソケットを決める値）の形式を、PTY を作る前に検証する。
+    if (msg.tmuxSessionName !== undefined && !isValidTmuxIdentifier(msg.tmuxSessionName)) {
+      this.send({
+        type: 'error',
+        sessionId: serverSessionId,
+        error: 'Invalid tmux session name',
+      })
+      return
+    }
+
+    let session: TerminalSession | null
+    try {
+      session = this.manager.createSessionWithId(serverSessionId, {
+        cols: msg.cols,
+        rows: msg.rows,
+        cwd,
+        envVarsOverride,
+        meta: msg.meta,
+        tmuxSessionName: msg.tmuxSessionName,
+        ...(remoteShell ? { remoteShell } : {}),
+      })
+    } catch (err) {
+      // 例: tmux のソケットの置き場所が他の利用者の所有・シンボリックリンク。
+      // 例外のまま返すとエージェントのプロセスごと落ちるので、エラーとして返す。
+      logger.warn(`[terminal-ws] Failed to open session ${serverSessionId}: ${getErrorMessage(err)}`)
+      this.send({
+        type: 'error',
+        sessionId: serverSessionId,
+        error: `Failed to open terminal session: ${getErrorMessage(err)}`,
+      })
+      return
+    }
 
     if (!session) {
       this.send({
@@ -603,41 +624,27 @@ export class TerminalWebSocket extends BaseWebSocketConnection<TerminalServerMes
     }
     const ownerPrefix = `ais-${userHash}-`
 
-    execFile(
-      'tmux',
-      ['list-sessions', '-F', '#{session_name}\t#{session_windows}\t#{session_attached}\t#{session_created}\t#{session_activity}'],
-      (err, stdout, stderr) => {
-        if (err) {
-          const isEnoent = isErrnoException(err, 'ENOENT')
-          const isNoServer = stderr.includes('no server running') || stderr.includes('no sessions')
-          if (!isEnoent && !isNoServer) {
-            logger.warn(`[terminal-ws] tmux list-sessions unexpected error: ${err.code ?? 'unknown'} - ${err.message}`)
-          }
-          this.send({ type: 'tmux_sessions', requestId, sessions: [] })
+    // 端末のセッションごとに専用の tmux サーバーがあるので、tmux に一覧を聞くのでは
+    // なく、ソケットの置き場所にある識別子のファイルを列挙する（CLI を再起動しても
+    // 引ける）。返す name は端末の識別子で、tmux のセッション名を変えても変わらない。
+    listTmuxSessionsDetailed(ownerPrefix)
+      .then(({ sessions, unreachable }) => {
+        if (unreachable.length === 0) {
+          this.send({ type: 'tmux_sessions', requestId, sessions })
           return
         }
-
-        const sessions: TmuxSessionInfo[] = stdout
-          .split('\n')
-          .filter((line) => line.trim().length > 0)
-          .map((line) => {
-            const [name, windows, attached, created, activity] = line.split('\t')
-            return {
-              name,
-              windows: parseInt(windows, 10),
-              attached: attached === '1',
-              created: parseInt(created, 10),
-              activity: parseInt(activity, 10),
-            }
-          })
-          // Keep only the requester's own owner-partitioned sessions. Legacy
-          // unpartitioned names (ais-{sessionId}) lack the userHash segment and
-          // are naturally excluded (no-fallback rule).
-          .filter((s) => s.name.startsWith(ownerPrefix))
-
-        this.send({ type: 'tmux_sessions', requestId, sessions })
-      },
-    )
+        // 応答しなかったサーバーは「無い」とは言えないので、一覧が不完全だと伝える。
+        const error = `${unreachable.length} terminal session(s) did not respond: ${unreachable.join(', ')}`
+        logger.warn(`[terminal-ws] tmux list-sessions incomplete: ${error}`)
+        this.send({ type: 'tmux_sessions', requestId, sessions, error })
+      })
+      .catch((err: unknown) => {
+        // 一覧を取れなかったことを「セッションなし」と区別できるよう error を付ける
+        // （ソケットの置き場所が使えない・読めないなど）。
+        const error = getErrorMessage(err)
+        logger.warn(`[terminal-ws] tmux list-sessions failed: ${error}`)
+        this.send({ type: 'tmux_sessions', requestId, sessions: [], error })
+      })
   }
 
   private handleTmuxKillSession(msg: TerminalServerMessage): void {
@@ -668,33 +675,51 @@ export class TerminalWebSocket extends BaseWebSocketConnection<TerminalServerMes
       return
     }
 
-    execFile('tmux', ['kill-session', '-t', name], (err) => {
-      if (err) {
-        this.send({
-          type: 'tmux_session_killed',
-          requestId,
-          name,
-          success: false,
-          error: describeTmuxExecError(err),
-        })
-        return
-      }
-      this.send({ type: 'tmux_session_killed', requestId, name, success: true })
-    })
+    if (!isValidTmuxIdentifier(name)) {
+      this.send({ type: 'tmux_session_killed', requestId, name, success: false, error: 'Invalid session name' })
+      return
+    }
+
+    // 専用のサーバーにはこのセッションしか無いので、サーバーごと終える。
+    try {
+      // 終了を待つ間に同じ識別子で開き直されたら、新しいサーバーの登録は消さない。
+      const before = snapshotTmuxRegistration(name)
+      runTmux(name, ['kill-server'], (err, _stdout, stderr) => {
+        // サーバーが既に無いなら、利用者の望む状態（終了済み）なので成功として扱い、
+        // 残った登録を片付ける（PTY の終了時の killTmuxSession と同じ扱い）。
+        if (err && !isTmuxNoServerError(err, stderr)) {
+          this.send({
+            type: 'tmux_session_killed',
+            requestId,
+            name,
+            success: false,
+            error: describeTmuxExecError(err),
+          })
+          return
+        }
+        unregisterTmuxIdentifierIfUnchanged(name, before)
+        this.send({ type: 'tmux_session_killed', requestId, name, success: true })
+      }, { timeout: TMUX_COMMAND_TIMEOUT_MS })
+    } catch (err) {
+      this.send({ type: 'tmux_session_killed', requestId, name, success: false, error: getErrorMessage(err) })
+    }
   }
 
   /**
-   * Split a pane in an existing tmux session.
+   * Split a pane in an existing terminal tmux session.
    *
-   * Security: validates sessionName against an allowlist of safe characters
-   * (alphanumeric, hyphen, underscore, colon, period) to prevent command
-   * injection, as a second layer of defense alongside API-side validation.
+   * `sessionName` is the terminal identifier: it selects the session's
+   * dedicated tmux server, whose only session is the target (no `-t`, so a
+   * session renamed by a hook still works).
+   *
+   * Security: validates the identifier (letters, digits, hyphen; bounded
+   * length) as a second layer of defense alongside API-side validation.
    */
   private async handleSplitPane(msg: TerminalServerMessage): Promise<void> {
     const { requestId, sessionName, direction } = msg
 
     // Input validation (security: command injection prevention)
-    if (!sessionName || !/^[a-zA-Z0-9_\-:.]+$/.test(sessionName)) {
+    if (!isValidTmuxIdentifier(sessionName)) {
       this.send({
         type: 'tmux_pane_split',
         requestId,
@@ -709,21 +734,26 @@ export class TerminalWebSocket extends BaseWebSocketConnection<TerminalServerMes
     const flag = direction === 'vertical' ? '-v' : '-h'
 
     await new Promise<void>((resolve) => {
-      execFile('tmux', ['split-window', flag, '-t', sessionName], (err) => {
-        if (err) {
-          this.send({
-            type: 'tmux_pane_split',
-            requestId,
-            sessionName,
-            success: false,
-            error: describeTmuxExecError(err),
-          })
+      try {
+        runTmux(sessionName, ['split-window', flag], (err) => {
+          if (err) {
+            this.send({
+              type: 'tmux_pane_split',
+              requestId,
+              sessionName,
+              success: false,
+              error: describeTmuxExecError(err),
+            })
+            resolve()
+            return
+          }
+          this.send({ type: 'tmux_pane_split', requestId, sessionName, success: true })
           resolve()
-          return
-        }
-        this.send({ type: 'tmux_pane_split', requestId, sessionName, success: true })
+        }, { timeout: TMUX_COMMAND_TIMEOUT_MS })
+      } catch (err) {
+        this.send({ type: 'tmux_pane_split', requestId, sessionName, success: false, error: getErrorMessage(err) })
         resolve()
-      })
+      }
     })
   }
 
