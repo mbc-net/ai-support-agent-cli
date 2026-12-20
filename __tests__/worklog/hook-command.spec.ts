@@ -1,10 +1,11 @@
 import * as fs from 'fs'
+import { createHash } from 'node:crypto'
 import * as os from 'os'
 import * as path from 'path'
 
 import { runWorklogHook } from '../../src/worklog/hook-command'
 import { setSessionTarget } from '../../src/worklog/session-targets'
-import { spoolIncomingDir, userConfigPath, writeWorklogJson } from '../../src/worklog/worklog-files'
+import { spoolIncomingDir, userConfigPath, worklogDir, writeWorklogJson } from '../../src/worklog/worklog-files'
 
 describe('worklog hook recording', () => {
   let configDir: string
@@ -44,6 +45,25 @@ describe('worklog hook recording', () => {
     expect(readEvent()).toMatchObject({ sessionId, kind: 'prompt', state: 'working', pendingReason: 'resumed_elsewhere' })
   })
 
+  it('still writes the primary event when its transcript journal cannot be used', async () => {
+    configure()
+    fs.mkdirSync(worklogDir(configDir), { mode: 0o700 })
+    fs.symlinkSync(configDir, path.join(worklogDir(configDir), 'transcript-evidence'))
+    await runWorklogHook('mbc', prompt(), configDir)
+    expect(readEvent()).toMatchObject({ sessionId, text: 'Test prompt' })
+    expect(fs.readdirSync(spoolIncomingDir(configDir)).some(name => name.startsWith('transcript-gap-'))).toBe(true)
+  })
+
+  it('keeps logging when an invalid transcript gap marker already blocks upload', async () => {
+    configure()
+    fs.mkdirSync(worklogDir(configDir), { mode: 0o700 })
+    fs.symlinkSync(configDir, path.join(worklogDir(configDir), 'transcript-evidence'))
+    const gap = createHash('sha256').update(JSON.stringify(['claude_code', sessionId])).digest('hex')
+    fs.mkdirSync(path.join(spoolIncomingDir(configDir), `transcript-gap-${gap}.json`), { recursive: true })
+    await runWorklogHook('mbc', prompt(), configDir)
+    expect(readEvent()).toMatchObject({ sessionId, text: 'Test prompt' })
+  })
+
   it('uses the internal default for a confirmed fresh Claude session', async () => {
     configure()
     const projects = path.join(fs.realpathSync(configDir), 'projects')
@@ -68,6 +88,36 @@ describe('worklog hook recording', () => {
     setSessionTarget(sessionId, { visibility: 'internal' }, { configDir })
     await runWorklogHook('mbc', { ...prompt(), hook_event_name: 'Stop' }, configDir)
     expect(readEvent()).toMatchObject({ kind: 'final', state: 'done', text: '', textMissing: true, destination: { visibility: 'internal' } })
+  })
+
+  it('recovers and redacts a final reply from the matching Codex turn', async () => {
+    configure()
+    setSessionTarget(sessionId, { visibility: 'internal' }, { configDir })
+    const sessions = path.join(fs.realpathSync(configDir), 'sessions')
+    fs.mkdirSync(sessions)
+    const transcriptPath = path.join(sessions, `rollout-2026-12-20T12-00-00-${sessionId}.jsonl`)
+    const rows = [
+      { type: 'session_meta', payload: { id: sessionId, session_id: sessionId } },
+      { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-1' } },
+      { type: 'event_msg', payload: { type: 'user_message', message: 'Prompt' } },
+      { type: 'event_msg', payload: {
+        type: 'task_complete', turn_id: 'turn-1', last_agent_message: 'password=example-redaction-value',
+      } },
+    ]
+    fs.writeFileSync(transcriptPath, rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+    const previous = process.env.CODEX_HOME
+    process.env.CODEX_HOME = configDir
+    try {
+      await runWorklogHook('mbc', {
+        ...prompt(), hook_event_name: 'Stop', turn_id: 'turn-1', transcript_path: transcriptPath,
+      }, configDir)
+    } finally {
+      if (previous === undefined) delete process.env.CODEX_HOME
+      else process.env.CODEX_HOME = previous
+    }
+    const recorded = readEvent()
+    expect(recorded.text).toBe('password=[REDACTED:assignment]')
+    expect(recorded.textMissing).toBeUndefined()
   })
 
   it('uses the internal default after a fresh Codex session-start hook', async () => {

@@ -10,6 +10,9 @@ import { isValidSessionId, lookupSessionTarget, readSessionTargets } from './ses
 import { acquireWorklogSyncLock } from './sync-lock'
 import { TransientWorklogError, withWorklogRetry } from './sync-retry'
 import { pruneWorklogSpool, withinWorklogSendAge, WORKLOG_EVENT_FILE } from './spool-retention'
+import { acknowledgeTranscriptEvent, listTranscriptEvidence, markTranscriptEvidenceGap } from './transcript-evidence'
+import { prepareWorklogTranscript } from './transcript-preparation'
+import { syncWorklogTranscripts } from './transcript-sync'
 import {
   appendJsonLine, endpointPath, ensureWorklogDir, isPlainObject, readSmallJsonFile,
   spoolIncomingDir, spoolRejectedDir, syncErrorsPath, syncLockPath, syncStatePath, userConfigPath, writeWorklogJson,
@@ -117,7 +120,10 @@ async function request(apiUrl: string, token: string, suffix: string, options?: 
   }
 }
 
-function finishEvents(refs: EventRef[], rejected: boolean): void {
+function finishEvents(
+  refs: EventRef[], rejected: boolean,
+  transcriptReceipt?: { origin: string; batchId: string; status: 'ingested' | 'rejected'; skippedCount: number },
+): void {
   const incoming = spoolIncomingDir()
   const rejectedDir = spoolRejectedDir()
   if (rejected) ensureWorklogDir(rejectedDir)
@@ -125,6 +131,16 @@ function finishEvents(refs: EventRef[], rejected: boolean): void {
     const source = path.join(incoming, ref.file)
     const current = readSmallJsonFile(source)
     if (current.status !== 'ok' || createHash('sha256').update(current.raw).digest('hex') !== ref.hash) continue
+    if (transcriptReceipt && isPlainObject(current.value)) {
+      const { tool, sessionId, eventId } = current.value
+      if ((tool === 'claude_code' || tool === 'codex') && isValidSessionId(sessionId) && eventId === ref.file.slice(0, -5)) {
+        try {
+          acknowledgeTranscriptEvent(tool, sessionId, eventId, transcriptReceipt)
+        } catch {
+          markTranscriptEvidenceGap(tool, sessionId)
+        }
+      }
+    }
     if (rejected) fs.renameSync(source, path.join(rejectedDir, ref.file))
     else fs.unlinkSync(source)
   }
@@ -158,21 +174,19 @@ async function acknowledge(apiUrl: string, token: string): Promise<boolean> {
   }
   if (result.status === 'accepted' || result.status === 'reserved') return false
   if (result.status === 'rejected' || (result.status === 'ingested' && typeof result.skippedCount === 'number' && result.skippedCount > 0)) {
-    finishEvents(refs, true)
+    finishEvents(refs, true, {
+      origin: apiUrl, batchId, status: 'rejected', skippedCount: typeof result.skippedCount === 'number' ? result.skippedCount : 0,
+    })
     fs.unlinkSync(syncStatePath())
     return true
   }
   if (result.status !== 'ingested' || result.skippedCount !== 0) throw new Error('Unexpected worklog batch status')
-  finishEvents(refs, false)
+  finishEvents(refs, false, { origin: apiUrl, batchId, status: 'ingested', skippedCount: 0 })
   fs.unlinkSync(syncStatePath())
   return true
 }
 
-async function syncToEndpoint(apiUrl: string): Promise<void> {
-  const token = await new CredentialStore('ai-support-agent-worklog', 'AI Support Agent Worklog').loadSecret(apiUrl)
-  if (!token) throw new Error('Worklog credential is empty')
-  if (!(await acknowledge(apiUrl, token))) return
-
+async function sendQueuedEvents(apiUrl: string, token: string): Promise<void> {
   const selected: QueuedEvent[] = []
   const now = Date.now()
   for (const file of eventFiles()) {
@@ -208,7 +222,20 @@ async function syncToEndpoint(apiUrl: string): Promise<void> {
   writeWorklogJson(syncStatePath(), { batchId: response.batchId, origin: apiUrl, refs })
 }
 
-async function sync(): Promise<void> {
+async function syncToEndpoint(apiUrl: string, retryFailed: boolean): Promise<void> {
+  const token = await new CredentialStore('ai-support-agent-worklog', 'AI Support Agent Worklog').loadSecret(apiUrl)
+  if (!token) throw new Error('Worklog credential is empty')
+  if (!(await acknowledge(apiUrl, token))) return
+  await sendQueuedEvents(apiUrl, token)
+  const candidates = listTranscriptEvidence().map(({ sessionId, transcriptPath, evidence }) => ({
+    tool: evidence.tool,
+    sessionId,
+    prepare: () => prepareWorklogTranscript({ evidence, origin: apiUrl, sessionId, transcriptPath, now: Date.now() }),
+  }))
+  await syncWorklogTranscripts(apiUrl, token, candidates, undefined, retryFailed)
+}
+
+async function sync(retryFailed: boolean): Promise<void> {
   const config = readSmallJsonFile(userConfigPath())
   if (config.status === 'missing') return
   if (config.status !== 'ok' || !isPlainObject(config.value)) throw new Error('Invalid worklog configuration')
@@ -218,15 +245,15 @@ async function sync(): Promise<void> {
     throw new Error('Worklog endpoint is not configured; run worklog login')
   }
   const apiUrl = worklogApiOrigin(endpoint.value.apiUrl)
-  await withWorklogRetry(apiUrl, () => syncToEndpoint(apiUrl))
+  await withWorklogRetry(apiUrl, () => syncToEndpoint(apiUrl, retryFailed))
 }
 
-export async function runWorklogSync(): Promise<void> {
+export async function runWorklogSync(options: { retryFailed?: boolean } = {}): Promise<void> {
   const lockPath = syncLockPath()
   ensureWorklogDir(path.dirname(lockPath))
   const release = acquireWorklogSyncLock(lockPath)
   try {
-    await sync()
+    await sync(options.retryFailed === true)
   } catch (error) {
     appendJsonLine(syncErrorsPath(), { timestamp: new Date().toISOString(), error: 'sync_failed' })
     throw error

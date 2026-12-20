@@ -11,6 +11,8 @@ import { normalizeGitRemote } from './git-remote'
 import { parseWorklogHookInput, WorklogHookInput } from './hook-input'
 import { redactEventFields } from './redaction'
 import { isValidSessionId } from './session-targets'
+import { readCodexFinalReply } from './transcript-file'
+import { markTranscriptEvidenceGap, recordTranscriptEvent } from './transcript-evidence'
 import { uuidv7 } from './uuidv7'
 import {
   appendJsonLine, hookErrorsPath, isPlainObject, readSmallJsonFile,
@@ -137,10 +139,13 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
       configDir, repoRoot, gitRemote, cwd: hook.cwd, sessionId: hook.sessionId, resumedElsewhere,
     })
     const eventId = uuidv7()
+    const reply = hook.tool === 'codex' && hook.kind === 'final' && hook.text === undefined && hook.transcriptPath
+      ? readCodexFinalReply(hook.sessionId, hook.transcriptPath, hook.turnId) : undefined
+    const eventText = hook.text ?? reply
     const event = redactEventFields({
       v: 1, eventId, tool: hook.tool, sessionId: hook.sessionId, turnId: hook.turnId,
       kind: hook.kind, state: hook.kind === 'prompt' ? 'working' : 'done', occurredAt,
-      text: hook.text ?? '', textMissing: hook.text === undefined ? true : undefined,
+      text: eventText ?? '', textMissing: eventText === undefined ? true : undefined,
       cwdLabel: path.basename(hook.cwd), gitRemote, gitBranch,
       gitCommit: gitCommit && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(gitCommit) ? gitCommit : undefined,
       ...getWorklogDevice(configDir),
@@ -149,6 +154,14 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
         routingContext: { cwd: hook.cwd, repoRoot, gitRemote, resumedElsewhere },
       }),
     })
+    try {
+      recordTranscriptEvent(hook.tool, hook.sessionId, {
+        eventId, kind: hook.kind, occurredAt: Date.parse(occurredAt), turnId: hook.turnId,
+        textMissing: event.textMissing, destination: target.status === 'resolved' ? target.destination : undefined,
+      }, hook.transcriptPath, !resumedElsewhere, target.status === 'pending', configDir)
+    } catch {
+      markTranscriptEvidenceGap(hook.tool, hook.sessionId, configDir)
+    }
     const text = new TextDecoder().decode(Buffer.from(event.text).subarray(0, 32 * 1024), { stream: true })
     writeWorklogJson(path.join(spoolIncomingDir(configDir), `${eventId}.json`), { ...event, text })
   } catch {

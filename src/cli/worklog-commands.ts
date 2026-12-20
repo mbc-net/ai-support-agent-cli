@@ -56,7 +56,8 @@ export function registerWorklogCommands(program: Command): void {
       runWorklogInstall(options.source)
     })())
   worklog.command('status').action(reportFailure(runWorklogStatus))
-  worklog.command('sync').action(reportFailure(runWorklogSync))
+  worklog.command('sync').option('--retry-failed', 'Retry failed transcript uploads')
+    .action((options: { retryFailed?: boolean }) => reportFailure(() => runWorklogSync(options))())
   worklog.command('target').option('--session <id>').option('--clear').option('--visibility <visibility>')
     .option('--tenant <code>').option('--project <code>').option('--yes')
     .action((options: WorklogTargetOptions) => reportFailure(async () => {

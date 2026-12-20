@@ -1,0 +1,130 @@
+import * as fs from 'node:fs'
+import { createHash } from 'node:crypto'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { gunzipSync } from 'node:zlib'
+
+import { getConfigDir } from '../../src/config-manager'
+import { CredentialStore } from '../../src/vault/credential-store'
+import { runWorklogSync } from '../../src/worklog/sync-command'
+import { recordTranscriptEvent } from '../../src/worklog/transcript-evidence'
+import { readTranscriptSyncStatus } from '../../src/worklog/transcript-sync'
+import { endpointPath, spoolIncomingDir, userConfigPath, writeWorklogJson } from '../../src/worklog/worklog-files'
+
+jest.mock('../../src/config-manager', () => ({ getConfigDir: jest.fn() }))
+
+const origin = 'https://dev-api.ai-support-agent.com'
+const bucket = 'dev-ai-support-agent-work-log'
+const batchId = '00000000-0000-7000-8000-111111111111'
+const uploadId = '00000000-0000-7000-8000-222222222222'
+const sessionId = 'synthetic-transcript-pipeline'
+const destination = { visibility: 'internal' } as const
+
+describe('worklog transcript pipeline', () => {
+  let configDir: string
+  let fetchMock: jest.SpiedFunction<typeof fetch>
+  const previousClaudeHome = process.env.CLAUDE_CONFIG_DIR
+
+  beforeEach(() => {
+    configDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'worklog-transcript-pipeline-')))
+    jest.mocked(getConfigDir).mockReturnValue(configDir)
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    writeWorklogJson(userConfigPath(), { version: 1, rules: [] })
+    writeWorklogJson(endpointPath(), { apiUrl: origin })
+    jest.spyOn(CredentialStore.prototype, 'loadSecret').mockResolvedValue('synthetic-token')
+    fetchMock = jest.spyOn(global, 'fetch').mockRejectedValue(new Error('Unexpected network request'))
+  })
+
+  afterEach(() => {
+    if (previousClaudeHome === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previousClaudeHome
+    jest.restoreAllMocks()
+    fs.rmSync(configDir, { recursive: true, force: true })
+  })
+
+  function recordSession(pending: boolean): void {
+    const projects = path.join(configDir, 'projects')
+    fs.mkdirSync(projects)
+    const transcriptPath = path.join(projects, `${sessionId}.jsonl`)
+    const began = Date.now() - 12 * 60_000
+    fs.writeFileSync(transcriptPath, [
+      { type: 'user', sessionId, message: { role: 'user', content: 'password=synthetic-value' } },
+      { type: 'assistant', sessionId, message: { role: 'assistant', content: 'Synthetic response' } },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n', { mode: 0o600 })
+    for (const [index, kind] of ['prompt', 'final'].entries()) {
+      const eventId = `00000000-0000-7000-8000-33333333333${index}`
+      const occurredAt = began + index
+      recordTranscriptEvent('claude_code', sessionId, { eventId, kind: kind as 'prompt' | 'final', occurredAt, destination },
+        transcriptPath, true, pending && kind === 'prompt', configDir)
+      writeWorklogJson(path.join(spoolIncomingDir(), `${eventId}.json`), {
+        v: 1, eventId, kind, occurredAt: new Date(occurredAt).toISOString(), destination,
+        tool: 'claude_code', sessionId, text: 'Synthetic event',
+      })
+    }
+  }
+
+  function uploadTicket() {
+    return {
+      uploadId, maxBytes: 100_000, expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      upload: {
+        url: `https://${bucket}.s3.ap-northeast-1.amazonaws.com/`,
+        fields: {
+          bucket, key: `transcripts-incoming/operator/${'a'.repeat(64)}/${uploadId}.jsonl.gz`,
+          'Content-Type': 'application/gzip', 'x-amz-meta-issue': 'synthetic',
+          'X-Amz-Algorithm': 'AWS4-HMAC-SHA256', 'X-Amz-Credential': 'synthetic',
+          'X-Amz-Date': 'synthetic', 'X-Amz-Signature': 'synthetic', Policy: 'synthetic',
+        },
+      },
+    }
+  }
+
+  it('uploads only after the event batch is ingested, then records the ready result', async () => {
+    recordSession(false)
+    fetchMock.mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
+    await runWorklogSync()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    fetchMock.mockResolvedValueOnce(Response.json({ batchId, eventCount: 2, status: 'ingested', skippedCount: 0 }))
+      .mockResolvedValueOnce(Response.json(uploadTicket()))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(Response.json({ uploadId, status: 'issued' }, { status: 202 }))
+    await runWorklogSync()
+    expect(fetchMock).toHaveBeenCalledTimes(5)
+    const [, upload] = fetchMock.mock.calls[3]
+    const file = (upload?.body as FormData).get('file') as Blob
+    const transcript = gunzipSync(Buffer.from(await file.arrayBuffer())).toString()
+    expect(transcript).toContain('password=[REDACTED:assignment]')
+    expect(transcript).not.toContain('synthetic-value')
+    expect(readTranscriptSyncStatus().waiting).toBe(1)
+
+    fetchMock.mockResolvedValueOnce(Response.json({ uploadId, status: 'ready', completedAt: new Date().toISOString() }))
+    await runWorklogSync()
+    expect(fetchMock).toHaveBeenCalledTimes(6)
+    expect(readTranscriptSyncStatus()).toEqual({ waiting: 0, failed: 0, ready: 1 })
+  })
+
+  it('never uploads a transcript containing a rerouted event', async () => {
+    recordSession(true)
+    fetchMock.mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
+      .mockResolvedValueOnce(Response.json({ batchId, eventCount: 2, status: 'ingested', skippedCount: 0 }))
+    await runWorklogSync()
+    await runWorklogSync()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(readTranscriptSyncStatus()).toEqual({ waiting: 0, failed: 0, ready: 0 })
+  })
+
+  it('finishes the event batch when a transcript receipt cannot be written', async () => {
+    recordSession(false)
+    const receipts = path.join(configDir, 'worklog', 'transcript-evidence', `claude_code-${sessionId}`)
+    fs.writeFileSync(path.join(receipts, '00000000-0000-7000-8000-333333333330.receipt.json'), 'invalid', { mode: 0o600 })
+    const gap = createHash('sha256').update(JSON.stringify(['claude_code', sessionId])).digest('hex')
+    fs.mkdirSync(path.join(spoolIncomingDir(), `transcript-gap-${gap}.json`))
+    fetchMock.mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
+      .mockResolvedValueOnce(Response.json({ batchId, eventCount: 2, status: 'ingested', skippedCount: 0 }))
+    await runWorklogSync()
+    await runWorklogSync()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(fs.readdirSync(spoolIncomingDir()).every(name => name.startsWith('transcript-gap-'))).toBe(true)
+    expect(readTranscriptSyncStatus()).toEqual({ waiting: 0, failed: 0, ready: 0 })
+  })
+})

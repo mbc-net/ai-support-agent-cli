@@ -11,6 +11,7 @@ import { getWorklogDevice } from './device'
 import { worklogApiOrigin } from './sync-command'
 import { readWorklogRetry } from './sync-retry'
 import { readWorklogRetention } from './spool-retention'
+import { readTranscriptSyncStatus } from './transcript-sync'
 import {
   endpointPath, hookMissingPath, isPlainObject, readSmallJsonFile,
   schedulePath, spoolBatchesDir, spoolIncomingDir, spoolPendingDir, spoolRejectedDir,
@@ -126,6 +127,7 @@ export function runWorklogStatus(): void {
     pending: pending + countJsonFiles(spoolPendingDir(configDir)),
     rejected: countJsonFiles(spoolRejectedDir(configDir)),
     retentionDrops: readWorklogRetention(),
+    transcripts: readTranscriptSyncStatus(configDir),
     nextRetryAt: deferred ? new Date(retry.retryAt).toISOString() : null,
     batches: countJsonFiles(spoolBatchesDir(configDir)),
     hookCliMissing: fs.existsSync(hookMissingPath(configDir)),

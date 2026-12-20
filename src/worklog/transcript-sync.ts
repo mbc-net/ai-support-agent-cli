@@ -1,0 +1,224 @@
+import { createHash } from 'node:crypto'
+import * as fs from 'node:fs'
+import * as path from 'node:path'
+
+import type { PreparedWorklogTranscript } from './transcript-preparation'
+import { supportsWorklogTranscriptOrigin, type TranscriptTicket, TranscriptHttpError, TranscriptTicketError, WorklogTranscriptTransport } from './transcript-transport'
+import { ensureWorklogDir, isPlainObject, readSmallJsonFile, worklogDir, writeWorklogJson } from './worklog-files'
+
+const MINUTE = 60_000
+const MAX_AGE = 30 * 24 * 60 * MINUTE
+const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+const SHA_256 = /^[0-9a-f]{64}$/
+const STAGES = ['issue', 'complete', 'poll', 'ready', 'failed'] as const
+type Stage = (typeof STAGES)[number]
+
+export interface WorklogTranscriptCandidate {
+  tool: 'claude_code' | 'codex'
+  sessionId: string
+  prepare: () => PreparedWorklogTranscript | undefined
+}
+
+interface TranscriptState {
+  origin: string
+  stage: Stage
+  digest: string
+  readyDigest?: string
+  startedAt: number
+  lastStartedAt: number
+  retryAt: number
+  attempts: number
+  conflicts: number
+  unavailable: number
+  uploadId?: string
+  error?: string
+}
+
+function stateName(origin: string, candidate: WorklogTranscriptCandidate): string {
+  const hash = createHash('sha256').update(JSON.stringify([origin, candidate.tool, candidate.sessionId])).digest('hex')
+  return `${hash}.json`
+}
+
+function readState(file: string): TranscriptState | undefined {
+  const result = readSmallJsonFile(file)
+  if (result.status === 'missing') return undefined
+  if (result.status !== 'ok' || !isPlainObject(result.value)) throw new Error('Invalid worklog transcript state')
+  const state = result.value
+  if (typeof state.origin !== 'string' || !STAGES.includes(state.stage as Stage)
+    || typeof state.digest !== 'string' || !SHA_256.test(state.digest)
+    || (state.readyDigest !== undefined && (typeof state.readyDigest !== 'string' || !SHA_256.test(state.readyDigest)))
+    || ![state.startedAt, state.lastStartedAt, state.retryAt, state.attempts, state.conflicts, state.unavailable]
+      .every(value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
+    || (state.uploadId !== undefined && (typeof state.uploadId !== 'string' || !UUID_V7.test(state.uploadId)))
+    || ((state.stage === 'complete' || state.stage === 'poll') && !state.uploadId)) {
+    throw new Error('Invalid worklog transcript state')
+  }
+  return state as unknown as TranscriptState
+}
+
+function save(file: string, state: TranscriptState): void {
+  writeWorklogJson(file, state)
+}
+
+function defer(file: string, state: TranscriptState, error: string): void {
+  const attempts = Math.min(state.attempts + 1, 16)
+  save(file, { ...state, error, attempts, retryAt: Date.now() + Math.min(60 * MINUTE, MINUTE * 2 ** (attempts - 1)) })
+}
+
+function fail(file: string, state: TranscriptState, error: string): void {
+  save(file, { ...state, stage: 'failed', error })
+}
+
+function applyError(file: string, state: TranscriptState, error: unknown): void {
+  if (error instanceof TranscriptTicketError) {
+    if (error.reason === 'expired') defer(file, { ...state, stage: 'issue' }, 'ticket_expired')
+    else fail(file, state, 'ticket_invalid')
+    return
+  }
+  if (!(error instanceof TranscriptHttpError)) {
+    defer(file, state, 'request_failed')
+    return
+  }
+  const { status, reason } = error
+  const code = `http_${status}`
+  if (state.stage === 'complete' && status === 409) {
+    const conflicts = state.conflicts + 1
+    if (conflicts >= 3) fail(file, { ...state, conflicts }, code)
+    else defer(file, { ...state, stage: 'issue', conflicts, unavailable: 0 }, code)
+    return
+  }
+  if (state.stage === 'complete' && status === 503) {
+    const unavailable = state.unavailable + 1
+    defer(file, { ...state, unavailable: unavailable >= 3 ? 0 : unavailable, stage: unavailable >= 3 ? 'issue' : 'complete' }, code)
+    return
+  }
+  if (state.stage === 'complete' && reason === 'not_issued') {
+    defer(file, { ...state, stage: 'poll', conflicts: 0, unavailable: 0 }, reason)
+    return
+  }
+  if (status === 401 || status === 429 || status >= 500 || (state.stage === 'issue' && status === 409)) {
+    defer(file, { ...state, unavailable: 0 }, code)
+    if (status === 401) throw new Error('Worklog transcript authentication expired')
+    return
+  }
+  fail(file, state, reason || code)
+}
+
+async function transition(
+  transport: WorklogTranscriptTransport, file: string, state: TranscriptState,
+  input?: { candidate: WorklogTranscriptCandidate; prepared: PreparedWorklogTranscript },
+): Promise<void> {
+  let current = state
+  try {
+    if (current.stage === 'complete' || current.stage === 'poll') {
+      const uploadId = current.uploadId!
+      const result = await transport.poll(uploadId)
+      switch (result.status) {
+        case 'ready':
+          save(file, { ...current, stage: 'ready', readyDigest: current.digest, error: undefined })
+          return
+        case 'rejected':
+        case 'revoked':
+          if (result.superseded) {
+            save(file, { ...current, stage: 'ready', readyDigest: current.digest, error: undefined })
+          } else if (result.retryableReason) {
+            defer(file, { ...current, stage: 'issue', uploadId: undefined, conflicts: 0, unavailable: 0 }, result.retryableReason)
+          } else {
+            fail(file, current, `transcript_${result.status}`)
+          }
+          return
+        case 'issued':
+          if (current.stage === 'poll' || (result.completedAt !== null && current.unavailable === 0)) {
+            if (current.stage !== 'poll') save(file, { ...current, stage: 'poll', error: undefined })
+            return
+          }
+      }
+    }
+    if (current.stage === 'issue') {
+      if (!input) return
+      if (input.prepared.digest !== current.digest) {
+        fail(file, current, 'transcript_changed_during_upload')
+        return
+      }
+      const { candidate: { tool, sessionId }, prepared } = input
+      const ticket: TranscriptTicket = await transport.issue({ tool, sessionId, batchIds: prepared.batchIds })
+      const sameUpload = current.uploadId === ticket.uploadId
+      current = {
+        ...current, stage: 'complete', uploadId: ticket.uploadId,
+        conflicts: sameUpload ? current.conflicts : 0, unavailable: sameUpload ? current.unavailable : 0,
+      }
+      // On a crash after the POST to S3, use the same upload ID to confirm or recover the object.
+      save(file, current)
+      await transport.upload(ticket, new Blob([Uint8Array.from(prepared.gzip)], { type: 'application/gzip' }))
+    }
+    if (current.stage === 'complete' && current.uploadId) {
+      await transport.complete(current.uploadId)
+      save(file, { ...current, stage: 'poll', error: undefined, unavailable: 0, conflicts: 0, attempts: 0, retryAt: 0 })
+    }
+  } catch (error) {
+    applyError(file, current, error)
+  }
+}
+
+export async function syncWorklogTranscripts(
+  apiOrigin: string, token: string, candidates: WorklogTranscriptCandidate[], configDir?: string, retryFailed = false,
+): Promise<void> {
+  if (!supportsWorklogTranscriptOrigin(apiOrigin)) return
+  const dir = path.join(worklogDir(configDir), 'transcript-state')
+  const transport = new WorklogTranscriptTransport(apiOrigin, token)
+  ensureWorklogDir(dir)
+  const byFile = new Map(candidates.map(candidate => [stateName(apiOrigin, candidate), candidate]))
+  const stateFiles = fs.readdirSync(dir).filter(file => /^[a-f0-9]{64}\.json$/.test(file))
+  for (const name of new Set([...stateFiles, ...byFile.keys()])) {
+    const file = path.join(dir, name)
+    let state: TranscriptState | undefined
+    try {
+      state = readState(file)
+    } catch {
+      // Preserve invalid state for diagnosis without blocking or restarting other uploads.
+      continue
+    }
+    const candidate = byFile.get(name)
+    const now = Date.now()
+    const reopeningFailure = state?.stage === 'failed' && retryFailed
+    if (state && (state.origin !== apiOrigin || (!reopeningFailure && (state.stage === 'failed' || now < state.retryAt)))) continue
+    if (state && state.stage !== 'ready' && !reopeningFailure && now - state.startedAt >= MAX_AGE) {
+      fail(file, state, 'transcript_attempt_expired')
+      continue
+    }
+    const opening = !state || state.stage === 'ready' || reopeningFailure
+    if (opening && (!candidate || (state?.stage === 'ready' && now - state.lastStartedAt < 30 * MINUTE))) continue
+    const prepared = candidate && (opening || state?.stage === 'issue') ? candidate.prepare() : undefined
+    if (opening) {
+      if (!prepared || !SHA_256.test(prepared.digest) || state?.readyDigest === prepared.digest) continue
+      state = {
+        origin: apiOrigin, stage: 'issue', digest: prepared.digest, readyDigest: state?.readyDigest,
+        startedAt: now, lastStartedAt: now, retryAt: 0, attempts: 0, conflicts: 0, unavailable: 0,
+      }
+      // Persist intent before network calls. Reissuing unresolved intent uses the same server row.
+      save(file, state)
+    }
+    if (state) await transition(transport, file, state, candidate && prepared ? { candidate, prepared } : undefined)
+  }
+}
+
+export function readTranscriptSyncStatus(configDir?: string): { waiting: number; failed: number; ready: number } {
+  const dir = path.join(worklogDir(configDir), 'transcript-state')
+  const counts = { waiting: 0, failed: 0, ready: 0 }
+  let files: string[]
+  try {
+    files = fs.readdirSync(dir)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return counts
+    throw error
+  }
+  for (const name of files.filter(file => /^[a-f0-9]{64}\.json$/.test(file))) {
+    try {
+      const state = readState(path.join(dir, name))
+      if (state) counts[state.stage === 'failed' || state.stage === 'ready' ? state.stage : 'waiting']++
+    } catch {
+      counts.failed++
+    }
+  }
+  return counts
+}
