@@ -13,6 +13,7 @@ import { registerRuntimeObservationCommand } from './cli/runtime-observation-com
 import { registerManifestCommands } from './cli/manifest-command'
 import { registerServiceCommands } from './cli/service-command'
 import { registerStatusCommand } from './cli/status-command'
+import { registerWorklogCommands } from './cli/worklog-commands'
 import { registerSetProjectDirCommand } from './commands/set-project-dir'
 import { registerDockerCommands } from './commands/docker-commands'
 import { resolveProjectDir, getMetadataDir } from './project-dir'
@@ -244,6 +245,7 @@ program
 registerDockerCommands(program)
 
 registerStatusCommand(program)
+registerWorklogCommands(program)
 registerServiceCommands(program)
 registerSetProjectDirCommand(program)
 registerLogRotateCommand(program)

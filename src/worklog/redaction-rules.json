@@ -1,0 +1,116 @@
+{
+  "$comment": "Secret redaction rules of the AI work log. Shared with the server: keep this file byte-identical on both sides. Rules run in order; a rule with a named group 'secret' replaces only that group (groups 'pre' and 'post' are kept, and the three must make up the whole match). Values already replaced ([REDACTED:...]) are not replaced again.",
+  "version": 1,
+  "placeholder": "[REDACTED:{type}]",
+  "rules": [
+    {
+      "id": "private_key_block",
+      "type": "private_key",
+      "description": "PEM private key block; an unterminated block is redacted up to the end of its base64 body",
+      "pattern": "-----BEGIN[A-Z0-9 ]*PRIVATE KEY-----(?:(?:(?!-----BEGIN)[\\s\\S]){0,8192}?-----END[A-Z0-9 ]*PRIVATE KEY-----|[A-Za-z0-9+/=\\s:,.\\\\-]*)",
+      "flags": "g"
+    },
+    {
+      "id": "url_userinfo_password",
+      "type": "url_credentials",
+      "description": "user:password@ in any URL (including connection strings)",
+      "pattern": "(?<pre>\\b[A-Za-z][A-Za-z0-9+.-]{0,31}://)(?<secret>[^\\s/?#@:'\\\"<>]+:[^\\s/?#@'\\\"<>]+)(?<post>@)",
+      "flags": "g"
+    },
+    {
+      "id": "url_userinfo_http",
+      "type": "url_credentials",
+      "description": "a token placed as the user name of an http(s) URL",
+      "pattern": "(?<pre>\\bhttps?://)(?<secret>[^\\s/?#@:'\\\"<>]+)(?<post>@)",
+      "flags": "gi"
+    },
+    {
+      "id": "authorization_header",
+      "type": "authorization",
+      "description": "value of an Authorization header",
+      "pattern": "(?<pre>\\bAuthorization(?:\\\\?[\\\"'])?\\s*[:=]\\s*(?:\\\\?[\\\"'])?(?:(?:Bearer|Basic|Token|Digest)\\s+)?)(?<secret>(?!\\[REDACTED:)[A-Za-z0-9._~+/=:-]{8,})",
+      "flags": "gi"
+    },
+    {
+      "id": "bearer_token",
+      "type": "bearer_token",
+      "description": "Bearer <token> outside an Authorization header (the token must contain a digit)",
+      "pattern": "(?<pre>\\bBearer\\s+)(?<secret>(?!\\[REDACTED:)(?=[A-Za-z._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{16,})",
+      "flags": "g"
+    },
+    {
+      "id": "aws_access_key_id",
+      "type": "aws_access_key",
+      "pattern": "\\b(?:AKIA|ASIA|ABIA|ACCA|AROA|AIDA|ANPA|ANVA|AGPA|APKA)[A-Z0-9]{16}\\b",
+      "flags": "g"
+    },
+    {
+      "id": "aws_secret_access_key",
+      "type": "aws_secret_key",
+      "pattern": "(?<pre>(?<![A-Za-z0-9])(?:aws_?secret_?access_?key|aws_?session_?token|secret_?access_?key|session_?token)(?:\\\\?[\\\"'])?\\s*[:=]\\s*(?:\\\\?[\\\"'])?)(?<secret>(?!\\[REDACTED:)[A-Za-z0-9/+=]{16,})",
+      "flags": "gi"
+    },
+    {
+      "id": "github_token",
+      "type": "github_token",
+      "pattern": "\\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\\b",
+      "flags": "g"
+    },
+    {
+      "id": "gitlab_token",
+      "type": "gitlab_token",
+      "pattern": "\\b(?:glpat|gldt|glrt|glptt|glcbt|glsoat|glft|glimt|glagent|gloas)-[A-Za-z0-9_-]{20,}",
+      "flags": "g"
+    },
+    {
+      "id": "slack_token",
+      "type": "slack_token",
+      "pattern": "\\b(?:xox[abposr]-[A-Za-z0-9-]{10,}|xapp-[0-9]+-[A-Za-z0-9-]{10,})",
+      "flags": "g"
+    },
+    {
+      "id": "slack_webhook",
+      "type": "slack_webhook",
+      "pattern": "https://hooks\\.slack\\.com/(?:services|workflows|triggers)/[A-Za-z0-9_/-]+",
+      "flags": "gi"
+    },
+    {
+      "id": "anthropic_api_key",
+      "type": "api_key",
+      "pattern": "\\bsk-ant-[A-Za-z0-9_-]{20,}",
+      "flags": "g"
+    },
+    {
+      "id": "jwt",
+      "type": "jwt",
+      "pattern": "\\beyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]*",
+      "flags": "g"
+    },
+    {
+      "id": "assignment_double_quoted",
+      "type": "assignment",
+      "description": "password=\"\u2026\", \"token\": \"\u2026\" (also with JSON-escaped quotes)",
+      "pattern": "(?<pre>(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]*?(?:password|passwd|pwd|passphrase|secret|secret[_-]?key|token|api[_-]?key|access[_-]?key|auth[_-]?key|private[_-]?key|client[_-]?secret|credentials?)(?:\\\\?[\\\"'])?\\s*[:=]\\s*\\\\?\\\")(?<secret>(?!\\[REDACTED:)(?:[^\\\"\\\\\\n]|\\\\(?!\\\")[^\\n])+)",
+      "flags": "gi"
+    },
+    {
+      "id": "assignment_single_quoted",
+      "type": "assignment",
+      "pattern": "(?<pre>(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]*?(?:password|passwd|pwd|passphrase|secret|secret[_-]?key|token|api[_-]?key|access[_-]?key|auth[_-]?key|private[_-]?key|client[_-]?secret|credentials?)(?:\\\\?[\\\"'])?\\s*[:=]\\s*\\\\?')(?<secret>(?!\\[REDACTED:)(?:[^'\\\\\\n]|\\\\(?!')[^\\n])+)",
+      "flags": "gi"
+    },
+    {
+      "id": "assignment_unquoted",
+      "type": "assignment",
+      "description": "password=\u2026, TOKEN: \u2026 (the value ends at whitespace, a quote, & , ; } < > or a backslash)",
+      "pattern": "(?<pre>(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]*?(?:password|passwd|pwd|passphrase|secret|secret[_-]?key|token|api[_-]?key|access[_-]?key|auth[_-]?key|private[_-]?key|client[_-]?secret|credentials?)(?:\\\\?[\\\"'])?\\s*[:=]\\s*)(?<secret>(?!\\[REDACTED:|\\\\?[\\\"'])[^\\s\\\"'&,;}<>\\\\]+)",
+      "flags": "gi"
+    }
+  ],
+  "deviceLabel": {
+    "$comment": "Order: remove control and bidirectional control characters, redact, truncate to maxCodePoints.",
+    "removePattern": "[\\p{Cc}\\u061C\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]",
+    "removeFlags": "gu",
+    "maxCodePoints": 64
+  }
+}

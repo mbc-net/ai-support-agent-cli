@@ -1,0 +1,464 @@
+{
+  "$comment": "Shared test data for the AI work-log secret redaction (CLI and server). All values are fictitious. 'field' says which value the input is: text (also a transcript line), gitRemote (normalized, then redacted; null = rejected), gitBranch, cwdLabel, deviceLabel.",
+  "version": 1,
+  "cases": [
+    {
+      "name": "aws access key id",
+      "field": "text",
+      "input": "key AKIAIOSFODNN7EXAMPLE here",
+      "expected": "key [REDACTED:aws_access_key] here"
+    },
+    {
+      "name": "aws secret access key (env)",
+      "field": "text",
+      "input": "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      "expected": "AWS_SECRET_ACCESS_KEY=[REDACTED:aws_secret_key]"
+    },
+    {
+      "name": "aws secret access key (json)",
+      "field": "text",
+      "input": "{\"SecretAccessKey\": \"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\"}",
+      "expected": "{\"SecretAccessKey\": \"[REDACTED:aws_secret_key]\"}"
+    },
+    {
+      "name": "github classic token",
+      "field": "text",
+      "input": "token ghp_EXAMPLEexampleEXAMPLEexample00000000.",
+      "expected": "token [REDACTED:github_token]."
+    },
+    {
+      "name": "github fine-grained token",
+      "field": "text",
+      "input": "use github_pat_EXAMPLE00000000000000000_notarealtoken now",
+      "expected": "use [REDACTED:github_token] now"
+    },
+    {
+      "name": "short GitLab-like label is not a token",
+      "field": "text",
+      "input": "GL glpat-example end",
+      "expected": "GL glpat-example end"
+    },
+    {
+      "name": "slack token",
+      "field": "text",
+      "input": "slack xoxb-EXAMPLE-not-a-real-token end",
+      "expected": "slack [REDACTED:slack_token] end"
+    },
+    {
+      "name": "slack webhook",
+      "field": "text",
+      "input": "post to https://hooks.slack.com/services/TEXAMPLE0/BEXAMPLE0/not-a-real-webhook-path done",
+      "expected": "post to [REDACTED:slack_webhook] done"
+    },
+    {
+      "name": "anthropic api key",
+      "field": "text",
+      "input": "key: sk-ant-EXAMPLE-not-a-real-key-0000",
+      "expected": "key: [REDACTED:api_key]"
+    },
+    {
+      "name": "jwt",
+      "field": "text",
+      "input": "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJleGFtcGxlIn0.ZXhhbXBsZS1zaWduYXR1cmU end",
+      "expected": "jwt [REDACTED:jwt] end"
+    },
+    {
+      "name": "authorization header",
+      "field": "text",
+      "input": "Authorization: Bearer EXAMPLEtoken0123456789",
+      "expected": "Authorization: Bearer [REDACTED:authorization]"
+    },
+    {
+      "name": "authorization basic",
+      "field": "text",
+      "input": "authorization: Basic ZXhhbXBsZTpleGFtcGxl",
+      "expected": "authorization: Basic [REDACTED:authorization]"
+    },
+    {
+      "name": "bearer token",
+      "field": "text",
+      "input": "curl -H 'X: Bearer EXAMPLEtoken0123456789'",
+      "expected": "curl -H 'X: Bearer [REDACTED:bearer_token]'"
+    },
+    {
+      "name": "bearer in prose is kept",
+      "field": "text",
+      "input": "Bearer authentication is described here.",
+      "expected": "Bearer authentication is described here."
+    },
+    {
+      "name": "url credentials",
+      "field": "text",
+      "input": "clone https://user:EXAMPLEpassword@git.example.com/example-org/example-app.git",
+      "expected": "clone https://[REDACTED:url_credentials]@git.example.com/example-org/example-app.git"
+    },
+    {
+      "name": "token as url user",
+      "field": "text",
+      "input": "https://ghp_EXAMPLEexampleEXAMPLEexample00000000@git.example.com/x.git",
+      "expected": "https://[REDACTED:url_credentials]@git.example.com/x.git"
+    },
+    {
+      "name": "connection string",
+      "field": "text",
+      "input": "postgres://app:EXAMPLEpassword@db.example.com:5432/app",
+      "expected": "postgres://[REDACTED:url_credentials]@db.example.com:5432/app"
+    },
+    {
+      "name": "ssh user is kept",
+      "field": "text",
+      "input": "ssh://git@git.example.com/example-org/example-app.git",
+      "expected": "ssh://git@git.example.com/example-org/example-app.git"
+    },
+    {
+      "name": "password assignment",
+      "field": "text",
+      "input": "password=EXAMPLEpassword123 next",
+      "expected": "password=[REDACTED:assignment] next"
+    },
+    {
+      "name": "env token assignment",
+      "field": "text",
+      "input": "export GITHUB_TOKEN=EXAMPLEvalue0000",
+      "expected": "export GITHUB_TOKEN=[REDACTED:assignment]"
+    },
+    {
+      "name": "json password",
+      "field": "text",
+      "input": "{\"password\": \"EXAMPLE pass word\", \"user\": \"example\"}",
+      "expected": "{\"password\": \"[REDACTED:assignment]\", \"user\": \"example\"}"
+    },
+    {
+      "name": "escaped json password",
+      "field": "text",
+      "input": "{\\\"db_password\\\": \\\"EXAMPLEpass\\\"}",
+      "expected": "{\\\"db_password\\\": \\\"[REDACTED:assignment]\\\"}"
+    },
+    {
+      "name": "single quoted secret",
+      "field": "text",
+      "input": "client_secret = 'EXAMPLE secret'",
+      "expected": "client_secret = '[REDACTED:assignment]'"
+    },
+    {
+      "name": "yaml api key",
+      "field": "text",
+      "input": "api_key: EXAMPLEapikey000",
+      "expected": "api_key: [REDACTED:assignment]"
+    },
+    {
+      "name": "query token",
+      "field": "text",
+      "input": "https://api.example.com/x?token=EXAMPLE000&page=2",
+      "expected": "https://api.example.com/x?token=[REDACTED:assignment]&page=2"
+    },
+    {
+      "name": "connection string password",
+      "field": "text",
+      "input": "Server=db.example.com;Password=EXAMPLEpass;Database=app",
+      "expected": "Server=db.example.com;Password=[REDACTED:assignment];Database=app"
+    },
+    {
+      "name": "not redacted twice",
+      "field": "text",
+      "input": "GITHUB_TOKEN=ghp_EXAMPLEexampleEXAMPLEexample00000000",
+      "expected": "GITHUB_TOKEN=[REDACTED:github_token]"
+    },
+    {
+      "name": "private key block",
+      "field": "text",
+      "input": "key:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEXAMPLEKEYDATAnotarealkey0000000000000000\nEXAMPLEKEYDATAnotarealkey0000000000000000==\n-----END RSA PRIVATE KEY-----\ndone",
+      "expected": "key:\n[REDACTED:private_key]\ndone"
+    },
+    {
+      "name": "private key in a json string",
+      "field": "text",
+      "input": "{\"text\":\"-----BEGIN RSA PRIVATE KEY-----\\nMIIEXAMPLEKEYDATAnotarealkey0000000000000000\\nEXAMPLEKEYDATAnotarealkey0000000000000000==\\n-----END RSA PRIVATE KEY-----\"}",
+      "expected": "{\"text\":\"[REDACTED:private_key]\"}"
+    },
+    {
+      "name": "cut-off private key",
+      "field": "text",
+      "input": "-----BEGIN PRIVATE KEY-----\nMIIEXAMPLEKEYDATAnotarealkey0000000000000000",
+      "expected": "[REDACTED:private_key]"
+    },
+    {
+      "name": "40-hex commit is kept",
+      "field": "text",
+      "input": "commit 0123456789abcdef0123456789abcdef01234567",
+      "expected": "commit 0123456789abcdef0123456789abcdef01234567"
+    },
+    {
+      "name": "64-hex commit is kept",
+      "field": "text",
+      "input": "commit 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected": "commit 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    {
+      "name": "uuid is kept",
+      "field": "text",
+      "input": "session 123e4567-e89b-12d3-a456-426614174000",
+      "expected": "session 123e4567-e89b-12d3-a456-426614174000"
+    },
+    {
+      "name": "plain text is kept",
+      "field": "text",
+      "input": "Max tokens 4096; the password policy requires 12 characters.",
+      "expected": "Max tokens 4096; the password policy requires 12 characters."
+    },
+    {
+      "name": "passwordless is kept",
+      "field": "text",
+      "input": "passwordless=true",
+      "expected": "passwordless=true"
+    },
+    {
+      "name": "japanese text is kept",
+      "field": "text",
+      "input": "\u30d1\u30b9\u30ef\u30fc\u30c9\u306e\u518d\u8a2d\u5b9a\u3092\u4f9d\u983c\u3057\u305f",
+      "expected": "\u30d1\u30b9\u30ef\u30fc\u30c9\u306e\u518d\u8a2d\u5b9a\u3092\u4f9d\u983c\u3057\u305f"
+    },
+    {
+      "name": "credentials, query and fragment removed",
+      "field": "gitRemote",
+      "input": "https://user:EXAMPLEtoken@git.example.com/example-org/example-app.git?ref=main#readme",
+      "expected": "https://git.example.com/example-org/example-app.git"
+    },
+    {
+      "name": "token as user removed",
+      "field": "gitRemote",
+      "input": "https://ghp_EXAMPLEexampleEXAMPLEexample00000000@git.example.com/example-org/example-app.git",
+      "expected": "https://git.example.com/example-org/example-app.git"
+    },
+    {
+      "name": "scp form keeps git user",
+      "field": "gitRemote",
+      "input": "git@git.example.com:example-org/example-app.git",
+      "expected": "git@git.example.com:example-org/example-app.git"
+    },
+    {
+      "name": "scp form drops user with password",
+      "field": "gitRemote",
+      "input": "user:EXAMPLEpassword@git.example.com:example-org/example-app.git",
+      "expected": "git.example.com:example-org/example-app.git"
+    },
+    {
+      "name": "ssh url: user removed, host lower-cased, port kept",
+      "field": "gitRemote",
+      "input": "ssh://git@Git.Example.COM:2222/example-org/example-app.git",
+      "expected": "ssh://git.example.com:2222/example-org/example-app.git"
+    },
+    {
+      "name": "scheme and host lower-cased, path kept",
+      "field": "gitRemote",
+      "input": "HTTPS://Git.Example.com/Example-Org/App.git",
+      "expected": "https://git.example.com/Example-Org/App.git"
+    },
+    {
+      "name": "query token removed",
+      "field": "gitRemote",
+      "input": "https://git.example.com/example-org/example-app.git?private_token=EXAMPLE",
+      "expected": "https://git.example.com/example-org/example-app.git"
+    },
+    {
+      "name": "ipv6 host",
+      "field": "gitRemote",
+      "input": "ssh://git@[2001:DB8::1]:22/example-org/example-app.git",
+      "expected": "ssh://[2001:db8::1]:22/example-org/example-app.git"
+    },
+    {
+      "name": "local path",
+      "field": "gitRemote",
+      "input": "/srv/git/example-app.git",
+      "expected": "/srv/git/example-app.git"
+    },
+    {
+      "name": "secret in path redacted",
+      "field": "gitRemote",
+      "input": "https://git.example.com/example-org/password=example-redaction-value.git",
+      "expected": "https://git.example.com/example-org/password=[REDACTED:assignment]"
+    },
+    {
+      "name": "surrounding spaces trimmed",
+      "field": "gitRemote",
+      "input": "  https://git.example.com/example-org/example-app.git\n",
+      "expected": "https://git.example.com/example-org/example-app.git"
+    },
+    {
+      "name": "whitespace inside is rejected",
+      "field": "gitRemote",
+      "input": "https://git.example.com/example org/app.git",
+      "expected": null
+    },
+    {
+      "name": "empty is rejected",
+      "field": "gitRemote",
+      "input": "",
+      "expected": null
+    },
+    {
+      "name": "branch with token",
+      "field": "gitBranch",
+      "input": "fix/ghp_EXAMPLEexampleEXAMPLEexample00000000",
+      "expected": "fix/[REDACTED:github_token]"
+    },
+    {
+      "name": "branch kept",
+      "field": "gitBranch",
+      "input": "feature/example-123",
+      "expected": "feature/example-123"
+    },
+    {
+      "name": "cwd label kept",
+      "field": "cwdLabel",
+      "input": "example-app",
+      "expected": "example-app"
+    },
+    {
+      "name": "cwd label with key",
+      "field": "cwdLabel",
+      "input": "AKIAIOSFODNN7EXAMPLE",
+      "expected": "[REDACTED:aws_access_key]"
+    },
+    {
+      "name": "plain host name",
+      "field": "deviceLabel",
+      "input": "example-host",
+      "expected": "example-host"
+    },
+    {
+      "name": "control character cannot split a secret",
+      "field": "deviceLabel",
+      "input": "AKIAIOSFOD\u0000NN7EXAMPLE",
+      "expected": "[REDACTED:aws_access_key]"
+    },
+    {
+      "name": "bidirectional controls removed",
+      "field": "deviceLabel",
+      "input": "\u202eexample\u2066-host\u2069",
+      "expected": "example-host"
+    },
+    {
+      "name": "C1 control and DEL removed",
+      "field": "deviceLabel",
+      "input": "exa\u0085mple\u007f-host",
+      "expected": "example-host"
+    },
+    {
+      "name": "truncated to 64 code points",
+      "field": "deviceLabel",
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "redacted before truncation",
+      "field": "deviceLabel",
+      "input": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee AKIAIOSFODNN7EXAMPLE",
+      "expected": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee [REDACTED:aws"
+    },
+    {
+      "name": "code points, not UTF-16 units",
+      "field": "deviceLabel",
+      "input": "\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00",
+      "expected": "\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00"
+    }
+  ],
+  "lineCases": [
+    {
+      "name": "private key block across lines",
+      "input": [
+        "before",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "MIIEXAMPLEKEYDATAnotarealkey0000000000000000",
+        "EXAMPLEKEYDATAnotarealkey0000000000000000==",
+        "-----END OPENSSH PRIVATE KEY----- after",
+        "next AKIAIOSFODNN7EXAMPLE"
+      ],
+      "expected": [
+        "before",
+        "[REDACTED:private_key]",
+        "[REDACTED:private_key]",
+        "[REDACTED:private_key]",
+        "[REDACTED:private_key] after",
+        "next [REDACTED:aws_access_key]"
+      ]
+    },
+    {
+      "name": "text before the block on the BEGIN line",
+      "input": [
+        "key: -----BEGIN PRIVATE KEY-----",
+        "MIIEXAMPLEKEYDATAnotarealkey0000000000000000",
+        "-----END PRIVATE KEY-----"
+      ],
+      "expected": [
+        "key: [REDACTED:private_key]",
+        "[REDACTED:private_key]",
+        "[REDACTED:private_key]"
+      ]
+    },
+    {
+      "name": "cut-off block does not swallow the rest",
+      "input": [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIIEXAMPLEKEYDATAnotarealkey0000000000000000",
+        "{\"type\":\"message\",\"text\":\"hello\"}"
+      ],
+      "expected": [
+        "[REDACTED:private_key]",
+        "[REDACTED:private_key]",
+        "{\"type\":\"message\",\"text\":\"hello\"}"
+      ]
+    },
+    {
+      "name": "jsonl line with an escaped block",
+      "input": [
+        "{\"text\":\"-----BEGIN RSA PRIVATE KEY-----\\nMIIEXAMPLEKEYDATAnotarealkey0000000000000000\\nEXAMPLEKEYDATAnotarealkey0000000000000000==\\n-----END RSA PRIVATE KEY-----\"}",
+        "{\"commit\":\"0123456789abcdef0123456789abcdef01234567\"}"
+      ],
+      "expected": [
+        "{\"text\":\"[REDACTED:private_key]\"}",
+        "{\"commit\":\"0123456789abcdef0123456789abcdef01234567\"}"
+      ]
+    }
+  ],
+  "eventCases": [
+    {
+      "name": "gitCommit and deviceId are not redacted",
+      "input": {
+        "text": "done AKIAIOSFODNN7EXAMPLE",
+        "gitCommit": "0123456789abcdef0123456789abcdef01234567",
+        "deviceId": "123e4567-e89b-12d3-a456-426614174000",
+        "gitRemote": "https://user:EXAMPLEtoken@git.example.com/example-org/example-app.git",
+        "deviceLabel": "example\u0000-host"
+      },
+      "expected": {
+        "text": "done [REDACTED:aws_access_key]",
+        "gitCommit": "0123456789abcdef0123456789abcdef01234567",
+        "deviceId": "123e4567-e89b-12d3-a456-426614174000",
+        "gitRemote": "https://git.example.com/example-org/example-app.git",
+        "deviceLabel": "example-host"
+      }
+    },
+    {
+      "name": "64-hex gitCommit is kept",
+      "input": {
+        "text": "ok",
+        "gitCommit": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      },
+      "expected": {
+        "text": "ok",
+        "gitCommit": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      }
+    },
+    {
+      "name": "invalid gitRemote is dropped",
+      "input": {
+        "text": "ok",
+        "gitRemote": "not a remote"
+      },
+      "expected": {
+        "text": "ok"
+      }
+    }
+  ]
+}
