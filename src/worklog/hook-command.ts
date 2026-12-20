@@ -10,6 +10,7 @@ import { getWorklogDevice } from './device'
 import { normalizeGitRemote } from './git-remote'
 import { parseWorklogHookInput, WorklogHookInput } from './hook-input'
 import { redactEventFields } from './redaction'
+import { isValidSessionId } from './session-targets'
 import { uuidv7 } from './uuidv7'
 import {
   appendJsonLine, hookErrorsPath, isPlainObject, readSmallJsonFile,
@@ -17,12 +18,13 @@ import {
 } from './worklog-files'
 
 const execFileAsync = promisify(execFile)
+const CODEX_START_WINDOW_MS = 30_000
 const excludedVariables = [
   'AI_SUPPORT_WORKLOG_DISABLED', 'AI_SUPPORT_CONVERSATION_ID', 'AI_SUPPORT_TENANT_CODE',
   'AI_SUPPORT_TASK_ID', 'AI_SUPPORT_E2E_EXECUTION_ID',
 ]
 
-async function git(cwd: string, ...args: string[]): Promise<string | undefined> {
+export async function readWorklogGit(cwd: string, ...args: string[]): Promise<string | undefined> {
   try {
     const { stdout } = await execFileAsync(
       'git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', ...args],
@@ -54,13 +56,48 @@ function firstClaudePrompt(hook: WorklogHookInput): boolean {
   }
 }
 
+function codexStartPath(configDir: string, sessionId: string): string {
+  return path.join(sessionsDir(configDir), `codex-${sessionId}.start.json`)
+}
+
+function recordCodexStart(configDir: string, input: Record<string, unknown>): void {
+  const { session_id: sessionId, source, transcript_path: transcriptPath } = input
+  if (!isValidSessionId(sessionId)) return
+  const marker = codexStartPath(configDir, sessionId)
+  if (source === 'resume' || source === 'fork') {
+    writeWorklogJson(marker, { fresh: false })
+  } else if (source === 'startup' && typeof transcriptPath === 'string' &&
+      !transcriptPath.includes('\0') && path.isAbsolute(transcriptPath)) {
+    ensureWorklogDir(path.dirname(marker))
+    try {
+      fs.writeFileSync(marker, JSON.stringify({
+        fresh: true,
+        startedAt: Date.now(),
+        transcriptPath,
+      }), { flag: 'wx', mode: WORKLOG_FILE_MODE })
+    } catch (error) {
+      if (!isPlainObject(error) || error.code !== 'EEXIST') throw error
+    }
+  }
+}
+
+function firstCodexPrompt(configDir: string, hook: WorklogHookInput): boolean {
+  if (hook.kind !== 'prompt') return false
+  const marker = readSmallJsonFile(codexStartPath(configDir, hook.sessionId))
+  if (marker.status !== 'ok' || !isPlainObject(marker.value) || marker.value.fresh !== true) return false
+  const { startedAt, transcriptPath } = marker.value
+  const elapsed = typeof startedAt === 'number' ? Date.now() - startedAt : NaN
+  return elapsed >= 0 && elapsed <= CODEX_START_WINDOW_MS &&
+    typeof transcriptPath === 'string' && path.isAbsolute(transcriptPath) && transcriptPath === hook.transcriptPath
+}
+
 function isResumed(configDir: string, hook: WorklogHookInput): boolean {
   const directory = sessionsDir(configDir)
   const marker = path.join(directory, `${hook.tool}-${hook.sessionId}.origin.json`)
   const existing = readSmallJsonFile(marker)
   if (existing.status === 'ok') return !isPlainObject(existing.value) || existing.value.fresh !== true
   if (existing.status !== 'missing') return true
-  const fresh = firstClaudePrompt(hook)
+  const fresh = hook.tool === 'codex' ? firstCodexPrompt(configDir, hook) : firstClaudePrompt(hook)
   ensureWorklogDir(directory)
   try {
     fs.writeFileSync(marker, JSON.stringify({ fresh }), { flag: 'wx', mode: WORKLOG_FILE_MODE })
@@ -78,20 +115,26 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
   try {
     const config = readSmallJsonFile(userConfigPath(configDir))
     if (config.status === 'missing' || excludedVariables.some(name => process.env[name] !== undefined)) return
-    const hook = parseWorklogHookInput(input)
-    if (!hook || config.status !== 'ok' || !isPlainObject(config.value)) return
+    if (config.status !== 'ok' || !isPlainObject(config.value)) return
     const sources = config.value.hookSource
-    if (!isPlainObject(sources) || sources[hook.tool] !== source) return
+    if (!isPlainObject(sources)) return
+    if (isPlainObject(input) && input.hook_event_name === 'SessionStart') {
+      if (sources.codex === source) recordCodexStart(configDir, input)
+      return
+    }
+    const hook = parseWorklogHookInput(input)
+    if (!hook || sources[hook.tool] !== source) return
 
     const [repoRoot, rawRemote, gitBranch, gitCommit] = await Promise.all([
-      git(hook.cwd, 'rev-parse', '--show-toplevel'),
-      git(hook.cwd, 'config', '--get', 'remote.origin.url'),
-      git(hook.cwd, 'symbolic-ref', '--quiet', '--short', 'HEAD'),
-      git(hook.cwd, 'rev-parse', '--verify', 'HEAD'),
+      readWorklogGit(hook.cwd, 'rev-parse', '--show-toplevel'),
+      readWorklogGit(hook.cwd, 'config', '--get', 'remote.origin.url'),
+      readWorklogGit(hook.cwd, 'symbolic-ref', '--quiet', '--short', 'HEAD'),
+      readWorklogGit(hook.cwd, 'rev-parse', '--verify', 'HEAD'),
     ])
     const gitRemote = normalizeGitRemote(rawRemote)
+    const resumedElsewhere = isResumed(configDir, hook)
     const target = resolveDestination({
-      configDir, repoRoot, gitRemote, cwd: hook.cwd, sessionId: hook.sessionId, resumedElsewhere: isResumed(configDir, hook),
+      configDir, repoRoot, gitRemote, cwd: hook.cwd, sessionId: hook.sessionId, resumedElsewhere,
     })
     const eventId = uuidv7()
     const event = redactEventFields({
@@ -101,7 +144,10 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
       cwdLabel: path.basename(hook.cwd), gitRemote, gitBranch,
       gitCommit: gitCommit && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(gitCommit) ? gitCommit : undefined,
       ...getWorklogDevice(configDir),
-      ...(target.status === 'resolved' ? { destination: target.destination } : { pendingReason: target.pendingReason }),
+      ...(target.status === 'resolved' ? { destination: target.destination } : {
+        pendingReason: target.pendingReason,
+        routingContext: { cwd: hook.cwd, repoRoot, gitRemote, resumedElsewhere },
+      }),
     })
     const text = new TextDecoder().decode(Buffer.from(event.text).subarray(0, 32 * 1024), { stream: true })
     writeWorklogJson(path.join(spoolIncomingDir(configDir), `${eventId}.json`), { ...event, text })

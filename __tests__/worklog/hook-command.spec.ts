@@ -23,7 +23,7 @@ describe('worklog hook recording', () => {
   }
 
   function configure() {
-    writeWorklogJson(userConfigPath(configDir), { version: 1, rules: [], hookSource: { claude_code: 'mbc' } })
+    writeWorklogJson(userConfigPath(configDir), { version: 1, rules: [], hookSource: { claude_code: 'mbc', codex: 'mbc' } })
   }
 
   function readEvent() {
@@ -68,5 +68,78 @@ describe('worklog hook recording', () => {
     setSessionTarget(sessionId, { visibility: 'internal' }, { configDir })
     await runWorklogHook('mbc', { ...prompt(), hook_event_name: 'Stop' }, configDir)
     expect(readEvent()).toMatchObject({ kind: 'final', state: 'done', text: '', textMissing: true, destination: { visibility: 'internal' } })
+  })
+
+  it('uses the internal default after a fresh Codex session-start hook', async () => {
+    configure()
+    const transcriptPath = path.join(configDir, 'startup.jsonl')
+    await runWorklogHook('mbc', {
+      session_id: sessionId, cwd: configDir, hook_event_name: 'SessionStart', source: 'startup', transcript_path: transcriptPath,
+    }, configDir)
+    expect(fs.existsSync(spoolIncomingDir(configDir))).toBe(false)
+    await runWorklogHook('mbc', { ...prompt(), turn_id: 'turn-1', transcript_path: transcriptPath }, configDir)
+    expect(readEvent()).toMatchObject({ tool: 'codex', destination: { visibility: 'internal' } })
+  })
+
+  it.each(['resume', 'fork'])('keeps an unknown Codex %s pending even after a later startup hook', async (source) => {
+    configure()
+    const transcriptPath = path.join(configDir, 'startup.jsonl')
+    const envelope = { session_id: sessionId, cwd: configDir, hook_event_name: 'SessionStart', transcript_path: transcriptPath }
+    await runWorklogHook('mbc', { ...envelope, source }, configDir)
+    await runWorklogHook('mbc', { ...envelope, source: 'startup' }, configDir)
+    await runWorklogHook('mbc', { ...prompt(), turn_id: 'turn-1', transcript_path: transcriptPath }, configDir)
+    expect(readEvent()).toMatchObject({ tool: 'codex', pendingReason: 'resumed_elsewhere' })
+  })
+
+  it('invalidates an unconsumed startup marker when Codex resumes the session', async () => {
+    configure()
+    const transcriptPath = path.join(configDir, 'startup.jsonl')
+    const envelope = { session_id: sessionId, cwd: configDir, hook_event_name: 'SessionStart', transcript_path: transcriptPath }
+    await runWorklogHook('mbc', { ...envelope, source: 'startup' }, configDir)
+    await runWorklogHook('mbc', { ...envelope, source: 'resume' }, configDir)
+    await runWorklogHook('mbc', { ...prompt(), turn_id: 'turn-1', transcript_path: transcriptPath }, configDir)
+    expect(readEvent()).toMatchObject({ pendingReason: 'resumed_elsewhere' })
+  })
+
+  it('keeps the first observed prompt pending when its startup signal has expired', async () => {
+    configure()
+    const startedAt = Date.now()
+    const transcriptPath = path.join(configDir, 'startup.jsonl')
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(startedAt)
+    try {
+      await runWorklogHook('mbc', {
+        session_id: sessionId, cwd: configDir, hook_event_name: 'SessionStart', source: 'startup', transcript_path: transcriptPath,
+      }, configDir)
+      clock.mockReturnValue(startedAt + 30_001)
+      await runWorklogHook('mbc', { ...prompt(), turn_id: 'turn-1', transcript_path: transcriptPath }, configDir)
+      expect(readEvent()).toMatchObject({ pendingReason: 'resumed_elsewhere' })
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it.each(['startup', 'prompt'])('keeps a Codex session pending when its %s lacks a transcript path', async (missingFrom) => {
+    configure()
+    const transcriptPath = path.join(configDir, 'startup.jsonl')
+    await runWorklogHook('mbc', {
+      session_id: sessionId, cwd: configDir, hook_event_name: 'SessionStart', source: 'startup',
+      transcript_path: missingFrom === 'startup' ? undefined : transcriptPath,
+    }, configDir)
+    await runWorklogHook('mbc', {
+      ...prompt(), turn_id: 'turn-1', transcript_path: missingFrom === 'prompt' ? undefined : transcriptPath,
+    }, configDir)
+    expect(readEvent()).toMatchObject({ pendingReason: 'resumed_elsewhere' })
+  })
+
+  it('holds a prompt with a different transcript from its startup signal', async () => {
+    configure()
+    await runWorklogHook('mbc', {
+      session_id: sessionId, cwd: configDir, hook_event_name: 'SessionStart', source: 'startup',
+      transcript_path: path.join(configDir, 'startup.jsonl'),
+    }, configDir)
+    await runWorklogHook('mbc', {
+      ...prompt(), turn_id: 'turn-1', transcript_path: path.join(configDir, 'resumed.jsonl'),
+    }, configDir)
+    expect(readEvent()).toMatchObject({ pendingReason: 'resumed_elsewhere' })
   })
 })

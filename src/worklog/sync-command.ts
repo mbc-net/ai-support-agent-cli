@@ -4,6 +4,8 @@ import * as path from 'node:path'
 import { gzipSync } from 'node:zlib'
 
 import { CredentialStore } from '../vault/credential-store'
+import { PENDING_REASONS, resolveDestination } from './destination'
+import { normalizeGitRemote } from './git-remote'
 import { isValidSessionId, lookupSessionTarget, readSessionTargets } from './session-targets'
 import { acquireWorklogSyncLock } from './sync-lock'
 import { TransientWorklogError, withWorklogRetry } from './sync-retry'
@@ -16,6 +18,10 @@ import {
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const SHA256 = /^[a-f0-9]{64}$/
 const MAX_EVENTS = 100
+const API_EVENT_FIELDS = new Set([
+  'v', 'eventId', 'tool', 'sessionId', 'turnId', 'kind', 'state', 'occurredAt', 'text', 'textMissing',
+  'gitRemote', 'gitBranch', 'cwdLabel', 'gitCommit', 'gitDirty', 'deviceId', 'deviceLabel', 'redactedCount',
+])
 
 type EventRef = { file: string; hash: string }
 type DestinationHeaders = Record<string, string>
@@ -42,20 +48,37 @@ function destinationHeaders(value: unknown): DestinationHeaders | undefined {
   return { 'x-work-log-visibility': 'internal' }
 }
 
+function isAbsolutePath(value: unknown): value is string {
+  return typeof value === 'string' && path.isAbsolute(value) && !value.includes('\0')
+}
+
+function resolvePendingDestination(event: Record<string, unknown>): unknown {
+  const { sessionId, pendingReason, routingContext } = event
+  if (!isValidSessionId(sessionId) || !PENDING_REASONS.some(reason => reason === pendingReason)) return undefined
+  if (pendingReason === 'resumed_elsewhere' || !isPlainObject(routingContext) || routingContext.resumedElsewhere !== false ||
+      !isAbsolutePath(routingContext.cwd)) {
+    const target = lookupSessionTarget(readSessionTargets(), sessionId)
+    return target.status === 'ok' ? target.entry : undefined
+  }
+  const { cwd, repoRoot, gitRemote } = routingContext
+  if (repoRoot !== undefined && !isAbsolutePath(repoRoot)) return undefined
+  if (gitRemote !== undefined && typeof gitRemote !== 'string') return undefined
+  const decision = resolveDestination({
+    sessionId, cwd, repoRoot, gitRemote: normalizeGitRemote(gitRemote), resumedElsewhere: false,
+  })
+  return decision.status === 'resolved' ? decision.destination : undefined
+}
+
 function readEvent(file: string, now: number): QueuedEvent | undefined {
   const result = readSmallJsonFile(path.join(spoolIncomingDir(), file))
   if (result.status !== 'ok' || !isPlainObject(result.value)) return undefined
-  const { destination, pendingReason, ...event } = result.value
+  const event = result.value
   if (event.eventId !== file.slice(0, -5) || !withinWorklogSendAge(event.occurredAt, now)) return undefined
-  let headers = destinationHeaders(destination)
-  if (pendingReason === 'resumed_elsewhere' && isValidSessionId(event.sessionId)) {
-    const target = lookupSessionTarget(readSessionTargets(), event.sessionId)
-    headers = target.status === 'ok' ? destinationHeaders(target.entry) : undefined
-  } else if (pendingReason !== undefined) {
-    return undefined
-  }
+  const headers = destinationHeaders(event.pendingReason === undefined ? event.destination : resolvePendingDestination(event))
   if (!headers) return undefined
-  return { ref: { file, hash: createHash('sha256').update(result.raw).digest('hex') }, record: event, headers }
+  // Only wire-format fields leave the computer, including when a spool record has local routing data.
+  const record = Object.fromEntries(Object.entries(event).filter(([key]) => API_EVENT_FIELDS.has(key)))
+  return { ref: { file, hash: createHash('sha256').update(result.raw).digest('hex') }, record, headers }
 }
 
 function eventFiles(): string[] {

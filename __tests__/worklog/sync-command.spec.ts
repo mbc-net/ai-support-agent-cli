@@ -5,9 +5,11 @@ import { gunzipSync } from 'node:zlib'
 
 import { getConfigDir } from '../../src/config-manager'
 import { CredentialStore } from '../../src/vault/credential-store'
+import { setSessionTarget } from '../../src/worklog/session-targets'
+import { recordTrust, sha256Hex } from '../../src/worklog/trust'
 import { runWorklogSync, worklogApiOrigin } from '../../src/worklog/sync-command'
 import {
-  endpointPath, spoolIncomingDir, syncStatePath, userConfigPath, writeWorklogJson,
+  endpointPath, repoConfigPath, spoolIncomingDir, syncStatePath, userConfigPath, writeWorklogJson,
 } from '../../src/worklog/worklog-files'
 
 jest.mock('../../src/config-manager', () => ({ getConfigDir: jest.fn() }))
@@ -88,6 +90,59 @@ describe('worklog sync', () => {
     await runWorklogSync()
     expect(fetchMock).not.toHaveBeenCalled()
     expect(fs.existsSync(eventPath)).toBe(true)
+  })
+
+  it('reclassifies a pending event after the user corrects its routing rule', async () => {
+    const routingContext = { cwd: dir, repoRoot: dir, resumedElsewhere: false }
+    writeWorklogJson(eventPath, {
+      eventId, sessionId: 'routing-session', occurredAt, text: 'synthetic',
+      pendingReason: 'visibility_tenant', routingContext, transcriptPath: '/private/example.jsonl',
+    })
+    const rule = { match: { path: dir }, visibility: 'tenant' }
+    writeWorklogJson(userConfigPath(), { version: 1, rules: [rule] })
+    await runWorklogSync()
+    expect(fetchMock).not.toHaveBeenCalled()
+    writeWorklogJson(userConfigPath(), { version: 1, rules: [{ ...rule, visibility: 'internal' }] })
+    fetchMock.mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
+    await runWorklogSync()
+    const [, request] = fetchMock.mock.calls[0]
+    expect(JSON.parse(gunzipSync(request?.body as Uint8Array).toString())).toEqual({
+      eventId, sessionId: 'routing-session', occurredAt, text: 'synthetic',
+    })
+  })
+
+  it('requires an explicit target for resumed work even when its pending reason has changed', async () => {
+    const sessionId = 'resumed-session'
+    writeWorklogJson(userConfigPath(), { version: 1, rules: [{ match: { path: dir }, visibility: 'internal' }] })
+    writeWorklogJson(eventPath, {
+      eventId, sessionId, occurredAt, text: 'synthetic', pendingReason: 'invalid_session_target',
+      routingContext: { cwd: dir, resumedElsewhere: true },
+    })
+    await runWorklogSync()
+    expect(fetchMock).not.toHaveBeenCalled()
+    setSessionTarget(sessionId, { visibility: 'internal' }, { configDir: dir })
+    fetchMock.mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
+    await runWorklogSync()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps repository-routed events pending until the exact rule file is trusted', async () => {
+    const repository = fs.realpathSync(dir)
+    const configPath = repoConfigPath(repository)
+    const settings = { version: 1, rules: [{ visibility: 'internal' }] }
+    writeWorklogJson(userConfigPath(), { version: 1, rules: [] })
+    writeWorklogJson(configPath, settings)
+    writeWorklogJson(eventPath, {
+      eventId, sessionId: 'repo-routing-session', occurredAt, text: 'synthetic',
+      pendingReason: 'repository_untrusted', routingContext: { cwd: repository, repoRoot: repository, resumedElsewhere: false },
+    })
+    recordTrust(configPath, sha256Hex(Buffer.from('previous rules')), { configDir: dir })
+    await runWorklogSync()
+    expect(fetchMock).not.toHaveBeenCalled()
+    recordTrust(configPath, sha256Hex(fs.readFileSync(configPath)), { configDir: dir })
+    fetchMock.mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
+    await runWorklogSync()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
   it('backs off across runs and keeps the same record for retry', async () => {

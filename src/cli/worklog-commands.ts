@@ -1,6 +1,7 @@
 import { Command } from 'commander'
+import { createInterface } from 'node:readline/promises'
 
-import { runWorklogHook } from '../worklog/hook-command'
+import { readWorklogGit, runWorklogHook } from '../worklog/hook-command'
 import { runWorklogInstall, runWorklogLogin, runWorklogStatus } from '../worklog/setup-command'
 import { runWorklogSync } from '../worklog/sync-command'
 import { runWorklogTarget, type WorklogTargetOptions } from '../worklog/target-command'
@@ -25,6 +26,17 @@ function reportFailure(action: () => Promise<void> | void): () => Promise<void> 
   }
 }
 
+async function confirmRepository(question: string): Promise<boolean> {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return false
+  const prompt = createInterface({ input: process.stdin, output: process.stdout })
+  try {
+    const answer = await prompt.question(`${question} [y/N] `)
+    return /^(y|yes)$/i.test(answer.trim())
+  } finally {
+    prompt.close()
+  }
+}
+
 export function registerWorklogCommands(program: Command): void {
   const worklog = program.command('worklog').description('Record and sync AI work history')
   worklog.command('hook').requiredOption('--source <name>').action(async ({ source }: { source: string }) => {
@@ -45,12 +57,18 @@ export function registerWorklogCommands(program: Command): void {
     })())
   worklog.command('status').action(reportFailure(runWorklogStatus))
   worklog.command('sync').action(reportFailure(runWorklogSync))
-  worklog.command('target').requiredOption('--session <id>').option('--clear').option('--visibility <visibility>')
+  worklog.command('target').option('--session <id>').option('--clear').option('--visibility <visibility>')
+    .option('--tenant <code>').option('--project <code>').option('--yes')
     .action((options: WorklogTargetOptions) => reportFailure(async () => {
+      const cwd = process.cwd()
+      const [repoRoot, gitRemote] = options.session === undefined ? await Promise.all([
+        readWorklogGit(cwd, 'rev-parse', '--show-toplevel'),
+        readWorklogGit(cwd, 'config', '--get', 'remote.origin.url'),
+      ]) : []
       process.exitCode = await runWorklogTarget(options, {
-        cwd: process.cwd(),
+        cwd, repoRoot, gitRemote,
         out: line => process.stdout.write(`${line}\n`),
-        confirm: async () => false,
+        confirm: confirmRepository,
       })
     })())
 }
