@@ -8,9 +8,8 @@ import { getConfigDir } from '../config-manager'
 import { resolveDestination } from './destination'
 import { getWorklogDevice } from './device'
 import { normalizeGitRemote } from './git-remote'
-import { parseWorklogHookInput, WorklogHookInput } from './hook-input'
+import { isWorklogSessionId, parseWorklogHookInput, WorklogHookInput } from './hook-input'
 import { redactEventFields } from './redaction'
-import { isValidSessionId } from './session-targets'
 import { readCodexFinalReply } from './transcript-file'
 import { markTranscriptEvidenceGap, recordTranscriptEvent } from './transcript-evidence'
 import { uuidv7 } from './uuidv7'
@@ -64,7 +63,7 @@ function codexStartPath(configDir: string, sessionId: string): string {
 
 function recordCodexStart(configDir: string, input: Record<string, unknown>): void {
   const { session_id: sessionId, source, transcript_path: transcriptPath } = input
-  if (!isValidSessionId(sessionId)) return
+  if (!isWorklogSessionId(sessionId)) return
   const marker = codexStartPath(configDir, sessionId)
   if (source === 'resume' || source === 'fork') {
     writeWorklogJson(marker, { fresh: false })

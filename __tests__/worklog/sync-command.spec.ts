@@ -31,7 +31,7 @@ describe('worklog sync', () => {
     writeWorklogJson(userConfigPath(), {})
     writeWorklogJson(endpointPath(), { apiUrl: endpoint })
     occurredAt = new Date().toISOString()
-    writeWorklogJson(eventPath, { eventId, text: 'synthetic', occurredAt, destination: { visibility: 'internal' } })
+    writeWorklogJson(eventPath, { eventId, sessionId: 'synthetic-session', text: 'synthetic', occurredAt, destination: { visibility: 'internal' } })
     jest.spyOn(CredentialStore.prototype, 'loadSecret').mockResolvedValue('synthetic-token')
     fetchMock = jest.spyOn(global, 'fetch').mockRejectedValue(new Error('Unexpected fetch'))
   })
@@ -51,7 +51,7 @@ describe('worklog sync', () => {
       method: 'POST', redirect: 'error',
       headers: { authorization: 'Bearer synthetic-token', 'content-type': 'application/gzip', 'x-work-log-event-count': '1', 'x-work-log-visibility': 'internal' },
     })
-    expect(gunzipSync(init?.body as Uint8Array).toString()).toBe(JSON.stringify({ eventId, text: 'synthetic', occurredAt }) + '\n')
+    expect(gunzipSync(init?.body as Uint8Array).toString()).toBe(JSON.stringify({ eventId, sessionId: 'synthetic-session', text: 'synthetic', occurredAt }) + '\n')
 
     fetchMock.mockResolvedValueOnce(Response.json({ batchId, status: 'accepted', eventCount: 1 }))
     await runWorklogSync()
@@ -62,6 +62,21 @@ describe('worklog sync', () => {
     expect(fs.existsSync(eventPath)).toBe(false)
     expect(fs.existsSync(syncStatePath())).toBe(false)
     expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('quarantines an old spool record with an invalid session ID without poisoning its batch', async () => {
+    const invalidId = '00000000-0000-7000-8000-111111111111'
+    const invalidPath = path.join(spoolIncomingDir(), `${invalidId}.json`)
+    writeWorklogJson(invalidPath, {
+      eventId: invalidId, sessionId: 'a'.repeat(129), text: 'synthetic', occurredAt,
+      destination: { visibility: 'internal' },
+    })
+    fetchMock.mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
+    await runWorklogSync()
+    const [, request] = fetchMock.mock.calls[0]
+    expect(JSON.parse(gunzipSync(request?.body as Uint8Array).toString()).eventId).toBe(eventId)
+    expect(fs.existsSync(invalidPath)).toBe(false)
+    expect(fs.existsSync(path.join(path.dirname(spoolIncomingDir()), 'rejected', `${invalidId}.json`))).toBe(true)
   })
 
   it('retains skipped events without blocking future sync', async () => {
@@ -84,9 +99,9 @@ describe('worklog sync', () => {
   })
 
   it('does not send unresolved and classified events', async () => {
-    writeWorklogJson(eventPath, { eventId, occurredAt, pendingReason: 'resumed_elsewhere' })
+    writeWorklogJson(eventPath, { eventId, sessionId: 'synthetic-session', occurredAt, pendingReason: 'resumed_elsewhere' })
     await runWorklogSync()
-    writeWorklogJson(eventPath, { eventId, occurredAt, destination: { visibility: 'internal', subjectTenantCode: 'tenant-1' } })
+    writeWorklogJson(eventPath, { eventId, sessionId: 'synthetic-session', occurredAt, destination: { visibility: 'internal', subjectTenantCode: 'tenant-1' } })
     await runWorklogSync()
     expect(fetchMock).not.toHaveBeenCalled()
     expect(fs.existsSync(eventPath)).toBe(true)
@@ -173,7 +188,7 @@ describe('worklog sync', () => {
     const start = Date.now()
     const now = jest.spyOn(Date, 'now').mockReturnValue(start)
     writeWorklogJson(eventPath, {
-      eventId, occurredAt: new Date(start - 29 * day - 1).toISOString(), destination: { visibility: 'internal' },
+      eventId, sessionId: 'synthetic-session', occurredAt: new Date(start - 29 * day - 1).toISOString(), destination: { visibility: 'internal' },
     })
     await runWorklogSync()
     expect(fetchMock).not.toHaveBeenCalled()

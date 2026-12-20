@@ -30,6 +30,7 @@ interface TranscriptState {
   attempts: number
   conflicts: number
   unavailable: number
+  needsCompleteRetry?: boolean
   uploadId?: string
   error?: string
 }
@@ -49,6 +50,7 @@ function readState(file: string): TranscriptState | undefined {
     || (state.readyDigest !== undefined && (typeof state.readyDigest !== 'string' || !SHA_256.test(state.readyDigest)))
     || ![state.startedAt, state.lastStartedAt, state.retryAt, state.attempts, state.conflicts, state.unavailable]
       .every(value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
+    || (state.needsCompleteRetry !== undefined && typeof state.needsCompleteRetry !== 'boolean')
     || (state.uploadId !== undefined && (typeof state.uploadId !== 'string' || !UUID_V7.test(state.uploadId)))
     || ((state.stage === 'complete' || state.stage === 'poll') && !state.uploadId)) {
     throw new Error('Invalid worklog transcript state')
@@ -69,7 +71,9 @@ function fail(file: string, state: TranscriptState, error: string): void {
   save(file, { ...state, stage: 'failed', error })
 }
 
-function applyError(file: string, state: TranscriptState, error: unknown): void {
+type Operation = 'poll' | 'issue' | 'upload' | 'complete'
+
+function applyError(file: string, state: TranscriptState, operation: Operation, error: unknown): void {
   if (error instanceof TranscriptTicketError) {
     if (error.reason === 'expired') defer(file, { ...state, stage: 'issue' }, 'ticket_expired')
     else fail(file, state, 'ticket_invalid')
@@ -81,23 +85,23 @@ function applyError(file: string, state: TranscriptState, error: unknown): void 
   }
   const { status, reason } = error
   const code = `http_${status}`
-  if (state.stage === 'complete' && status === 409) {
+  if (operation === 'complete' && status === 409) {
     const conflicts = state.conflicts + 1
     if (conflicts >= 3) fail(file, { ...state, conflicts }, code)
     else defer(file, { ...state, stage: 'issue', conflicts, unavailable: 0 }, code)
     return
   }
-  if (state.stage === 'complete' && status === 503) {
+  if (operation === 'complete' && status === 503) {
     const unavailable = state.unavailable + 1
-    defer(file, { ...state, unavailable: unavailable >= 3 ? 0 : unavailable, stage: unavailable >= 3 ? 'issue' : 'complete' }, code)
+    defer(file, { ...state, needsCompleteRetry: true, unavailable: unavailable >= 3 ? 0 : unavailable, stage: unavailable >= 3 ? 'issue' : 'complete' }, code)
     return
   }
-  if (state.stage === 'complete' && reason === 'not_issued') {
+  if (operation === 'complete' && reason === 'not_issued') {
     defer(file, { ...state, stage: 'poll', conflicts: 0, unavailable: 0 }, reason)
     return
   }
-  if (status === 401 || status === 429 || status >= 500 || (state.stage === 'issue' && status === 409)) {
-    defer(file, { ...state, unavailable: 0 }, code)
+  if (status === 401 || status === 429 || status >= 500 || (operation === 'issue' && status === 409)) {
+    defer(file, operation === 'complete' ? { ...state, needsCompleteRetry: state.needsCompleteRetry ?? state.unavailable > 0, unavailable: 0 } : state, code)
     if (status === 401) throw new Error('Worklog transcript authentication expired')
     return
   }
@@ -109,6 +113,7 @@ async function transition(
   input?: { candidate: WorklogTranscriptCandidate; prepared: PreparedWorklogTranscript },
 ): Promise<void> {
   let current = state
+  let operation: Operation = 'poll'
   try {
     if (current.stage === 'complete' || current.stage === 'poll') {
       const uploadId = current.uploadId!
@@ -122,13 +127,13 @@ async function transition(
           if (result.superseded) {
             save(file, { ...current, stage: 'ready', readyDigest: current.digest, error: undefined })
           } else if (result.retryableReason) {
-            defer(file, { ...current, stage: 'issue', uploadId: undefined, conflicts: 0, unavailable: 0 }, result.retryableReason)
+            defer(file, { ...current, stage: 'issue', uploadId: undefined, needsCompleteRetry: undefined, conflicts: 0, unavailable: 0 }, result.retryableReason)
           } else {
             fail(file, current, `transcript_${result.status}`)
           }
           return
         case 'issued':
-          if (current.stage === 'poll' || (result.completedAt !== null && current.unavailable === 0)) {
+          if (current.stage === 'poll' || (result.completedAt !== null && !(current.needsCompleteRetry ?? current.unavailable > 0))) {
             if (current.stage !== 'poll') save(file, { ...current, stage: 'poll', error: undefined })
             return
           }
@@ -141,22 +146,26 @@ async function transition(
         return
       }
       const { candidate: { tool, sessionId }, prepared } = input
+      operation = 'issue'
       const ticket: TranscriptTicket = await transport.issue({ tool, sessionId, batchIds: prepared.batchIds })
       const sameUpload = current.uploadId === ticket.uploadId
       current = {
         ...current, stage: 'complete', uploadId: ticket.uploadId,
         conflicts: sameUpload ? current.conflicts : 0, unavailable: sameUpload ? current.unavailable : 0,
+        needsCompleteRetry: sameUpload ? current.needsCompleteRetry : undefined,
       }
       // On a crash after the POST to S3, use the same upload ID to confirm or recover the object.
       save(file, current)
+      operation = 'upload'
       await transport.upload(ticket, new Blob([Uint8Array.from(prepared.gzip)], { type: 'application/gzip' }))
     }
     if (current.stage === 'complete' && current.uploadId) {
+      operation = 'complete'
       await transport.complete(current.uploadId)
-      save(file, { ...current, stage: 'poll', error: undefined, unavailable: 0, conflicts: 0, attempts: 0, retryAt: 0 })
+      save(file, { ...current, stage: 'poll', error: undefined, needsCompleteRetry: undefined, unavailable: 0, conflicts: 0, attempts: 0, retryAt: 0 })
     }
   } catch (error) {
-    applyError(file, current, error)
+    applyError(file, current, operation, error)
   }
 }
 

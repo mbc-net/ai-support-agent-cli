@@ -3,6 +3,11 @@ import * as path from 'path'
 import { isValidSessionId } from './session-targets'
 import { isPlainObject } from './worklog-files'
 
+// The worklog API limits session IDs to 128 characters.
+export function isWorklogSessionId(value: unknown): value is string {
+  return isValidSessionId(value) && value.length <= 128
+}
+
 interface HookEnvelope {
   tool: 'claude_code' | 'codex'
   sessionId: string
@@ -19,7 +24,7 @@ export type WorklogHookInput = HookEnvelope & (
 export function parseWorklogHookInput(value: unknown): WorklogHookInput | undefined {
   if (!isPlainObject(value)) return undefined
   const { session_id: sessionId, turn_id: turnId, cwd, transcript_path: transcriptPath } = value
-  if (!isValidSessionId(sessionId)) return undefined
+  if (!isWorklogSessionId(sessionId)) return undefined
   if (typeof cwd !== 'string' || cwd.includes('\0') || !path.isAbsolute(cwd)) return undefined
   if (turnId !== undefined && !isValidSessionId(turnId)) return undefined
 

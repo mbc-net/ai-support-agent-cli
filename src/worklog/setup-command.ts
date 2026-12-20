@@ -10,11 +10,12 @@ import { CredentialStore } from '../vault/credential-store'
 import { getWorklogDevice } from './device'
 import { worklogApiOrigin } from './sync-command'
 import { readWorklogRetry } from './sync-retry'
-import { readWorklogRetention } from './spool-retention'
+import { acquireWorklogSyncLock } from './sync-lock'
+import { readWorklogRetention, WORKLOG_EVENT_FILE } from './spool-retention'
 import { readTranscriptSyncStatus } from './transcript-sync'
 import {
   endpointPath, hookMissingPath, isPlainObject, readSmallJsonFile,
-  schedulePath, spoolBatchesDir, spoolIncomingDir, spoolPendingDir, spoolRejectedDir,
+  schedulePath, spoolIncomingDir, spoolPendingDir, spoolRejectedDir, syncStatePath,
   userConfigPath, writeWorklogJson,
 } from './worklog-files'
 import { validateRuleFile } from './destination-config'
@@ -56,28 +57,81 @@ export function buildWorklogLaunchAgent(runtime: readonly string[], environment:
 `
 }
 
-function registerLaunchAgent(plist: string): void {
-  const folder = path.join(os.homedir(), 'Library', 'LaunchAgents')
-  fs.mkdirSync(folder, { recursive: true })
-  const file = path.join(folder, `${LABEL}.plist`)
-  const domain = `gui/${process.getuid?.()}`
-  const previous = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : undefined
-  if (previous !== undefined && previous !== plist) throw new Error('An existing worklog launch agent uses different settings')
+function launchAgentPath(): string {
+  return path.join(os.homedir(), 'Library', 'LaunchAgents', `${LABEL}.plist`)
+}
+
+function launchAgentDomain(): string {
+  return `gui/${process.getuid?.()}`
+}
+
+function launchAgentLoaded(): boolean {
+  try {
+    execFileSync('/bin/launchctl', ['print', `${launchAgentDomain()}/${LABEL}`], { stdio: 'ignore', timeout: 5000 })
+    return true
+  } catch (error) {
+    // launchctl reports 112 for a missing domain and 113 for a missing service.
+    if ([112, 113].includes((error as { status?: number }).status ?? 0)) return false
+    throw new Error('Unable to determine worklog launch agent status')
+  }
+}
+
+function launchAgentOwner(file: string): string | undefined {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false })
+  if (!stat) return undefined
+  if (!stat.isFile()) throw new Error('Invalid worklog launch agent file')
+  const output = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', file], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000,
+  })
+  const plist: unknown = JSON.parse(output)
+  if (!isPlainObject(plist) || plist.Label !== LABEL || !isPlainObject(plist.EnvironmentVariables)
+      || typeof plist.EnvironmentVariables.AI_SUPPORT_AGENT_CONFIG_DIR !== 'string') {
+    throw new Error('Invalid worklog launch agent configuration')
+  }
+  return plist.EnvironmentVariables.AI_SUPPORT_AGENT_CONFIG_DIR
+}
+
+function currentScheduleStatus(configDir: string): boolean | null {
+  if (process.platform !== 'darwin') return false
+  try {
+    return launchAgentOwner(launchAgentPath()) === configDir && launchAgentLoaded()
+  } catch {
+    // Keep spool diagnostics available when launchd or the plist cannot be inspected.
+    return null
+  }
+}
+
+function withLaunchAgentLock(action: (file: string) => void): void {
+  if (process.platform !== 'darwin') throw new Error('Worklog installation currently requires macOS')
+  const file = launchAgentPath()
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const release = acquireWorklogSyncLock(`${file}.lock`)
+  try {
+    action(file)
+  } finally {
+    release()
+  }
+}
+
+function registerLaunchAgent(file: string, plist: string): void {
+  const previous = launchAgentOwner(file)
+  if (previous !== undefined && fs.readFileSync(file, 'utf8') !== plist) {
+    throw new Error('An existing worklog launch agent uses different settings. Run worklog uninstall with its current configuration first')
+  }
+  if (launchAgentLoaded()) {
+    if (previous === undefined) throw new Error('A worklog launch agent is loaded without its configuration file')
+    return
+  }
   if (previous === undefined) atomicWriteFile(file, plist)
   try {
-    execFileSync('/bin/launchctl', ['print', `${domain}/${LABEL}`], { stdio: 'ignore', timeout: 5000 })
+    execFileSync('/bin/launchctl', ['bootstrap', launchAgentDomain(), file], { stdio: 'ignore', timeout: 10000 })
   } catch {
-    try {
-      execFileSync('/bin/launchctl', ['bootstrap', domain, file], { stdio: 'ignore', timeout: 10000 })
-    } catch {
-      if (previous === undefined) fs.rmSync(file, { force: true })
-      throw new Error('Unable to register worklog sync in the current macOS GUI login session')
-    }
+    if (previous === undefined && !launchAgentLoaded()) fs.rmSync(file, { force: true })
+    throw new Error('Unable to register worklog sync in the current macOS GUI login session')
   }
 }
 
 export function runWorklogInstall(source: string): void {
-  if (process.platform !== 'darwin') throw new Error('Worklog installation currently requires macOS')
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(source)) throw new Error('Specify a valid worklog hook source')
   const configDir = getConfigDir()
   const endpoint = readSmallJsonFile(endpointPath(configDir))
@@ -85,25 +139,53 @@ export function runWorklogInstall(source: string): void {
     throw new Error('Run worklog login before installing periodic sync')
   }
   worklogApiOrigin(endpoint.value.apiUrl)
-  const configPath = userConfigPath(configDir)
-  const existing = readSmallJsonFile(configPath)
-  const settings = existing.status === 'missing' ? { version: 1, rules: [] } : existing.status === 'ok' ? existing.value : undefined
-  if (!isPlainObject(settings) || !validateRuleFile(settings, true).ok) throw new Error('Invalid worklog configuration')
-  const environment = {
-    AI_SUPPORT_AGENT_CONFIG_DIR: configDir,
-    CLAUDE_CONFIG_DIR: path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')),
-    CODEX_HOME: path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex')),
-  }
-  const cliPath = fs.realpathSync(process.argv[1])
-  const plist = buildWorklogLaunchAgent([process.execPath, cliPath], environment)
-  registerLaunchAgent(plist)
-  writeWorklogJson(schedulePath(configDir), environment)
-  const sources = isPlainObject(settings.hookSource) ? settings.hookSource : {}
-  writeWorklogJson(configPath, { ...settings, hookSource: { ...sources, claude_code: source, codex: source } })
+  withLaunchAgentLock(file => {
+    const configPath = userConfigPath(configDir)
+    const existing = readSmallJsonFile(configPath)
+    const settings = existing.status === 'missing' ? { version: 1, rules: [] } : existing.status === 'ok' ? existing.value : undefined
+    if (!isPlainObject(settings) || !validateRuleFile(settings, true).ok) throw new Error('Invalid worklog configuration')
+    const environment = {
+      AI_SUPPORT_AGENT_CONFIG_DIR: configDir,
+      CLAUDE_CONFIG_DIR: path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')),
+      CODEX_HOME: path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex')),
+    }
+    const cliPath = fs.realpathSync(process.argv[1])
+    const plist = buildWorklogLaunchAgent([process.execPath, cliPath], environment)
+    registerLaunchAgent(file, plist)
+    writeWorklogJson(schedulePath(configDir), environment)
+    const sources = isPlainObject(settings.hookSource) ? settings.hookSource : {}
+    writeWorklogJson(configPath, { ...settings, hookSource: { ...sources, claude_code: source, codex: source } })
+  })
+}
+
+/** Stop automatic capture and sync while retaining local rules, the spool and credentials. */
+export function runWorklogUninstall(): void {
+  const configDir = getConfigDir()
+  withLaunchAgentLock(file => {
+    const configPath = userConfigPath(configDir)
+    const config = readSmallJsonFile(configPath)
+    if (config.status === 'ok' && isPlainObject(config.value) && Object.hasOwn(config.value, 'hookSource')) {
+      const settings = { ...config.value }
+      delete settings.hookSource
+      writeWorklogJson(configPath, settings)
+    }
+
+    const owner = launchAgentOwner(file)
+    if (owner === configDir) {
+      if (launchAgentLoaded()) {
+        execFileSync('/bin/launchctl', ['bootout', `${launchAgentDomain()}/${LABEL}`], { stdio: 'ignore', timeout: 10000 })
+        if (launchAgentLoaded()) throw new Error('Worklog launch agent is still loaded')
+      }
+      fs.rmSync(file, { force: true })
+    } else if (owner === undefined && launchAgentLoaded()) {
+      throw new Error('Unable to identify the configuration of the loaded worklog launch agent')
+    }
+    fs.rmSync(schedulePath(configDir), { force: true })
+  })
 }
 
 function countJsonFiles(dir: string): number {
-  return fs.existsSync(dir) ? fs.readdirSync(dir).filter(name => name.endsWith('.json')).length : 0
+  return fs.existsSync(dir) ? fs.readdirSync(dir).filter(name => WORKLOG_EVENT_FILE.test(name)).length : 0
 }
 
 export function runWorklogStatus(): void {
@@ -115,21 +197,25 @@ export function runWorklogStatus(): void {
     endpoint.value.apiUrl === retry.origin && retry.retryAt > now && retry.retryAt - now <= 60 * 60 * 1000
   const incoming = spoolIncomingDir(configDir)
   const pending = fs.existsSync(incoming) ? fs.readdirSync(incoming).filter(name => {
-    if (!name.endsWith('.json')) return false
+    if (!WORKLOG_EVENT_FILE.test(name)) return false
     const event = readSmallJsonFile(path.join(incoming, name))
     return event.status === 'ok' && isPlainObject(event.value) && typeof event.value.pendingReason === 'string'
   }).length : 0
+  const receipt = readSmallJsonFile(syncStatePath(configDir))
+  const config = readSmallJsonFile(userConfigPath(configDir))
+  const hookSource = config.status === 'ok' && isPlainObject(config.value) ? config.value.hookSource : undefined
   process.stdout.write(`${JSON.stringify({
-    configured: readSmallJsonFile(userConfigPath(configDir)).status === 'ok',
+    configured: config.status === 'ok',
+    hookEnabled: isPlainObject(hookSource) && ['claude_code', 'codex'].some(tool => typeof hookSource[tool] === 'string'),
     endpointConfigured: endpoint.status === 'ok',
-    scheduleConfigured: readSmallJsonFile(schedulePath(configDir)).status === 'ok',
+    scheduleConfigured: currentScheduleStatus(configDir),
     queued: countJsonFiles(incoming) - pending,
     pending: pending + countJsonFiles(spoolPendingDir(configDir)),
     rejected: countJsonFiles(spoolRejectedDir(configDir)),
     retentionDrops: readWorklogRetention(),
     transcripts: readTranscriptSyncStatus(configDir),
     nextRetryAt: deferred ? new Date(retry.retryAt).toISOString() : null,
-    batches: countJsonFiles(spoolBatchesDir(configDir)),
+    batches: Number(receipt.status === 'ok' && isPlainObject(receipt.value) && typeof receipt.value.batchId === 'string'),
     hookCliMissing: fs.existsSync(hookMissingPath(configDir)),
   }, null, 2)}\n`)
 }

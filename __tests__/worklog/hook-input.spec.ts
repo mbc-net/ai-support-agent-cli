@@ -23,6 +23,12 @@ describe('worklog hook input', () => {
       .toEqual({ tool: 'claude_code', sessionId: 'test-session', cwd: '/tmp/project', kind: 'final' })
   })
 
+  it('limits worklog session IDs to the API limit', () => {
+    const input = { ...envelope, hook_event_name: 'Stop' }
+    expect(parseWorklogHookInput({ ...input, session_id: 'a'.repeat(128) })).toBeDefined()
+    expect(parseWorklogHookInput({ ...input, session_id: 'a'.repeat(129) })).toBeUndefined()
+  })
+
   it('rejects unsupported and malformed events', () => {
     expect(parseWorklogHookInput({ ...envelope, hook_event_name: 'PreToolUse' })).toBeUndefined()
     expect(parseWorklogHookInput({ ...envelope, hook_event_name: 'UserPromptSubmit' })).toBeUndefined()

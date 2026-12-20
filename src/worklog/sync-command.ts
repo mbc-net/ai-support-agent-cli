@@ -5,6 +5,7 @@ import { gzipSync } from 'node:zlib'
 
 import { CredentialStore } from '../vault/credential-store'
 import { PENDING_REASONS, resolveDestination } from './destination'
+import { isWorklogSessionId } from './hook-input'
 import { normalizeGitRemote } from './git-remote'
 import { isValidSessionId, lookupSessionTarget, readSessionTargets } from './session-targets'
 import { acquireWorklogSyncLock } from './sync-lock'
@@ -77,6 +78,10 @@ function readEvent(file: string, now: number): QueuedEvent | undefined {
   if (result.status !== 'ok' || !isPlainObject(result.value)) return undefined
   const event = result.value
   if (event.eventId !== file.slice(0, -5) || !withinWorklogSendAge(event.occurredAt, now)) return undefined
+  if (!isWorklogSessionId(event.sessionId)) {
+    finishEvents([{ file, hash: createHash('sha256').update(result.raw).digest('hex') }], true)
+    return undefined
+  }
   const headers = destinationHeaders(event.pendingReason === undefined ? event.destination : resolvePendingDestination(event))
   if (!headers) return undefined
   // Only wire-format fields leave the computer, including when a spool record has local routing data.

@@ -2,7 +2,7 @@ import { Command } from 'commander'
 import { createInterface } from 'node:readline/promises'
 
 import { readWorklogGit, runWorklogHook } from '../worklog/hook-command'
-import { runWorklogInstall, runWorklogLogin, runWorklogStatus } from '../worklog/setup-command'
+import { runWorklogInstall, runWorklogLogin, runWorklogStatus, runWorklogUninstall } from '../worklog/setup-command'
 import { runWorklogSync } from '../worklog/sync-command'
 import { runWorklogTarget, type WorklogTargetOptions } from '../worklog/target-command'
 
@@ -55,6 +55,7 @@ export function registerWorklogCommands(program: Command): void {
       if (options.plugin) throw new Error('Use --no-plugin with an installed worklog hook')
       runWorklogInstall(options.source)
     })())
+  worklog.command('uninstall').description('Stop automatic worklog capture and sync').action(reportFailure(runWorklogUninstall))
   worklog.command('status').action(reportFailure(runWorklogStatus))
   worklog.command('sync').option('--retry-failed', 'Retry failed transcript uploads')
     .action((options: { retryFailed?: boolean }) => reportFailure(() => runWorklogSync(options))())
