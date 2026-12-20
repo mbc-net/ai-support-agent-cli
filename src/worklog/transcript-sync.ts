@@ -110,7 +110,7 @@ function applyError(file: string, state: TranscriptState, operation: Operation, 
 
 async function transition(
   transport: WorklogTranscriptTransport, file: string, state: TranscriptState,
-  input?: { candidate: WorklogTranscriptCandidate; prepared: PreparedWorklogTranscript },
+  pollOnly: boolean, input?: { candidate: WorklogTranscriptCandidate; prepared: PreparedWorklogTranscript },
 ): Promise<void> {
   let current = state
   let operation: Operation = 'poll'
@@ -139,6 +139,7 @@ async function transition(
           }
       }
     }
+    if (pollOnly) return
     if (current.stage === 'issue') {
       if (!input) return
       if (input.prepared.digest !== current.digest) {
@@ -170,7 +171,7 @@ async function transition(
 }
 
 export async function syncWorklogTranscripts(
-  apiOrigin: string, token: string, candidates: WorklogTranscriptCandidate[], configDir?: string, retryFailed = false,
+  apiOrigin: string, token: string, candidates: WorklogTranscriptCandidate[], configDir?: string, options: { retryFailed?: boolean; pollOnly?: boolean } = {},
 ): Promise<void> {
   if (!supportsWorklogTranscriptOrigin(apiOrigin)) return
   const dir = path.join(worklogDir(configDir), 'transcript-state')
@@ -187,9 +188,10 @@ export async function syncWorklogTranscripts(
       // Preserve invalid state for diagnosis without blocking or restarting other uploads.
       continue
     }
+    if (options.pollOnly && state?.stage !== 'poll' && state?.stage !== 'complete') continue
     const candidate = byFile.get(name)
     const now = Date.now()
-    const reopeningFailure = state?.stage === 'failed' && retryFailed
+    const reopeningFailure = state?.stage === 'failed' && options.retryFailed
     if (state && (state.origin !== apiOrigin || (!reopeningFailure && (state.stage === 'failed' || now < state.retryAt)))) continue
     if (state && state.stage !== 'ready' && !reopeningFailure && now - state.startedAt >= MAX_AGE) {
       fail(file, state, 'transcript_attempt_expired')
@@ -207,7 +209,7 @@ export async function syncWorklogTranscripts(
       // Persist intent before network calls. Reissuing unresolved intent uses the same server row.
       save(file, state)
     }
-    if (state) await transition(transport, file, state, candidate && prepared ? { candidate, prepared } : undefined)
+    if (state) await transition(transport, file, state, options.pollOnly === true, candidate && prepared ? { candidate, prepared } : undefined)
   }
 }
 

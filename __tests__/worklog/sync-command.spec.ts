@@ -79,6 +79,32 @@ describe('worklog sync', () => {
     expect(fs.existsSync(path.join(path.dirname(spoolIncomingDir()), 'rejected', `${invalidId}.json`))).toBe(true)
   })
 
+  it('keeps the original profile when a config alias changes during credential lookup', async () => {
+    const first = path.join(dir, 'first')
+    const second = path.join(dir, 'second')
+    const alias = path.join(dir, 'alias')
+    fs.mkdirSync(first)
+    fs.mkdirSync(second)
+    fs.symlinkSync(first, alias, 'dir')
+    const event = { eventId, sessionId: 'synthetic-session', occurredAt, destination: { visibility: 'internal' } }
+    writeWorklogJson(userConfigPath(first), {})
+    writeWorklogJson(endpointPath(first), { apiUrl: endpoint })
+    writeWorklogJson(path.join(spoolIncomingDir(first), `${eventId}.json`), { ...event, text: 'first profile' })
+    writeWorklogJson(path.join(spoolIncomingDir(second), `${eventId}.json`), { ...event, text: 'second profile' })
+    jest.mocked(getConfigDir).mockReturnValue(alias)
+    jest.mocked(CredentialStore.prototype.loadSecret).mockImplementationOnce(async () => {
+      fs.unlinkSync(alias)
+      fs.symlinkSync(second, alias, 'dir')
+      return 'synthetic-token'
+    })
+    fetchMock.mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
+    await runWorklogSync()
+    const [, request] = fetchMock.mock.calls[0]
+    expect(JSON.parse(gunzipSync(request?.body as Uint8Array).toString()).text).toBe('first profile')
+    expect(fs.existsSync(syncStatePath(first))).toBe(true)
+    expect(fs.existsSync(syncStatePath(second))).toBe(false)
+  })
+
   it('retains skipped events without blocking future sync', async () => {
     fetchMock.mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
     await runWorklogSync()

@@ -103,6 +103,30 @@ describe('worklog transcript pipeline', () => {
     expect(readTranscriptSyncStatus()).toEqual({ waiting: 0, failed: 0, ready: 1 })
   })
 
+  it('polls an existing transcript while a later event batch is awaiting ingestion', async () => {
+    recordSession(false)
+    fetchMock.mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
+    await runWorklogSync()
+    const nextBatchId = '00000000-0000-7000-8000-444444444444'
+    const nextEventId = '00000000-0000-7000-8000-555555555555'
+    writeWorklogJson(path.join(spoolIncomingDir(), `${nextEventId}.json`), {
+      v: 1, eventId: nextEventId, kind: 'prompt', occurredAt: new Date().toISOString(), destination,
+      tool: 'claude_code', sessionId: 'other-session', text: 'Synthetic event',
+    })
+    fetchMock.mockResolvedValueOnce(Response.json({ batchId, eventCount: 2, status: 'ingested', skippedCount: 0 }))
+      .mockResolvedValueOnce(Response.json({ batchId: nextBatchId }, { status: 202 }))
+      .mockResolvedValueOnce(Response.json(uploadTicket()))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(Response.json({ uploadId, status: 'issued' }, { status: 202 }))
+    await runWorklogSync()
+    const calls = fetchMock.mock.calls.length
+    fetchMock.mockResolvedValueOnce(Response.json({ batchId: nextBatchId, eventCount: 1, status: 'accepted' }))
+      .mockResolvedValueOnce(Response.json({ uploadId, status: 'ready', completedAt: new Date().toISOString() }))
+    await runWorklogSync()
+    expect(fetchMock.mock.calls.slice(calls).map(([, request]) => (request?.method ?? 'GET'))).toEqual(['GET', 'GET'])
+    expect(readTranscriptSyncStatus()).toEqual({ waiting: 0, failed: 0, ready: 1 })
+  })
+
   it('never uploads a transcript containing a rerouted event', async () => {
     recordSession(true)
     fetchMock.mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
@@ -118,13 +142,16 @@ describe('worklog transcript pipeline', () => {
     const receipts = path.join(configDir, 'worklog', 'transcript-evidence', `claude_code-${sessionId}`)
     fs.writeFileSync(path.join(receipts, '00000000-0000-7000-8000-333333333330.receipt.json'), 'invalid', { mode: 0o600 })
     const gap = createHash('sha256').update(JSON.stringify(['claude_code', sessionId])).digest('hex')
-    fs.mkdirSync(path.join(spoolIncomingDir(), `transcript-gap-${gap}.json`))
+    const marker = `transcript-gap-${gap}.json`
+    fs.mkdirSync(path.join(spoolIncomingDir(), `${marker}.tmp`))
+    fs.mkdirSync(path.join(configDir, 'worklog', `${marker}.tmp`))
     fetchMock.mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
       .mockResolvedValueOnce(Response.json({ batchId, eventCount: 2, status: 'ingested', skippedCount: 0 }))
     await runWorklogSync()
     await runWorklogSync()
     expect(fetchMock).toHaveBeenCalledTimes(2)
-    expect(fs.readdirSync(spoolIncomingDir()).every(name => name.startsWith('transcript-gap-'))).toBe(true)
+    expect(fs.readdirSync(spoolIncomingDir())).toEqual([`${marker}.tmp`])
+    expect(fs.statSync(path.join(configDir, 'worklog', marker)).isFile()).toBe(true)
     expect(readTranscriptSyncStatus()).toEqual({ waiting: 0, failed: 0, ready: 0 })
   })
 })

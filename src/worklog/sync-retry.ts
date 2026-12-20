@@ -18,8 +18,8 @@ export class TransientWorklogError extends Error {
   }
 }
 
-export function readWorklogRetry(): RetryState | undefined {
-  const result = readSmallJsonFile(syncRetryPath())
+export function readWorklogRetry(configDir?: string): RetryState | undefined {
+  const result = readSmallJsonFile(syncRetryPath(configDir))
   if (result.status !== 'ok' || !isPlainObject(result.value)) return undefined
   const { origin, attempts, retryAt } = result.value
   if (typeof origin !== 'string' || typeof attempts !== 'number' || !Number.isInteger(attempts) ||
@@ -33,8 +33,8 @@ function retryAfterMs(value: string | null | undefined, now: number): number {
   return Number.isNaN(delay) ? 0 : Math.min(MAX_DELAY_MS, Math.max(0, delay))
 }
 
-export async function withWorklogRetry(origin: string, attempt: () => Promise<void>): Promise<void> {
-  const saved = readWorklogRetry()
+export async function withWorklogRetry(origin: string, attempt: () => Promise<void>, configDir?: string): Promise<void> {
+  const saved = readWorklogRetry(configDir)
   const previous = saved?.origin === origin ? saved : undefined
   const now = Date.now()
   if (previous && previous.retryAt > now && previous.retryAt - now <= MAX_DELAY_MS) return
@@ -46,8 +46,8 @@ export async function withWorklogRetry(origin: string, attempt: () => Promise<vo
     const timestamp = Date.now()
     const backoff = Math.min(MAX_DELAY_MS, MIN_DELAY_MS * 2 ** (attempts - 1))
     const retryAt = timestamp + Math.max(backoff, retryAfterMs(error.retryAfter, timestamp))
-    writeWorklogJson(syncRetryPath(), { origin, attempts, retryAt })
+    writeWorklogJson(syncRetryPath(configDir), { origin, attempts, retryAt })
     throw error
   }
-  if (saved) fs.rmSync(syncRetryPath(), { force: true })
+  if (saved) fs.rmSync(syncRetryPath(configDir), { force: true })
 }

@@ -38,12 +38,12 @@ export function withinWorklogSendAge(value: unknown, now: number): boolean {
   return eventTimestamp(value) >= now - SEND_AGE_MS
 }
 
-function retentionPath(): string {
-  return path.join(worklogDir(), 'spool-retention.json')
+function retentionPath(configDir?: string): string {
+  return path.join(worklogDir(configDir), 'spool-retention.json')
 }
 
-export function readWorklogRetention(): DropCounts {
-  const saved = readSmallJsonFile(retentionPath())
+export function readWorklogRetention(configDir?: string): DropCounts {
+  const saved = readSmallJsonFile(retentionPath(configDir))
   if (saved.status === 'ok' && isPlainObject(saved.value)) {
     const { expired, capacity } = saved.value
     if (typeof expired === 'number' && Number.isSafeInteger(expired) && expired >= 0 &&
@@ -52,8 +52,8 @@ export function readWorklogRetention(): DropCounts {
   return { expired: 0, capacity: 0 }
 }
 
-function activeReceiptFiles(): Set<string> {
-  const receipt = readSmallJsonFile(syncStatePath())
+function activeReceiptFiles(configDir?: string): Set<string> {
+  const receipt = readSmallJsonFile(syncStatePath(configDir))
   if (receipt.status !== 'ok' || !isPlainObject(receipt.value) || !Array.isArray(receipt.value.refs)) return new Set()
   return new Set(receipt.value.refs.flatMap(ref => (
     isPlainObject(ref) && typeof ref.file === 'string' && WORKLOG_EVENT_FILE.test(ref.file) ? [ref.file] : []
@@ -80,14 +80,14 @@ function collectEvents(directory: string, active: Set<string>): StoredEvent[] {
 }
 
 /** Called with the sync lock held. Hook writers only publish new filenames. */
-export function pruneWorklogSpool(now = Date.now(), limit = MAX_QUEUED_EVENTS): void {
-  const incoming = spoolIncomingDir()
-  if (!spoolDirectoryExists(worklogDir()) || !spoolDirectoryExists(path.dirname(incoming))) return
-  const active = activeReceiptFiles()
+export function pruneWorklogSpool(now = Date.now(), limit = MAX_QUEUED_EVENTS, configDir?: string): void {
+  const incoming = spoolIncomingDir(configDir)
+  if (!spoolDirectoryExists(worklogDir(configDir)) || !spoolDirectoryExists(path.dirname(incoming))) return
+  const active = activeReceiptFiles(configDir)
   const events = [
     ...collectEvents(incoming, active),
-    ...collectEvents(spoolPendingDir(), new Set()),
-    ...collectEvents(spoolRejectedDir(), new Set()),
+    ...collectEvents(spoolPendingDir(configDir), new Set()),
+    ...collectEvents(spoolRejectedDir(configDir), new Set()),
   ]
   const expired = events.filter(event => event.timestamp < now - STORAGE_AGE_MS)
   const current = events.filter(event => event.timestamp >= now - STORAGE_AGE_MS)
@@ -97,6 +97,6 @@ export function pruneWorklogSpool(now = Date.now(), limit = MAX_QUEUED_EVENTS): 
     .slice(0, excess)
   if (!expired.length && !capacity.length) return
   for (const event of [...expired, ...capacity]) fs.rmSync(event.file, { force: true })
-  const previous = readWorklogRetention()
-  writeWorklogJson(retentionPath(), { expired: previous.expired + expired.length, capacity: previous.capacity + capacity.length })
+  const previous = readWorklogRetention(configDir)
+  writeWorklogJson(retentionPath(configDir), { expired: previous.expired + expired.length, capacity: previous.capacity + capacity.length })
 }

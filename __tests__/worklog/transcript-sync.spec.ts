@@ -89,6 +89,19 @@ describe('worklog transcript sync', () => {
     expect(complete).toHaveBeenCalledTimes(1)
   })
 
+  it('does not retry completion when syncing only remote status', async () => {
+    complete.mockRejectedValueOnce(new Error('response lost'))
+    await sync()
+    jest.advanceTimersByTime(60_000)
+    await syncWorklogTranscripts(dev, token, [], configDir, { pollOnly: true })
+    expect(poll).toHaveBeenCalledTimes(1)
+    expect(complete).toHaveBeenCalledTimes(1)
+    expect(issue).toHaveBeenCalledTimes(1)
+    expect(upload).toHaveBeenCalledTimes(1)
+    await sync()
+    expect(complete).toHaveBeenCalledTimes(2)
+  })
+
   it('reissues the object on a complete conflict and stops after three conflicts', async () => {
     complete.mockRejectedValue(new TranscriptHttpError(409))
     await sync()
@@ -153,9 +166,9 @@ describe('worklog transcript sync', () => {
     await sync()
     expect(issue).toHaveBeenCalledTimes(1)
 
-    await syncWorklogTranscripts(dev, token, [], configDir, true)
+    await syncWorklogTranscripts(dev, token, [], configDir, { retryFailed: true })
     expect(issue).toHaveBeenCalledTimes(1)
-    await syncWorklogTranscripts(dev, token, candidates(), configDir, true)
+    await syncWorklogTranscripts(dev, token, candidates(), configDir, { retryFailed: true })
     expect(issue).toHaveBeenCalledTimes(2)
     expect(readTranscriptSyncStatus(configDir).waiting).toBe(1)
   })

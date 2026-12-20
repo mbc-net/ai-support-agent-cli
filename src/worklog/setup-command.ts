@@ -6,7 +6,7 @@ import * as path from 'path'
 import { escapeXml } from '../cli/service/escape-xml'
 import { getConfigDir } from '../config-manager'
 import { atomicWriteFile } from '../utils'
-import { CredentialStore } from '../vault/credential-store'
+import { saveWorklogCredential } from './credentials'
 import { getWorklogDevice } from './device'
 import { worklogApiOrigin } from './sync-command'
 import { readWorklogRetry } from './sync-retry'
@@ -15,7 +15,7 @@ import { readWorklogRetention, WORKLOG_EVENT_FILE } from './spool-retention'
 import { readTranscriptSyncStatus } from './transcript-sync'
 import {
   endpointPath, hookMissingPath, isPlainObject, readSmallJsonFile,
-  schedulePath, spoolIncomingDir, spoolPendingDir, spoolRejectedDir, syncStatePath,
+  ensureWorklogDir, schedulePath, spoolIncomingDir, spoolPendingDir, spoolRejectedDir, syncLockPath, syncStatePath,
   userConfigPath, writeWorklogJson,
 } from './worklog-files'
 import { validateRuleFile } from './destination-config'
@@ -24,11 +24,6 @@ const LABEL = 'com.ai-support-agent.worklog.sync'
 
 export async function runWorklogLogin(apiUrlInput: string, deviceLabel?: string): Promise<void> {
   const apiUrl = worklogApiOrigin(apiUrlInput)
-  const configDir = getConfigDir()
-  const existing = readSmallJsonFile(endpointPath(configDir))
-  if (existing.status !== 'missing' && (existing.status !== 'ok' || !isPlainObject(existing.value) || existing.value.apiUrl !== apiUrl)) {
-    throw new Error('Use a separate configuration directory for a different worklog API origin')
-  }
   if (process.stdin.isTTY) throw new Error('Pass the worklog PAT through non-interactive standard input')
   let input = ''
   for await (const chunk of process.stdin.setEncoding('utf8')) {
@@ -37,9 +32,23 @@ export async function runWorklogLogin(apiUrlInput: string, deviceLabel?: string)
   }
   const token = input.trim()
   if (!/^[A-Za-z0-9._~+/=:-]{16,4096}$/.test(token)) throw new Error('Invalid worklog PAT')
-  await new CredentialStore('ai-support-agent-worklog', 'AI Support Agent Worklog').saveSecret(apiUrl, token)
-  getWorklogDevice(configDir, deviceLabel)
-  writeWorklogJson(endpointPath(configDir), { apiUrl })
+  const requestedDir = getConfigDir()
+  ensureWorklogDir(requestedDir)
+  const configDir = fs.realpathSync(requestedDir)
+  const lock = syncLockPath(configDir)
+  ensureWorklogDir(path.dirname(lock))
+  const release = acquireWorklogSyncLock(lock)
+  try {
+    const existing = readSmallJsonFile(endpointPath(configDir))
+    if (existing.status !== 'missing' && (existing.status !== 'ok' || !isPlainObject(existing.value) || existing.value.apiUrl !== apiUrl)) {
+      throw new Error('Use a separate configuration directory for a different worklog API origin')
+    }
+    await saveWorklogCredential(apiUrl, configDir, token)
+    getWorklogDevice(configDir, deviceLabel)
+    writeWorklogJson(endpointPath(configDir), { apiUrl })
+  } finally {
+    release()
+  }
 }
 
 export function buildWorklogLaunchAgent(runtime: readonly string[], environment: Record<string, string>): string {
@@ -91,10 +100,28 @@ function launchAgentOwner(file: string): string | undefined {
   return plist.EnvironmentVariables.AI_SUPPORT_AGENT_CONFIG_DIR
 }
 
+function existingConfigPath(directory: string): string | undefined {
+  try {
+    return fs.realpathSync(directory)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
+}
+
+function isLaunchAgentOwner(owner: string | undefined, configDir: string): boolean {
+  if (owner === undefined) return false
+  if (owner === configDir) return true
+  const resolvedOwner = existingConfigPath(owner)
+  return resolvedOwner !== undefined && resolvedOwner === configDir
+}
+
 function currentScheduleStatus(configDir: string): boolean | null {
   if (process.platform !== 'darwin') return false
   try {
-    return launchAgentOwner(launchAgentPath()) === configDir && launchAgentLoaded()
+    if (!launchAgentLoaded()) return false
+    const owner = launchAgentOwner(launchAgentPath())
+    return owner === undefined ? null : isLaunchAgentOwner(owner, configDir)
   } catch {
     // Keep spool diagnostics available when launchd or the plist cannot be inspected.
     return null
@@ -133,7 +160,8 @@ function registerLaunchAgent(file: string, plist: string): void {
 
 export function runWorklogInstall(source: string): void {
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(source)) throw new Error('Specify a valid worklog hook source')
-  const configDir = getConfigDir()
+  const requestedDir = getConfigDir()
+  const configDir = existingConfigPath(requestedDir) ?? requestedDir
   const endpoint = readSmallJsonFile(endpointPath(configDir))
   if (endpoint.status !== 'ok' || !isPlainObject(endpoint.value) || typeof endpoint.value.apiUrl !== 'string') {
     throw new Error('Run worklog login before installing periodic sync')
@@ -160,7 +188,8 @@ export function runWorklogInstall(source: string): void {
 
 /** Stop automatic capture and sync while retaining local rules, the spool and credentials. */
 export function runWorklogUninstall(): void {
-  const configDir = getConfigDir()
+  const requestedDir = getConfigDir()
+  const configDir = existingConfigPath(requestedDir) ?? requestedDir
   withLaunchAgentLock(file => {
     const configPath = userConfigPath(configDir)
     const config = readSmallJsonFile(configPath)
@@ -171,7 +200,7 @@ export function runWorklogUninstall(): void {
     }
 
     const owner = launchAgentOwner(file)
-    if (owner === configDir) {
+    if (isLaunchAgentOwner(owner, configDir)) {
       if (launchAgentLoaded()) {
         execFileSync('/bin/launchctl', ['bootout', `${launchAgentDomain()}/${LABEL}`], { stdio: 'ignore', timeout: 10000 })
         if (launchAgentLoaded()) throw new Error('Worklog launch agent is still loaded')
@@ -189,9 +218,10 @@ function countJsonFiles(dir: string): number {
 }
 
 export function runWorklogStatus(): void {
-  const configDir = getConfigDir()
+  const requestedDir = getConfigDir()
+  const configDir = existingConfigPath(requestedDir) ?? requestedDir
   const endpoint = readSmallJsonFile(endpointPath(configDir))
-  const retry = readWorklogRetry()
+  const retry = readWorklogRetry(configDir)
   const now = Date.now()
   const deferred = retry && endpoint.status === 'ok' && isPlainObject(endpoint.value) &&
     endpoint.value.apiUrl === retry.origin && retry.retryAt > now && retry.retryAt - now <= 60 * 60 * 1000
@@ -212,7 +242,7 @@ export function runWorklogStatus(): void {
     queued: countJsonFiles(incoming) - pending,
     pending: pending + countJsonFiles(spoolPendingDir(configDir)),
     rejected: countJsonFiles(spoolRejectedDir(configDir)),
-    retentionDrops: readWorklogRetention(),
+    retentionDrops: readWorklogRetention(configDir),
     transcripts: readTranscriptSyncStatus(configDir),
     nextRetryAt: deferred ? new Date(retry.retryAt).toISOString() : null,
     batches: Number(receipt.status === 'ok' && isPlainObject(receipt.value) && typeof receipt.value.batchId === 'string'),

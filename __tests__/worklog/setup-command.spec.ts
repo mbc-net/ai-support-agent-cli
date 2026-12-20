@@ -2,11 +2,13 @@ import { execFileSync } from 'child_process'
 import * as fs from 'node:fs'
 import os = require('node:os')
 import * as path from 'node:path'
+import { Readable } from 'node:stream'
 
+import { CredentialStore } from '../../src/vault/credential-store'
 import { getConfigDir } from '../../src/config-manager'
 import { acquireWorklogSyncLock } from '../../src/worklog/sync-lock'
 import { endpointPath, readSmallJsonFile, schedulePath, spoolIncomingDir, syncStatePath, userConfigPath, writeWorklogJson } from '../../src/worklog/worklog-files'
-import { buildWorklogLaunchAgent, runWorklogInstall, runWorklogStatus, runWorklogUninstall } from '../../src/worklog/setup-command'
+import { buildWorklogLaunchAgent, runWorklogInstall, runWorklogLogin, runWorklogStatus, runWorklogUninstall } from '../../src/worklog/setup-command'
 import { worklogApiOrigin } from '../../src/worklog/sync-command'
 
 jest.mock('child_process', () => ({ ...jest.requireActual('child_process'), execFileSync: jest.fn() }))
@@ -102,6 +104,65 @@ describe('worklog launch agent lifecycle', () => {
     expect(loaded).toBe(true)
   })
 
+  it('reports and stops the same launch agent through a directory alias', () => {
+    runWorklogInstall('test-hook')
+    const alias = path.join(folder, 'alias')
+    fs.symlinkSync(configDir, alias, 'dir')
+    configDir = alias
+    const stdout = jest.spyOn(process.stdout, 'write').mockReturnValue(true)
+    runWorklogStatus()
+    expect(JSON.parse(String(stdout.mock.lastCall?.[0])).scheduleConfigured).toBe(true)
+    runWorklogUninstall()
+    expect(loaded).toBe(false)
+    expect(fs.existsSync(plist)).toBe(false)
+  })
+
+  it('registers the real configuration path when installing through a directory alias', () => {
+    const real = fs.realpathSync(configDir)
+    const alias = path.join(folder, 'alias')
+    fs.symlinkSync(configDir, alias, 'dir')
+    configDir = alias
+    runWorklogInstall('test-hook')
+    expect(fs.readFileSync(plist, 'utf8')).toContain(`<key>AI_SUPPORT_AGENT_CONFIG_DIR</key><string>${real}</string>`)
+  })
+
+  it('excludes a competing first login until the endpoint is bound', async () => {
+    configDir = path.join(folder, 'new-profile')
+    const tty = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY')
+    Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: false })
+    jest.spyOn(process.stdin, 'setEncoding').mockImplementation(() =>
+      Readable.from(['synthetic-test-only-token']) as typeof process.stdin)
+    let locked = false
+    jest.mocked(acquireWorklogSyncLock).mockImplementation(() => {
+      if (locked) throw new Error('Worklog sync is already locked')
+      locked = true
+      return () => { locked = false }
+    })
+    let releaseStore!: () => void
+    let enteredStore!: () => void
+    const pendingStore = new Promise<void>(resolve => { releaseStore = resolve })
+    const entered = new Promise<void>(resolve => { enteredStore = resolve })
+    const save = jest.spyOn(CredentialStore.prototype, 'saveSecret').mockImplementation(() => {
+      enteredStore()
+      return pendingStore
+    })
+    const first = runWorklogLogin('https://first.example.test')
+    try {
+      await entered
+      await expect(runWorklogLogin('https://second.example.test')).rejects.toThrow('already locked')
+      releaseStore()
+      await first
+      await expect(runWorklogLogin('https://second.example.test')).rejects.toThrow('separate configuration directory')
+      expect(readSmallJsonFile(endpointPath())).toMatchObject({ value: { apiUrl: 'https://first.example.test' } })
+      expect(save).toHaveBeenCalledTimes(1)
+    } finally {
+      releaseStore()
+      await first
+      if (tty) Object.defineProperty(process.stdin, 'isTTY', tty)
+      else Reflect.deleteProperty(process.stdin, 'isTTY')
+    }
+  })
+
   it('removes a saved agent when the GUI domain is absent', () => {
     runWorklogInstall('test-hook')
     loaded = false
@@ -121,7 +182,8 @@ describe('worklog launch agent lifecycle', () => {
     loaded = false
     runWorklogStatus()
     expect(JSON.parse(String(stdout.mock.lastCall?.[0]))).toMatchObject({ scheduleConfigured: false })
-    jest.mocked(execFileSync).mockImplementationOnce(() => { throw new Error('invalid plist') })
+    loaded = true
+    jest.mocked(execFileSync).mockImplementationOnce(() => { throw new Error('launchctl failed') })
     runWorklogStatus()
     expect(JSON.parse(String(stdout.mock.lastCall?.[0]))).toMatchObject({ scheduleConfigured: null, queued: 1, batches: 1 })
   })

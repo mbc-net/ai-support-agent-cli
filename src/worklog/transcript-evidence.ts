@@ -46,25 +46,42 @@ function sessionDirectory(root: string, tool: Tool, sessionId: string): string {
   return path.join(root, `${tool}-${sessionId}`)
 }
 
-function gapPath(configDir: string, tool: Tool, sessionId: string): string {
+function gapName(tool: Tool, sessionId: string): string {
   const key = createHash('sha256').update(JSON.stringify([tool, sessionId])).digest('hex')
-  return path.join(spoolIncomingDir(configDir), `transcript-gap-${key}.json`)
+  return `transcript-gap-${key}.json`
 }
 
-/** Keep the failure marker outside the transcript journal, alongside the primary spool. */
+function gapPaths(configDir: string, tool: Tool, sessionId: string): string[] {
+  const name = gapName(tool, sessionId)
+  return [path.join(spoolIncomingDir(configDir), name), path.join(worklogDir(configDir), name)]
+}
+
+/** Use a second location if a spool-specific write failure prevents recording the gap. */
 export function markTranscriptEvidenceGap(tool: Tool, sessionId: string, configDir = getConfigDir()): void {
-  const marker = gapPath(configDir, tool, sessionId)
-  if (readSmallJsonFile(marker).status !== 'missing') return
+  const [primary, fallback] = gapPaths(configDir, tool, sessionId)
+  let hasFreshPrimary = false
   try {
-    writeWorklogJson(marker, { gap: true })
-  } catch (error) {
-    // An invalid or concurrently published marker already prevents upload.
-    if (readSmallJsonFile(marker).status === 'missing') throw error
+    const stat = fs.lstatSync(primary, { throwIfNoEntry: false })
+    if (stat && !stat.isFile()) return
+    hasFreshPrimary = stat !== undefined && stat.mtimeMs > Date.now() - RETENTION_MS
+    writeWorklogJson(primary, { gap: true })
+  } catch {
+    if (hasFreshPrimary) return
+    // This marker only needs to exist. It needs no temporary file or payload.
+    const stat = fs.lstatSync(fallback, { throwIfNoEntry: false })
+    if (stat && (!stat.isFile() || stat.mtimeMs > Date.now() - RETENTION_MS)) return
+    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK
+    const fd = fs.openSync(fallback, flags, WORKLOG_FILE_MODE)
+    try {
+      const now = new Date()
+      if (fs.fstatSync(fd).isFile()) fs.futimesSync(fd, now, now)
+    } finally {
+      fs.closeSync(fd)
+    }
   }
 }
 
-function pruneGapMarkers(configDir: string, now: number): void {
-  const directory = spoolIncomingDir(configDir)
+function pruneGapMarkers(directory: string, now: number): void {
   if (!fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return
   for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
     if (!entry.isFile() || !/^transcript-gap-[0-9a-f]{64}\.json$/.test(entry.name)) continue
@@ -241,7 +258,8 @@ function readCandidate(directory: string, tool: Tool, sessionId: string, now: nu
 
 export function listTranscriptEvidence(configDir = getConfigDir()): Candidate[] {
   const now = Date.now()
-  pruneGapMarkers(configDir, now)
+  pruneGapMarkers(spoolIncomingDir(configDir), now)
+  pruneGapMarkers(worklogDir(configDir), now)
   const root = journalRoot(configDir)
   if (!root) return []
   const candidates: Candidate[] = []
@@ -250,7 +268,8 @@ export function listTranscriptEvidence(configDir = getConfigDir()): Candidate[] 
     if (!entry.isDirectory() || !match) continue
     try {
       const candidate = readCandidate(path.join(root, entry.name), match[1] as Tool, match[2], now)
-      if (candidate && readSmallJsonFile(gapPath(configDir, candidate.evidence.tool, candidate.sessionId)).status === 'missing') {
+      if (candidate && gapPaths(configDir, candidate.evidence.tool, candidate.sessionId)
+        .every(file => readSmallJsonFile(file).status === 'missing')) {
         candidates.push(candidate)
       }
     } catch {
