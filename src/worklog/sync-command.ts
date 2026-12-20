@@ -1,0 +1,213 @@
+import { createHash } from 'node:crypto'
+import * as fs from 'node:fs'
+import * as path from 'node:path'
+import { gzipSync } from 'node:zlib'
+
+import { CredentialStore } from '../vault/credential-store'
+import { isValidSessionId, lookupSessionTarget, readSessionTargets } from './session-targets'
+import { acquireWorklogSyncLock } from './sync-lock'
+import { TransientWorklogError, withWorklogRetry } from './sync-retry'
+import { pruneWorklogSpool, withinWorklogSendAge, WORKLOG_EVENT_FILE } from './spool-retention'
+import {
+  appendJsonLine, endpointPath, ensureWorklogDir, isPlainObject, readSmallJsonFile,
+  spoolIncomingDir, spoolRejectedDir, syncErrorsPath, syncLockPath, syncStatePath, userConfigPath, writeWorklogJson,
+} from './worklog-files'
+
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
+const SHA256 = /^[a-f0-9]{64}$/
+const MAX_EVENTS = 100
+
+type EventRef = { file: string; hash: string }
+type DestinationHeaders = Record<string, string>
+type QueuedEvent = { ref: EventRef; record: Record<string, unknown>; headers: DestinationHeaders }
+
+class WorklogHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`Worklog API returned HTTP ${status}`)
+  }
+}
+
+export function worklogApiOrigin(input: string): string {
+  const url = new URL(input)
+  if (url.protocol !== 'https:' || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
+    throw new Error('Worklog API URL must be an HTTPS origin')
+  }
+  return url.origin
+}
+
+function destinationHeaders(value: unknown): DestinationHeaders | undefined {
+  if (!isPlainObject(value) || value.visibility !== 'internal') return undefined
+  // Initial trial is confined to the operator's unclassified internal history.
+  if (value.subjectTenantCode != null || value.subjectProjectCode != null) return undefined
+  return { 'x-work-log-visibility': 'internal' }
+}
+
+function readEvent(file: string, now: number): QueuedEvent | undefined {
+  const result = readSmallJsonFile(path.join(spoolIncomingDir(), file))
+  if (result.status !== 'ok' || !isPlainObject(result.value)) return undefined
+  const { destination, pendingReason, ...event } = result.value
+  if (event.eventId !== file.slice(0, -5) || !withinWorklogSendAge(event.occurredAt, now)) return undefined
+  let headers = destinationHeaders(destination)
+  if (pendingReason === 'resumed_elsewhere' && isValidSessionId(event.sessionId)) {
+    const target = lookupSessionTarget(readSessionTargets(), event.sessionId)
+    headers = target.status === 'ok' ? destinationHeaders(target.entry) : undefined
+  } else if (pendingReason !== undefined) {
+    return undefined
+  }
+  if (!headers) return undefined
+  return { ref: { file, hash: createHash('sha256').update(result.raw).digest('hex') }, record: event, headers }
+}
+
+function eventFiles(): string[] {
+  try {
+    return fs.readdirSync(spoolIncomingDir()).filter(file => WORKLOG_EVENT_FILE.test(file)).sort()
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    return []
+  }
+}
+
+function isRef(value: unknown): value is EventRef {
+  return isPlainObject(value) && typeof value.file === 'string' && WORKLOG_EVENT_FILE.test(value.file)
+    && typeof value.hash === 'string' && SHA256.test(value.hash)
+}
+
+async function request(apiUrl: string, token: string, suffix: string, options?: { headers: DestinationHeaders; body: Uint8Array }): Promise<unknown> {
+  const response = await fetch(`${apiUrl}/api/my/work-logs/batches${suffix}`, {
+    method: options ? 'POST' : 'GET',
+    headers: { authorization: `Bearer ${token}`, ...options?.headers },
+    body: options?.body,
+    redirect: 'error',
+    signal: AbortSignal.timeout(15_000),
+  }).catch(() => { throw new TransientWorklogError('Worklog API request failed') })
+  if (response.status === 429 || response.status >= 500) {
+    throw new TransientWorklogError(`Worklog API returned HTTP ${response.status}`, response.headers.get('retry-after'))
+  }
+  if (response.status !== (options ? 202 : 200)) throw new WorklogHttpError(response.status)
+  try {
+    return await response.json()
+  } catch (error) {
+    if (isPlainObject(error) && ['AbortError', 'TimeoutError', 'TypeError'].some(name => error.name === name)) {
+      throw new TransientWorklogError('Worklog API response could not be read')
+    }
+    throw error
+  }
+}
+
+function finishEvents(refs: EventRef[], rejected: boolean): void {
+  const incoming = spoolIncomingDir()
+  const rejectedDir = spoolRejectedDir()
+  if (rejected) ensureWorklogDir(rejectedDir)
+  for (const ref of refs) {
+    const source = path.join(incoming, ref.file)
+    const current = readSmallJsonFile(source)
+    if (current.status !== 'ok' || createHash('sha256').update(current.raw).digest('hex') !== ref.hash) continue
+    if (rejected) fs.renameSync(source, path.join(rejectedDir, ref.file))
+    else fs.unlinkSync(source)
+  }
+}
+
+async function acknowledge(apiUrl: string, token: string): Promise<boolean> {
+  const receipt = readSmallJsonFile(syncStatePath())
+  if (receipt.status === 'missing') return true
+  if (receipt.status !== 'ok' || !isPlainObject(receipt.value)) throw new Error('Invalid worklog upload receipt')
+  const { batchId, origin, refs, rejected } = receipt.value
+  if (origin !== apiUrl || !Array.isArray(refs) || !refs.length || refs.length > MAX_EVENTS || !refs.every(isRef)) {
+    throw new Error('Invalid worklog upload receipt or endpoint changed')
+  }
+  if (rejected === true) {
+    finishEvents(refs, true)
+    fs.unlinkSync(syncStatePath())
+    return true
+  }
+  if (typeof batchId !== 'string' || !UUID.test(batchId)) throw new Error('Invalid worklog upload receipt')
+  let result: unknown
+  try {
+    result = await request(apiUrl, token, `/${batchId}`)
+  } catch (error) {
+    if (!(error instanceof WorklogHttpError) || ![404, 410].includes(error.status)) throw error
+    finishEvents(refs, true)
+    fs.unlinkSync(syncStatePath())
+    throw error
+  }
+  if (!isPlainObject(result) || result.batchId !== batchId || result.eventCount !== refs.length) {
+    throw new Error('Unexpected worklog batch status')
+  }
+  if (result.status === 'accepted' || result.status === 'reserved') return false
+  if (result.status === 'rejected' || (result.status === 'ingested' && typeof result.skippedCount === 'number' && result.skippedCount > 0)) {
+    finishEvents(refs, true)
+    fs.unlinkSync(syncStatePath())
+    return true
+  }
+  if (result.status !== 'ingested' || result.skippedCount !== 0) throw new Error('Unexpected worklog batch status')
+  finishEvents(refs, false)
+  fs.unlinkSync(syncStatePath())
+  return true
+}
+
+async function syncToEndpoint(apiUrl: string): Promise<void> {
+  const token = await new CredentialStore('ai-support-agent-worklog', 'AI Support Agent Worklog').loadSecret(apiUrl)
+  if (!token) throw new Error('Worklog credential is empty')
+  if (!(await acknowledge(apiUrl, token))) return
+
+  const selected: QueuedEvent[] = []
+  const now = Date.now()
+  for (const file of eventFiles()) {
+    const event = readEvent(file, now)
+    if (event) selected.push(event)
+    if (selected.length === MAX_EVENTS) break
+  }
+  if (!selected.length) return
+  const gzip = gzipSync(selected.map(entry => JSON.stringify(entry.record)).join('\n') + '\n')
+  if (gzip.byteLength > 5 * 1024 * 1024) throw new Error('Worklog batch exceeds 5 MiB')
+  const refs = selected.map(entry => entry.ref)
+  let response: unknown
+  try {
+    response = await request(apiUrl, token, '', {
+      headers: {
+        ...selected[0].headers,
+        'content-type': 'application/gzip',
+        'x-work-log-event-count': String(selected.length),
+      },
+      body: Uint8Array.from(gzip),
+    })
+  } catch (error) {
+    if (error instanceof WorklogHttpError && [400, 410, 413, 422].includes(error.status)) {
+      writeWorklogJson(syncStatePath(), { origin: apiUrl, rejected: true, refs })
+      finishEvents(refs, true)
+      fs.unlinkSync(syncStatePath())
+    }
+    throw error
+  }
+  if (!isPlainObject(response) || typeof response.batchId !== 'string' || !UUID.test(response.batchId)) {
+    throw new Error('Invalid accepted worklog batch response')
+  }
+  writeWorklogJson(syncStatePath(), { batchId: response.batchId, origin: apiUrl, refs })
+}
+
+async function sync(): Promise<void> {
+  const config = readSmallJsonFile(userConfigPath())
+  if (config.status === 'missing') return
+  if (config.status !== 'ok' || !isPlainObject(config.value)) throw new Error('Invalid worklog configuration')
+  pruneWorklogSpool()
+  const endpoint = readSmallJsonFile(endpointPath())
+  if (endpoint.status !== 'ok' || !isPlainObject(endpoint.value) || typeof endpoint.value.apiUrl !== 'string') {
+    throw new Error('Worklog endpoint is not configured; run worklog login')
+  }
+  const apiUrl = worklogApiOrigin(endpoint.value.apiUrl)
+  await withWorklogRetry(apiUrl, () => syncToEndpoint(apiUrl))
+}
+
+export async function runWorklogSync(): Promise<void> {
+  const lockPath = syncLockPath()
+  ensureWorklogDir(path.dirname(lockPath))
+  const release = acquireWorklogSyncLock(lockPath)
+  try {
+    await sync()
+  } catch (error) {
+    appendJsonLine(syncErrorsPath(), { timestamp: new Date().toISOString(), error: 'sync_failed' })
+    throw error
+  } finally {
+    release()
+  }
+}

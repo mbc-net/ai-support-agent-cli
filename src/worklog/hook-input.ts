@@ -1,0 +1,38 @@
+import * as path from 'path'
+
+import { isValidSessionId } from './session-targets'
+import { isPlainObject } from './worklog-files'
+
+interface HookEnvelope {
+  tool: 'claude_code' | 'codex'
+  sessionId: string
+  cwd: string
+  turnId?: string
+  transcriptPath?: string
+}
+
+export type WorklogHookInput = HookEnvelope & (
+  | { kind: 'prompt'; text: string }
+  | { kind: 'final'; text?: string }
+)
+
+export function parseWorklogHookInput(value: unknown): WorklogHookInput | undefined {
+  if (!isPlainObject(value)) return undefined
+  const { session_id: sessionId, turn_id: turnId, cwd, transcript_path: transcriptPath } = value
+  if (!isValidSessionId(sessionId)) return undefined
+  if (typeof cwd !== 'string' || cwd.includes('\0') || !path.isAbsolute(cwd)) return undefined
+  if (turnId !== undefined && !isValidSessionId(turnId)) return undefined
+
+  const envelope: HookEnvelope = { tool: turnId === undefined ? 'claude_code' : 'codex', sessionId, cwd }
+  if (turnId !== undefined) envelope.turnId = turnId
+  if (typeof transcriptPath === 'string') envelope.transcriptPath = transcriptPath
+
+  if (value.hook_event_name === 'UserPromptSubmit' && typeof value.prompt === 'string') {
+    return { ...envelope, kind: 'prompt', text: value.prompt }
+  }
+  if (value.hook_event_name === 'Stop') {
+    const text = value.last_assistant_message
+    return typeof text === 'string' ? { ...envelope, kind: 'final', text } : { ...envelope, kind: 'final' }
+  }
+  return undefined
+}
