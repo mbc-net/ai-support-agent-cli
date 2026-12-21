@@ -52,7 +52,7 @@ describe('runWorklogTarget', () => {
   it('explains that no rule matches when unmatched is hold', async () => {
     writeFile(userConfigPath(configDir), JSON.stringify({ version: 1, rules: [], unmatched: 'hold' }))
     expect(await runWorklogTarget({}, context())).toBe(0)
-    expect(lines).toEqual(['Destination for this directory: pending: no_matching_rule - add a rule for this directory to worklog.json'])
+    expect(lines).toEqual(['Destination for this directory: pending: no_matching_rule - add a rule for this directory or a default to worklog.json'])
   })
 
   describe('--session', () => {
@@ -120,7 +120,7 @@ describe('runWorklogTarget', () => {
   describe('repository settings', () => {
     it('shows the destination when there is no repository config', async () => {
       expect(await runWorklogTarget({}, context({ repoRoot: undefined }))).toBe(0)
-      expect(lines).toEqual(['Destination for this directory: visibility=internal tenant=- project=- (rule: default)'])
+      expect(lines).toEqual(['Destination for this directory: pending: no_matching_rule - add a rule for this directory or a default to worklog.json'])
       expect(confirm).not.toHaveBeenCalled()
     })
 
@@ -200,11 +200,17 @@ describe('runWorklogTarget', () => {
       for (const options of [{ tenant: 'x' }, { project: 'X' }, { visibility: 'internal' }, { clear: true }]) {
         expect(await runWorklogTarget(options, context())).toBe(1)
       }
-      expect(lines.every((line) => line === 'Error: --tenant, --project, --visibility and --clear need --session')).toBe(true)
+      expect(lines).toEqual([
+        'Error: --tenant, --project, --visibility and --no-record need --session or --folder',
+        'Error: Invalid destination: subjectProjectCode requires subjectTenantCode',
+        'Error: --tenant, --project, --visibility and --no-record need --session or --folder',
+        'Error: --clear needs --session',
+      ])
     })
   })
 
   it('formatDestination / formatDecision', () => {
+    expect(formatDecision({ status: 'skipped', source: 'user' })).toBe('not recorded (rule: user)')
     expect(formatDestination({ visibility: 'internal' })).toBe('visibility=internal tenant=- project=-')
     expect(formatDecision({ status: 'pending', pendingReason: 'resumed_elsewhere' })).toBe('pending: resumed_elsewhere')
     expect(formatDecision({ status: 'pending', pendingReason: 'invalid_user_config', detail: 'a\u0007b' })).toBe('pending: invalid_user_config - a?b')

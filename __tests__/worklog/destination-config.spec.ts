@@ -3,7 +3,6 @@ import * as os from 'os'
 import {
   findMatchingRule,
   ruleMatches,
-  toDestinationSpec,
   validateDestinationSpec,
   validateRuleFile,
 } from '../../src/worklog/destination-config'
@@ -49,7 +48,7 @@ describe('validateRuleFile', () => {
   })
 
   it.each(['drop', '', null, true, ['hold']])('rejects unmatched: %j in the user settings', (unmatched) => {
-    expect(validateRuleFile({ version: 1, unmatched }, true)).toEqual({ ok: false, error: 'unmatched must be one of internal, hold' })
+    expect(validateRuleFile({ version: 1, unmatched }, true)).toEqual({ ok: false, error: 'unmatched must be one of internal, hold, skip' })
   })
 
   it('ignores unmatched in a repository config, like other unknown top-level keys', () => {
@@ -154,11 +153,5 @@ describe('ruleMatches / findMatchingRule', () => {
     if (!file.ok) throw new Error('fixture')
     expect(ruleMatches(file.value.rules[0], { cwd: os.homedir() })).toBe(true)
     expect(ruleMatches({ visibility: 'internal' }, { cwd: '/anywhere' })).toBe(true)
-  })
-
-  it('toDestinationSpec drops match', () => {
-    expect(toDestinationSpec({ visibility: 'internal', subjectTenantCode: 't', subjectProjectCode: 'P', match: { path: '/x' } } as never))
-      .toEqual({ visibility: 'internal', subjectTenantCode: 't', subjectProjectCode: 'P' })
-    expect(toDestinationSpec({ visibility: 'internal' })).toEqual({ visibility: 'internal' })
   })
 })

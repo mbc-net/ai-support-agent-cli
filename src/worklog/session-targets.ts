@@ -1,6 +1,6 @@
 import { getConfigDir } from '../config-manager'
 
-import { DestinationSpec, toDestinationSpec, validateDestinationSpec } from './destination-config'
+import { TargetSpec, validateTargetSpec } from './destination-config'
 import { isPlainObject, readSmallJsonFile, sessionTargetsPath, writeWorklogJson } from './worklog-files'
 
 /**
@@ -22,6 +22,8 @@ import { isPlainObject, readSmallJsonFile, sessionTargetsPath, writeWorklogJson 
  * }
  * ```
  *
+ * `"record": false` instead of a destination means that the session is not recorded.
+ *
  * Entries are validated one by one, so a broken entry written for one session
  * does not affect the others. An entry is removed 30 days after the last event
  * of its session (pruneSessionTargets).
@@ -30,7 +32,7 @@ import { isPlainObject, readSmallJsonFile, sessionTargetsPath, writeWorklogJson 
 export const SESSION_TARGET_TTL_MS = 30 * 24 * 60 * 60 * 1000
 export const SESSION_ID_PATTERN = /^[A-Za-z0-9._:-]{1,256}$/
 
-export interface SessionTargetEntry extends DestinationSpec {
+export type SessionTargetEntry = TargetSpec & {
   /** When the entry was written. Optional because a skill may omit it. */
   updatedAt?: string
 }
@@ -80,7 +82,7 @@ export function parseSessionTargetEntry(value: unknown): { ok: true; entry: Sess
   if (updatedAt !== undefined && (typeof updatedAt !== 'string' || Number.isNaN(Date.parse(updatedAt)))) {
     return { ok: false, error: 'updatedAt must be an ISO 8601 date' }
   }
-  const spec = validateDestinationSpec(destination)
+  const spec = validateTargetSpec(destination)
   if (!spec.ok) return spec
   const entry: SessionTargetEntry = { ...spec.value }
   if (updatedAt !== undefined) entry.updatedAt = updatedAt as string
@@ -115,15 +117,15 @@ function readForUpdate(configDir: string): SessionTargetsFile {
 }
 
 /**
- * Record the destination of one session.
+ * Record the destination of one session, or that it is not recorded.
  */
-export function setSessionTarget(sessionId: string, destination: DestinationSpec, options: SessionTargetsWriteOptions = {}): SessionTargetEntry {
+export function setSessionTarget(sessionId: string, destination: TargetSpec, options: SessionTargetsWriteOptions = {}): SessionTargetEntry {
   if (!isValidSessionId(sessionId)) throw new Error('Invalid session ID')
-  const validated = validateDestinationSpec(destination)
+  const validated = validateTargetSpec(destination)
   if (!validated.ok) throw new Error(`Invalid destination: ${validated.error}`)
   const configDir = options.configDir ?? getConfigDir()
   const file = readForUpdate(configDir)
-  const entry: SessionTargetEntry = { ...toDestinationSpec(validated.value), updatedAt: (options.now ?? new Date()).toISOString() }
+  const entry: SessionTargetEntry = { ...validated.value, updatedAt: (options.now ?? new Date()).toISOString() }
   file.sessions[sessionId] = entry
   writeWorklogJson(sessionTargetsPath(configDir), file)
   return entry

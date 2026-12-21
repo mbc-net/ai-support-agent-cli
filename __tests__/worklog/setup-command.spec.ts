@@ -10,6 +10,7 @@ import { getConfigDir } from '../../src/config-manager'
 import { acquireWorklogSyncLock } from '../../src/worklog/sync-lock'
 import { endpointPath, readSmallJsonFile, schedulePath, spoolIncomingDir, syncStatePath, userConfigPath, writeWorklogJson } from '../../src/worklog/worklog-files'
 import { buildWorklogLaunchAgent, runWorklogInstall, runWorklogLogin, runWorklogStatus, runWorklogUninstall } from '../../src/worklog/setup-command'
+import { addUnrecorded } from '../../src/worklog/unrecorded'
 import { worklogApiOrigin } from '../../src/worklog/sync-command'
 
 jest.mock('child_process', () => ({ ...jest.requireActual('child_process'), execFileSync: jest.fn() }))
@@ -105,6 +106,18 @@ describe('worklog launch agent lifecycle', () => {
     expect(loaded).toBe(true)
   })
 
+  it('keeps default, showLink and folders that are not recorded when installing and uninstalling', () => {
+    const settings = {
+      version: 1, rules: [{ match: { path: '/work/private' }, record: false }], showLink: true,
+      default: { visibility: 'internal', subjectTenantCode: 'example', subjectProjectCode: 'EXAMPLE' },
+    }
+    writeWorklogJson(userConfigPath(), settings)
+    runWorklogInstall('test-hook')
+    expect(readSmallJsonFile(userConfigPath())).toMatchObject({ value: settings })
+    runWorklogUninstall()
+    expect(JSON.parse(fs.readFileSync(userConfigPath(), 'utf8'))).toEqual(settings)
+  })
+
   it('keeps the unmatched setting when installing and uninstalling', () => {
     writeWorklogJson(userConfigPath(), { version: 1, rules: [], unmatched: 'hold' })
     runWorklogInstall('test-hook')
@@ -119,7 +132,16 @@ describe('worklog launch agent lifecycle', () => {
       runWorklogStatus()
       return JSON.parse(String(stdout.mock.lastCall?.[0]))
     }
-    expect(status()).toMatchObject({ pending: 0, pendingReasons: {}, unmatchedDirectories: [], unmatchedDirectoriesOmitted: 0 })
+    expect(status()).toMatchObject({ pending: 0, pendingReasons: {}, unmatchedDirectories: [], unmatchedDirectoriesOmitted: 0, defaultConfigured: false, unmatched: null, unrecorded: 0 })
+    writeWorklogJson(userConfigPath(), { version: 1, default: { visibility: 'internal', subjectTenantCode: 'example', subjectProjectCode: 'EXAMPLE' } })
+    addUnrecorded(configDir)
+    addUnrecorded(configDir)
+    expect(status()).toMatchObject({ defaultConfigured: true, unmatched: 'default', unrecorded: 2 })
+    writeWorklogJson(userConfigPath(), { version: 1, unmatched: 'skip' })
+    expect(status()).toMatchObject({ defaultConfigured: false, unmatched: 'skip' })
+    writeWorklogJson(userConfigPath(), { version: 1, unmatched: 'broken' })
+    expect(status()).toMatchObject({ unmatched: null })
+    writeWorklogJson(userConfigPath(), { version: 1 })
 
     let id = 0
     const hold = (pendingReason: string, cwd: unknown) => writeWorklogJson(

@@ -1,44 +1,43 @@
-import { execFile } from 'child_process'
+import { createHash } from 'crypto'
 import * as fs from 'fs'
 import * as path from 'path'
-import { promisify } from 'util'
 
 import { getConfigDir } from '../config-manager'
 import { limitCwdLabel, worklogCwdLabel } from './cwd-label'
-import { resolveDestination } from './destination'
+import { type DestinationDecision, resolveDestination } from './destination'
 import { getWorklogDevice } from './device'
-import { normalizeGitRemote } from './git-remote'
+import { readWorklogGit, readWorklogRepository } from './git-repository'
 import { isWorklogSessionId, parseWorklogHookInput, WorklogHookInput } from './hook-input'
 import { projectCaptureTime, readCaptureClock, readServerClock } from './clock'
 import { redactEventFields } from './redaction'
 import { readCodexFinalReply } from './transcript-file'
-import { markTranscriptEvidenceGap, recordTranscriptEvent } from './transcript-evidence'
+import { hasTranscriptEvidenceGap, markTranscriptEvidenceGap, recordTranscriptEvent } from './transcript-evidence'
+import { addUnrecorded } from './unrecorded'
 import { uuidv7 } from './uuidv7'
 import {
   appendJsonLine, hookErrorsPath, isPlainObject, readSmallJsonFile,
   ensureWorklogDir, sessionsDir, spoolIncomingDir, userConfigPath, WORKLOG_FILE_MODE, writeWorklogJson,
 } from './worklog-files'
 
-const execFileAsync = promisify(execFile)
 const CODEX_START_WINDOW_MS = 30_000
 const excludedVariables = [
   'AI_SUPPORT_WORKLOG_DISABLED', 'AI_SUPPORT_CONVERSATION_ID', 'AI_SUPPORT_TENANT_CODE',
   'AI_SUPPORT_TASK_ID', 'AI_SUPPORT_E2E_EXECUTION_ID',
 ]
 
-export async function readWorklogGit(cwd: string, ...args: string[]): Promise<string | undefined> {
-  try {
-    const { stdout } = await execFileAsync(
-      'git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', ...args],
-      { cwd, encoding: 'utf8', timeout: 400, maxBuffer: 16 * 1024 },
-    )
-    return stdout.trim() || undefined
-  } catch {
-    return undefined
-  }
+type WorklogTool = WorklogHookInput['tool']
+
+/** What `worklog hook` did, for the message to the user. Undefined when it recorded nothing it could decide on. */
+export interface WorklogHookOutcome {
+  event: 'SessionStart' | 'UserPromptSubmit' | 'Stop'
+  sessionId: string
+  /** Unknown for a session start. */
+  tool?: WorklogTool
+  decision: DestinationDecision
 }
 
-type WorklogTool = WorklogHookInput['tool']
+const TOOLS = ['claude_code', 'codex'] as const
+const noticedStartSources: readonly unknown[] = ['startup', 'clear', 'resume']
 
 // After /clear, Claude Code continues in a new session. Codex accepts only a startup.
 const freshStartSources: Record<WorklogTool, readonly unknown[]> = {
@@ -48,6 +47,10 @@ const freshStartSources: Record<WorklogTool, readonly unknown[]> = {
 
 function sessionStartPath(configDir: string, tool: WorklogTool, sessionId: string): string {
   return path.join(sessionsDir(configDir), `${tool}-${sessionId}.start.json`)
+}
+
+function transcriptHash(transcriptPath: string): string {
+  return createHash('sha256').update(transcriptPath).digest('hex')
 }
 
 function recordSessionStart(configDir: string, tool: WorklogTool, input: Record<string, unknown>): void {
@@ -64,7 +67,8 @@ function recordSessionStart(configDir: string, tool: WorklogTool, input: Record<
         fresh: true,
         source,
         startedAt: Date.now(),
-        transcriptPath,
+        // The path can contain the name of a folder that is not recorded, which is not known here.
+        transcriptHash: transcriptHash(transcriptPath),
       }), { flag: 'wx', mode: WORKLOG_FILE_MODE })
     } catch (error) {
       if (!isPlainObject(error) || error.code !== 'EEXIST') throw error
@@ -76,8 +80,10 @@ function isFirstPrompt(configDir: string, hook: WorklogHookInput): boolean {
   if (hook.kind !== 'prompt') return false
   const marker = readSmallJsonFile(sessionStartPath(configDir, hook.tool, hook.sessionId))
   if (marker.status !== 'ok' || !isPlainObject(marker.value) || marker.value.fresh !== true) return false
-  const { startedAt, transcriptPath } = marker.value
-  if (typeof transcriptPath !== 'string' || !path.isAbsolute(transcriptPath) || transcriptPath !== hook.transcriptPath) return false
+  const { startedAt } = marker.value
+  // Earlier versions stored the path itself.
+  const expected = typeof marker.value.transcriptPath === 'string' ? transcriptHash(marker.value.transcriptPath) : marker.value.transcriptHash
+  if (hook.transcriptPath === undefined || !path.isAbsolute(hook.transcriptPath) || transcriptHash(hook.transcriptPath) !== expected) return false
   // Claude Code reports the start when it opens, which can be hours before the first prompt.
   if (hook.tool === 'claude_code') return true
   const elapsed = typeof startedAt === 'number' ? Date.now() - startedAt : NaN
@@ -102,36 +108,84 @@ function isResumed(configDir: string, hook: WorklogHookInput): boolean {
   }
 }
 
-/** Record a hook locally. This command never emits hook output or connects to the network. */
-export async function runWorklogHook(source: string, input: unknown, configDir = getConfigDir()): Promise<void> {
+/** Claude Code names the transcript after the session, Codex `rollout-…`. Undefined when neither fits. */
+function transcriptTool(sessionId: string, transcriptPath: unknown): WorklogTool | undefined {
+  if (typeof transcriptPath !== 'string') return undefined
+  const name = path.basename(transcriptPath)
+  return name === `${sessionId}.jsonl` ? 'claude_code' : name.startsWith('rollout-') ? 'codex' : undefined
+}
+
+/** Whether the first prompt after a session start would be held as resumed. Reads the markers only. */
+function wouldBeResumed(configDir: string, tool: WorklogTool, sessionId: string): boolean {
+  const origin = readSmallJsonFile(path.join(sessionsDir(configDir), `${tool}-${sessionId}.origin.json`))
+  const marker = origin.status === 'missing' ? readSmallJsonFile(sessionStartPath(configDir, tool, sessionId)) : origin
+  return marker.status !== 'ok' || !isPlainObject(marker.value) || marker.value.fresh !== true
+}
+
+/** The decision that records of the started session get. Failures only affect the message. */
+async function sessionStartOutcome(
+  configDir: string, sourceTools: readonly WorklogTool[], input: Record<string, unknown>,
+): Promise<WorklogHookOutcome | undefined> {
+  const { session_id: sessionId, cwd, source, transcript_path: transcriptPath } = input
+  if (!noticedStartSources.includes(source) || !isWorklogSessionId(sessionId) ||
+      typeof cwd !== 'string' || cwd.includes('\0') || !path.isAbsolute(cwd)) return undefined
+  const tool = transcriptTool(sessionId, transcriptPath)
+  const tools = tool === undefined ? sourceTools : sourceTools.filter(candidate => candidate === tool)
+  if (!tools.length) return undefined
+  try {
+    const repository = await readWorklogRepository(cwd)
+    const resumedElsewhere = tools.every(candidate => wouldBeResumed(configDir, candidate, sessionId))
+    const decision = resolveDestination({
+      configDir, ...repository, cwd, sessionId, resumedElsewhere,
+    })
+    return { event: 'SessionStart', sessionId, decision }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Record a hook locally and report the decision. This function never writes to
+ * standard output or connects to the network.
+ */
+export async function runWorklogHook(source: string, input: unknown, configDir = getConfigDir()): Promise<WorklogHookOutcome | undefined> {
   const wallTime = Date.now()
+  let undecided: WorklogHookInput | undefined
   try {
     const config = readSmallJsonFile(userConfigPath(configDir))
-    if (config.status === 'missing' || excludedVariables.some(name => process.env[name] !== undefined)) return
-    if (config.status !== 'ok' || !isPlainObject(config.value)) return
+    if (config.status === 'missing' || excludedVariables.some(name => process.env[name] !== undefined)) return undefined
+    if (config.status !== 'ok' || !isPlainObject(config.value)) return undefined
     const sources = config.value.hookSource
-    if (!isPlainObject(sources)) return
+    if (!isPlainObject(sources)) return undefined
     if (isPlainObject(input) && input.hook_event_name === 'SessionStart') {
       // Session starts do not identify the tool, so keep one marker for each tool that uses this source.
-      for (const tool of ['claude_code', 'codex'] as const) {
-        if (sources[tool] === source) recordSessionStart(configDir, tool, input)
-      }
-      return
+      const tools = TOOLS.filter(tool => sources[tool] === source)
+      for (const tool of tools) recordSessionStart(configDir, tool, input)
+      return await sessionStartOutcome(configDir, tools, input)
     }
     const hook = parseWorklogHookInput(input)
-    if (!hook || sources[hook.tool] !== source) return
+    if (!hook || sources[hook.tool] !== source) return undefined
+    undecided = hook
 
-    const [repoRoot, rawRemote, gitBranch, gitCommit] = await Promise.all([
-      readWorklogGit(hook.cwd, 'rev-parse', '--show-toplevel'),
-      readWorklogGit(hook.cwd, 'config', '--get', 'remote.origin.url'),
+    const [{ repoRoot, gitRemote, gitRemoteUnknown }, gitBranch, gitCommit] = await Promise.all([
+      readWorklogRepository(hook.cwd),
       readWorklogGit(hook.cwd, 'symbolic-ref', '--quiet', '--short', 'HEAD'),
       readWorklogGit(hook.cwd, 'rev-parse', '--verify', 'HEAD'),
     ])
-    const gitRemote = normalizeGitRemote(rawRemote)
     const resumedElsewhere = isResumed(configDir, hook)
     const target = resolveDestination({
-      configDir, repoRoot, gitRemote, cwd: hook.cwd, sessionId: hook.sessionId, resumedElsewhere,
+      configDir, repoRoot, gitRemote, gitRemoteUnknown, cwd: hook.cwd, sessionId: hook.sessionId, resumedElsewhere,
     })
+    undecided = undefined
+    const outcome: WorklogHookOutcome = {
+      event: hook.kind === 'prompt' ? 'UserPromptSubmit' : 'Stop', tool: hook.tool, sessionId: hook.sessionId, decision: target,
+    }
+    if (target.status === 'skipped') {
+      // Nothing about this record is stored. Its text is in the transcript, so that must not be sent either.
+      markTranscriptEvidenceGap(hook.tool, hook.sessionId, configDir)
+      addUnrecorded(configDir)
+      return outcome
+    }
     const captureClock = readCaptureClock()
     const trustedCaptureTime = projectCaptureTime(readServerClock(configDir), captureClock)
     const occurredAt = new Date(trustedCaptureTime ?? wallTime).toISOString()
@@ -149,24 +203,34 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
       ...getWorklogDevice(configDir),
       ...(target.status === 'resolved' ? { destination: target.destination } : {
         pendingReason: target.pendingReason,
-        routingContext: { cwd: hook.cwd, repoRoot, gitRemote, resumedElsewhere },
+        routingContext: { cwd: hook.cwd, repoRoot, gitRemote, gitRemoteUnknown, resumedElsewhere },
       }),
     })
     try {
+      // The transcript of a session with a gap is never sent, and its path can name a folder that is not recorded.
+      const transcriptPath = hasTranscriptEvidenceGap(hook.tool, hook.sessionId, configDir) ? undefined : hook.transcriptPath
       recordTranscriptEvent(hook.tool, hook.sessionId, {
         eventId, kind: hook.kind, occurredAt: Date.parse(occurredAt), turnId: hook.turnId,
         textMissing: event.textMissing, destination: target.status === 'resolved' ? target.destination : undefined,
-      }, hook.transcriptPath, !resumedElsewhere, target.status === 'pending', configDir)
+      }, transcriptPath, !resumedElsewhere, target.status === 'pending', configDir)
     } catch {
       markTranscriptEvidenceGap(hook.tool, hook.sessionId, configDir)
     }
     const text = new TextDecoder().decode(Buffer.from(event.text).subarray(0, 32 * 1024), { stream: true })
     writeWorklogJson(path.join(spoolIncomingDir(configDir), `${eventId}.json`), { ...event, text, cwdLabel: limitCwdLabel(event.cwdLabel) })
+    return outcome
   } catch {
+    try {
+      // The lost record may be one that must not be sent, and the transcript has its text.
+      if (undecided) markTranscriptEvidenceGap(undecided.tool, undecided.sessionId, configDir)
+    } catch {
+      // A transcript with a prompt that has no record is not sent either.
+    }
     try {
       appendJsonLine(hookErrorsPath(configDir), { occurredAt: new Date(wallTime).toISOString(), reason: 'hook_failed' })
     } catch {
       // The hook may run even if its configuration directory is unavailable.
     }
+    return undefined
   }
 }
