@@ -10,6 +10,7 @@ interface WorklogTranscriptReceipt {
   origin: string
   status: 'ingested' | 'accepted' | 'rejected'
   skippedCount: number
+  occurredAt?: number
 }
 
 export interface WorklogTranscriptEvent {
@@ -33,7 +34,7 @@ export interface WorklogTranscriptEvidence {
 type EligibilityFailure = 'incomplete' | 'expired' | 'settling' | 'destination' | 'unconfirmed' | 'too_many_batches'
 
 export type WorklogTranscriptEligibility =
-  | { eligible: true; batchIds: string[] }
+  | { eligible: true; batchIds: string[]; destination?: WorklogDestination }
   | { eligible: false; reason: EligibilityFailure }
 
 function completeTurns(evidence: WorklogTranscriptEvidence, promptCount: number, now: number): boolean {
@@ -77,14 +78,17 @@ export function getWorklogTranscriptEligibility(
   if (now - firstEvent.occurredAt > MAX_SESSION_AGE_MS) return { eligible: false, reason: 'expired' }
   if (now - finalEvent.occurredAt < MIN_SETTLE_MS) return { eligible: false, reason: 'settling' }
 
+  const expected = firstEvent.destination
+  if (expected?.visibility !== 'internal') return { eligible: false, reason: 'destination' }
   const batchIds = new Set<string>()
   for (const { destination, receipt } of evidence.events) {
-    if (destination?.visibility !== 'internal' || destination.subjectTenantCode !== undefined ||
-        destination.subjectProjectCode !== undefined) return { eligible: false, reason: 'destination' }
+    if (destination?.visibility !== expected.visibility ||
+        destination.subjectTenantCode !== expected.subjectTenantCode ||
+        destination.subjectProjectCode !== expected.subjectProjectCode) return { eligible: false, reason: 'destination' }
     if (!receipt || receipt.origin !== origin || receipt.status !== 'ingested' ||
         receipt.skippedCount !== 0 || !UUID_V7.test(receipt.batchId)) return { eligible: false, reason: 'unconfirmed' }
     batchIds.add(receipt.batchId)
     if (batchIds.size > MAX_BATCH_IDS) return { eligible: false, reason: 'too_many_batches' }
   }
-  return { eligible: true, batchIds: [...batchIds] }
+  return { eligible: true, batchIds: [...batchIds], ...(expected.subjectTenantCode ? { destination: expected } : {}) }
 }

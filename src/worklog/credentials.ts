@@ -13,6 +13,12 @@ export function saveWorklogCredential(apiOrigin: string, configDir: string, toke
   return store.saveSecret(accountKey(apiOrigin, configDir), token)
 }
 
+export class WorklogCredentialUnavailableError extends Error {
+  constructor() {
+    super('Worklog credential unavailable for this configuration; run worklog login')
+  }
+}
+
 export async function loadWorklogCredential(apiOrigin: string, configDir: string): Promise<string> {
   const key = accountKey(apiOrigin, configDir)
   try {
@@ -21,5 +27,5 @@ export async function loadWorklogCredential(apiOrigin: string, configDir: string
   } catch {
     // An origin-only credential cannot safely identify the owner of this profile.
   }
-  throw new Error('Worklog credential unavailable for this configuration; run worklog login')
+  throw new WorklogCredentialUnavailableError()
 }

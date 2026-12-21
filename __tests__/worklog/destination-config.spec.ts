@@ -19,6 +19,12 @@ describe('validateDestinationSpec', () => {
     expect(validateDestinationSpec({ visibility: 'tenant', subjectTenantCode: 'example_corp' }).ok).toBe(true)
   })
 
+  it('accepts a 100-character project code without expanding the tenant code limit', () => {
+    const code = 'A'.repeat(100)
+    expect(validateDestinationSpec({ visibility: 'tenant', subjectTenantCode: 'tenant-a', subjectProjectCode: code }).ok).toBe(true)
+    expect(validateDestinationSpec({ visibility: 'tenant', subjectTenantCode: code }).ok).toBe(false)
+  })
+
   it.each([
     ['not an object', 'internal', 'destination must be an object'],
     ['unknown key', { visibility: 'internal', extra: 1 }, 'unknown key "extra"'],

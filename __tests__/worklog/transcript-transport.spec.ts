@@ -55,6 +55,23 @@ describe('WorklogTranscriptTransport', () => {
     expect(await transport.poll(uploadId)).toMatchObject({ status: 'ready' })
   })
 
+  it('checks ticket expiry against server time before both issue and upload', async () => {
+    const payload = ticket()
+    const serverTime = Date.parse(payload.expiresAt) - 60_000
+    let now = serverTime
+    jest.spyOn(Date, 'now').mockReturnValue(serverTime + 24 * 60 * 60_000)
+    transport = new WorklogTranscriptTransport(api, 'synthetic-pat', () => now)
+
+    request.mockResolvedValueOnce(Response.json(payload))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    const issued = await transport.issue(input)
+    await transport.upload(issued, new Blob(['mock gzip'], { type: 'application/gzip' }))
+    now = Date.parse(payload.expiresAt)
+    await expect(transport.upload(issued, new Blob(['mock gzip'], { type: 'application/gzip' })))
+      .rejects.toMatchObject({ reason: 'expired' })
+    expect(request).toHaveBeenCalledTimes(2)
+  })
+
   it.each([
     'https://prod-ai-support-agent-work-log.s3.ap-northeast-1.amazonaws.com/',
     'https://dev-ai-support-agent-work-log.s3.ap-northeast-1.amazonaws.com.example.test/',
