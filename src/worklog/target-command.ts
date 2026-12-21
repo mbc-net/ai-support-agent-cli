@@ -1,7 +1,7 @@
 import { getConfigDir } from '../config-manager'
 
 import { DestinationRule, DestinationSpec, isNoRecord, TargetSpec, validateTargetSpec, VISIBILITIES, WorklogVisibility } from './destination-config'
-import { decideDestination, DestinationDecision, loadRepositoryConfig, loadUserConfig } from './destination'
+import { decideDestination, DestinationDecision, findRepositoryConfig, loadRepositoryConfig, loadUserConfig } from './destination'
 import { setFolderRule } from './folder-rule'
 import { isValidSessionId, lookupSessionTarget, readSessionTargets, removeSessionTarget, setSessionTarget } from './session-targets'
 import { markTranscriptEvidenceGap } from './transcript-evidence'
@@ -176,7 +176,7 @@ async function runRepositoryTarget(options: WorklogTargetOptions, context: Workl
   if (requestedTarget(options)) throw new Error('--tenant, --project, --visibility and --no-record need --session or --folder')
   if (options.clear) throw new Error('--clear needs --session')
   const userConfig = loadUserConfig(configDir)
-  const repositoryConfig = loadRepositoryConfig(context.repoRoot, readTrust(configDir))
+  const repositoryConfig = findRepositoryConfig(context.cwd, context.repoRoot, readTrust(configDir))
   const decision = decideDestination(
     { sessionTarget: { status: 'none' }, userConfig, repositoryConfig },
     { cwd: context.cwd, gitRemote: context.gitRemote, gitRemoteUnknown: context.gitRemoteUnknown, resumedElsewhere: false },

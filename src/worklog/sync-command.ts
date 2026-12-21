@@ -10,7 +10,7 @@ import { observeServerClock, parseCaptureClock, projectCaptureTime, readCaptureC
 import { saveWorklogLink } from './conversation-link'
 import { loadWorklogCredential } from './credentials'
 import { validateDestinationSpec, worklogDestinationHeaders } from './destination-config'
-import { decidePendingRecord, discardUnrecordedPending } from './pending-records'
+import { decidePendingRecord, discardUnrecordedPending, refreshUnreadRepositories } from './pending-records'
 import { refreshWorklogProjects } from './projects'
 import { isWorklogSessionId } from './hook-input'
 import { isValidSessionId } from './session-targets'
@@ -730,9 +730,10 @@ async function synchronizeQueue(configDir: string, apiUrl: string, retryFailed: 
 }
 
 /** A failure leaves the records held. It must not keep the others from being sent. */
-function cleanHeldRecords(configDir: string): void {
+async function updateHeldRecords(configDir: string): Promise<void> {
   const records = (count: number) => `${count} held ${count === 1 ? 'record' : 'records'} that the current settings do not record`
   try {
+    await refreshUnreadRepositories(configDir)
     const { deleted, failures } = discardUnrecordedPending(configDir)
     if (deleted) process.stdout.write(`Deleted ${records(deleted)}.\n`)
     if (failures.length) process.stderr.write(`${records(failures.length)} could not be deleted: ${failures[0]}\n`)
@@ -745,7 +746,7 @@ async function sync(configDir: string, retryFailed: boolean): Promise<void> {
   const config = readSmallJsonFile(userConfigPath(configDir))
   if (config.status === 'missing') return
   if (config.status !== 'ok' || !isPlainObject(config.value)) throw new Error('Invalid worklog configuration')
-  cleanHeldRecords(configDir)
+  await updateHeldRecords(configDir)
   let pruned = false
   const prune = (now: number | null, confirmed = true) => {
     pruned = true

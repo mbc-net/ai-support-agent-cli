@@ -4,9 +4,9 @@ import * as path from 'path'
 
 import { getConfigDir } from '../config-manager'
 import { limitCwdLabel, worklogCwdLabel } from './cwd-label'
-import { type DestinationDecision, resolveDestination } from './destination'
+import { decideDestination, type DestinationDecision, loadDestinationSources, type ResolveDestinationInput } from './destination'
 import { getWorklogDevice } from './device'
-import { readWorklogGit, readWorklogRepository } from './git-repository'
+import { readWorklogFolder, readWorklogGit } from './git-repository'
 import { isWorklogSessionId, parseWorklogHookInput, WorklogHookInput } from './hook-input'
 import { projectCaptureTime, readCaptureClock, readServerClock } from './clock'
 import { redactEventFields } from './redaction'
@@ -122,6 +122,24 @@ function wouldBeResumed(configDir: string, tool: WorklogTool, sessionId: string)
   return marker.status !== 'ok' || !isPlainObject(marker.value) || marker.value.fresh !== true
 }
 
+/**
+ * Decide a record, and remember for the session that a repository has settings:
+ * they still count when the folder is gone at the next event. The marker is
+ * only a flag, so that it names no folder.
+ */
+function decideRecord(input: ResolveDestinationInput & { configDir: string }): { decision: DestinationDecision; repositoryConfigSeen: boolean } {
+  const marker = path.join(sessionsDir(input.configDir), `${input.sessionId}.repository-config`)
+  const seen = fs.lstatSync(marker, { throwIfNoEntry: false }) !== undefined
+  const sources = loadDestinationSources({ ...input, repositoryConfigSeen: seen })
+  const decision = decideDestination(sources, input)
+  const repositoryConfigSeen = seen || sources.repositoryConfig.status !== 'missing'
+  if (repositoryConfigSeen && !seen && decision.status !== 'skipped') {
+    ensureWorklogDir(path.dirname(marker))
+    fs.writeFileSync(marker, '', { mode: WORKLOG_FILE_MODE })
+  }
+  return { decision, repositoryConfigSeen }
+}
+
 /** The decision that records of the started session get. Failures only affect the message. */
 async function sessionStartOutcome(
   configDir: string, sourceTools: readonly WorklogTool[], input: Record<string, unknown>,
@@ -133,10 +151,10 @@ async function sessionStartOutcome(
   const tools = tool === undefined ? sourceTools : sourceTools.filter(candidate => candidate === tool)
   if (!tools.length) return undefined
   try {
-    const repository = await readWorklogRepository(cwd)
+    const { cwdId, ...repository } = await readWorklogFolder(cwd)
     const resumedElsewhere = tools.every(candidate => wouldBeResumed(configDir, candidate, sessionId))
-    const decision = resolveDestination({
-      configDir, ...repository, cwd, sessionId, resumedElsewhere,
+    const { decision } = decideRecord({
+      configDir, ...repository, cwd, sessionId, resumedElsewhere, folderWasMissing: cwdId === undefined,
     })
     return { event: 'SessionStart', sessionId, decision }
   } catch {
@@ -167,14 +185,15 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
     if (!hook || sources[hook.tool] !== source) return undefined
     undecided = hook
 
-    const [{ repoRoot, gitRemote, gitRemoteUnknown }, gitBranch, gitCommit] = await Promise.all([
-      readWorklogRepository(hook.cwd),
+    const [{ repoRoot, gitRemote, gitRemoteUnknown, cwdId, repoRootId }, gitBranch, gitCommit] = await Promise.all([
+      readWorklogFolder(hook.cwd),
       readWorklogGit(hook.cwd, 'symbolic-ref', '--quiet', '--short', 'HEAD'),
       readWorklogGit(hook.cwd, 'rev-parse', '--verify', 'HEAD'),
     ])
     const resumedElsewhere = isResumed(configDir, hook)
-    const target = resolveDestination({
+    const { decision: target, repositoryConfigSeen } = decideRecord({
       configDir, repoRoot, gitRemote, gitRemoteUnknown, cwd: hook.cwd, sessionId: hook.sessionId, resumedElsewhere,
+      folderWasMissing: cwdId === undefined,
     })
     undecided = undefined
     const outcome: WorklogHookOutcome = {
@@ -203,7 +222,11 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
       ...getWorklogDevice(configDir),
       ...(target.status === 'resolved' ? { destination: target.destination } : {
         pendingReason: target.pendingReason,
-        routingContext: { cwd: hook.cwd, repoRoot, gitRemote, gitRemoteUnknown, resumedElsewhere },
+        routingContext: {
+          cwd: hook.cwd, repoRoot, gitRemote, gitRemoteUnknown, resumedElsewhere,
+          ...(cwdId === undefined ? { folderMissing: true } : { cwdId, repoRootId }),
+          ...(repositoryConfigSeen ? { repositoryConfigSeen } : {}), ...(target.unverified ? { unverified: true } : {}),
+        },
       }),
     })
     try {

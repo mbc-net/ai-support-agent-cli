@@ -37,7 +37,7 @@ function startMessage({ decision, sessionId }: WorklogHookOutcome): string {
   }
   if (decision.status === 'pending') {
     const message = pendingMessage(decision, sessionId)
-    return decision.pendingReason === 'no_matching_rule' ? `${message}\n${t('worklog.notice.sessionCommand', { sessionId })}` : message
+    return decision.pendingReason === 'no_matching_rule' && !decision.unverified ? `${message}\n${t('worklog.notice.sessionCommand', { sessionId })}` : message
   }
   const { subjectTenantCode, subjectProjectCode } = decision.destination
   if (subjectTenantCode === undefined) return t('worklog.notice.unclassified')
@@ -61,7 +61,9 @@ function pendingMessage(decision: Extract<DestinationDecision, { status: 'pendin
   const reason: PendingReason = decision.pendingReason
   switch (reason) {
     case 'resumed_elsewhere': return t('worklog.notice.pending.resumedElsewhere', { sessionId })
-    case 'no_matching_rule': return t('worklog.notice.pending.noMatchingRule')
+    case 'no_matching_rule': return decision.unverified
+      ? `${t('worklog.notice.pending.unverified')}\n${t('worklog.notice.sessionCommand', { sessionId })}`
+      : t('worklog.notice.pending.noMatchingRule')
     case 'repository_untrusted': return t('worklog.notice.pending.repositoryUntrusted')
     case 'invalid_repository_config': return t('worklog.notice.pending.invalidRepositoryConfig')
     case 'invalid_session_target': return t('worklog.notice.pending.invalidSessionTarget', { sessionId })
