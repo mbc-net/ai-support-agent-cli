@@ -9,7 +9,8 @@ import { atomicWriteFile } from '../utils'
 import { bindWorklogOwner, fetchWorklogIdentity, readWorklogOwner, requireWorklogOwner, WorklogIdentityError } from './account'
 import { loadWorklogCredential, saveWorklogCredential, WorklogCredentialUnavailableError } from './credentials'
 import { getWorklogDevice } from './device'
-import { isWorklogEventTimeUnverified, readDamagedReceiptRefs, worklogApiOrigin } from './sync-command'
+import { isWorklogEventTimeUnverified, worklogApiOrigin } from './sync-command'
+import { readDamagedReceiptRefs } from './unsent-records'
 import { projectCaptureTime, readCaptureClock, readServerClock } from './clock'
 import { isWorklogRetryPending, readWorklogRetry } from './sync-retry'
 import { acquireWorklogSyncLock } from './sync-lock'
@@ -21,6 +22,8 @@ import {
   userConfigPath, writeWorklogJson,
 } from './worklog-files'
 import { validateRuleFile } from './destination-config'
+import { loadUserConfig } from './destination'
+import { countUnrecorded } from './unrecorded'
 import { display } from './target-command'
 
 const LABEL = 'com.ai-support-agent.worklog.sync'
@@ -288,10 +291,14 @@ export function runWorklogStatus(): void {
   const receipt = readSmallJsonFile(syncStatePath(configDir))
   const deferredBatches = deferredSyncReceipts(configDir).length
   const config = readSmallJsonFile(userConfigPath(configDir))
+  const user = loadUserConfig(configDir)
   const hookSource = config.status === 'ok' && isPlainObject(config.value) ? config.value.hookSource : undefined
   process.stdout.write(`${JSON.stringify({
     configured: config.status === 'ok',
     hookEnabled: isPlainObject(hookSource) && ['claude_code', 'codex'].some(tool => typeof hookSource[tool] === 'string'),
+    defaultConfigured: user.status === 'ok' && user.file.default !== undefined,
+    // What happens to a record that no rule matches. Null when the settings cannot be used.
+    unmatched: user.status !== 'ok' ? null : user.file.default ? 'default' : user.file.unmatched ?? 'hold',
     endpointConfigured: endpoint.status === 'ok',
     scheduleConfigured: currentScheduleStatus(configDir),
     queued: incomingEvents.length - pending - heldByDamagedReceipt - heldForUnverifiedTime,
@@ -303,6 +310,7 @@ export function runWorklogStatus(): void {
     pendingReasons: Object.fromEntries(pendingReasons),
     unmatchedDirectories: [...unmatchedDirectories].sort().slice(0, MAX_UNMATCHED_DIRECTORIES),
     unmatchedDirectoriesOmitted: Math.max(0, unmatchedDirectories.size - MAX_UNMATCHED_DIRECTORIES),
+    unrecorded: countUnrecorded(configDir),
     rejected: countJsonFiles(spoolRejectedDir(configDir)),
     retentionDrops: readWorklogRetention(configDir),
     transcripts: readTranscriptSyncStatus(configDir),

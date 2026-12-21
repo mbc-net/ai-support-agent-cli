@@ -6,6 +6,9 @@ import {
   DestinationRuleFile,
   DestinationSpec,
   findMatchingRule,
+  findNoRecordRule,
+  findRuleByRealPath,
+  isNoRecord,
   MatchContext,
   validateRuleFile,
   WorklogDestination,
@@ -19,14 +22,24 @@ import { readSmallJsonFile, repoConfigPath, userConfigPath } from './worklog-fil
  *
  * Rules are evaluated in this order and the first one that applies decides:
  *
+ * Before all of them, a `record: false` target of the session skips the record:
+ * nothing is stored. Unless the session has a target of its own, a record is
+ * also skipped, whatever the other rules or holds say, when
+ * - any user rule with `record: false` matches, wherever it is in the file (if
+ *   such a rule cannot be compared with the directory, the record is held), or
+ * - no user rule matches and the user's `worklog.json` has `unmatched: skip`.
+ *   This has to be certain: rules are also compared by real path, and the
+ *   record is held when a rule cannot be compared.
+ *
  * 0. A session resumed from another terminal (`resumedElsewhere`) stays
- *    pending (`resumed_elsewhere`). Only rule 1 can resolve it; rules 2–4 are
+ *    pending (`resumed_elsewhere`). Only rule 1 can resolve it; rules 2–5 are
  *    never consulted, also when `worklog sync` decides pending records again.
  * 1. The session's entry in `session-targets.json`.
  * 2. The first matching rule of the user's `worklog.json`.
  * 3. The first matching rule of the repository's `.ai-support-agent/worklog.json`.
- * 4. Otherwise `internal` with no subject (unclassified), or pending
- *    (`no_matching_rule`) when the user's `worklog.json` has `unmatched: hold`.
+ * 4. The `default` of the user's `worklog.json`.
+ * 5. Otherwise pending (`no_matching_rule`), or `internal` with no subject
+ *    (unclassified) when the user's `worklog.json` has `unmatched: internal`.
  *
  * When the rule that applies cannot be used, the result is pending and the
  * next rule is NOT tried: an untrusted repository config or a settings file that cannot be read
@@ -34,7 +47,7 @@ import { readSmallJsonFile, repoConfigPath, userConfigPath } from './worklog-fil
  * record to the wrong place).
  */
 
-export type DestinationRuleSource = 'session' | 'user' | 'repository' | 'default'
+export type DestinationRuleSource = 'session' | 'user' | 'repository' | 'default' | 'unmatched'
 
 export const PENDING_REASONS = [
   'resumed_elsewhere',
@@ -59,6 +72,8 @@ export type DestinationDecision =
        */
       resolvedResumedElsewhere: boolean
     }
+  /** The user chose not to record this folder or session. */
+  | { status: 'skipped'; source: 'session' | 'user' | 'unmatched' }
   | {
       status: 'pending'
       pendingReason: PendingReason
@@ -102,27 +117,55 @@ function fromSpec(spec: DestinationSpec, source: DestinationRuleSource, resolved
   return { status: 'resolved', destination, source, resolvedResumedElsewhere }
 }
 
-/** Apply rules 0–4 to already loaded sources. No I/O. */
+/** Apply the rules to already loaded sources. */
 export function decideDestination(sources: DestinationSources, context: DestinationEventContext): DestinationDecision {
   // Rules 0 and 1.
   const target = sources.sessionTarget
+  if (target.status === 'ok') {
+    if (isNoRecord(target.entry)) return { status: 'skipped', source: 'session' }
+    return fromSpec(target.entry, 'session', context.resumedElsewhere)
+  }
+  const user = sources.userConfig
+  const noRecord = user.status === 'ok' ? findNoRecordRule(user.file.rules, context) : undefined
+  if (noRecord?.status === 'match') return { status: 'skipped', source: 'user' }
+  let userRule: DestinationSpec | undefined = user.status === 'ok' ? findMatchingRule(user.file, context) : undefined
+  let uncertain: { path?: string } | undefined
+  if (user.status === 'ok' && user.file.unmatched === 'skip' && !userRule) {
+    const found = findRuleByRealPath(user.file, context)
+    if (found.status === 'none') return { status: 'skipped', source: 'unmatched' }
+    if (found.status === 'match') userRule = found.rule
+    else uncertain = found
+  }
   if (target.status === 'invalid') {
     return { status: 'pending', pendingReason: 'invalid_session_target', source: 'session', detail: target.error }
   }
-  if (target.status === 'ok') return fromSpec(target.entry, 'session', context.resumedElsewhere)
   if (context.resumedElsewhere) {
     return { status: 'pending', pendingReason: 'resumed_elsewhere', detail: 'set a target with worklog target --session' }
   }
 
   // Rule 2.
-  const user = sources.userConfig
   if (user.status === 'invalid') {
     return { status: 'pending', pendingReason: 'invalid_user_config', source: 'user', detail: user.error }
   }
-  if (user.status === 'ok') {
-    const rule = findMatchingRule(user.file, context)
-    if (rule) return fromSpec(rule, 'user', false)
+  if (noRecord?.status === 'unknown') {
+    return {
+      status: 'pending', pendingReason: 'invalid_user_config', source: 'user',
+      detail: `worklog.json: cannot resolve the folder ${noRecord.path} of a rule with record: false`,
+    }
   }
+  if (uncertain?.path !== undefined) {
+    return {
+      status: 'pending', pendingReason: 'invalid_user_config', source: 'user',
+      detail: `worklog.json: cannot resolve the folder ${uncertain.path} of a rule`,
+    }
+  }
+  if (uncertain) {
+    return {
+      status: 'pending', pendingReason: 'no_matching_rule', source: 'user',
+      detail: 'the Git remote of this directory could not be read, so a gitRemote rule may apply; add a rule with its path to worklog.json',
+    }
+  }
+  if (userRule) return fromSpec(userRule, 'user', false)
 
   // Rule 3.
   const repo = sources.repositoryConfig
@@ -139,11 +182,10 @@ export function decideDestination(sources: DestinationSources, context: Destinat
     }
   }
 
-  // Rule 4.
-  if (user.status === 'ok' && user.file.unmatched === 'hold') {
-    return { status: 'pending', pendingReason: 'no_matching_rule', source: 'default', detail: 'add a rule for this directory to worklog.json' }
-  }
-  return { status: 'resolved', destination: { visibility: 'internal' }, source: 'default', resolvedResumedElsewhere: false }
+  // Rules 4 and 5.
+  if (user.status === 'ok' && user.file.default) return fromSpec(user.file.default, 'default', false)
+  if (user.status === 'ok' && user.file.unmatched === 'internal') return fromSpec({ visibility: 'internal' }, 'unmatched', false)
+  return { status: 'pending', pendingReason: 'no_matching_rule', source: 'unmatched', detail: 'add a rule for this directory or a default to worklog.json' }
 }
 
 export function loadUserConfig(configDir: string = getConfigDir()): UserConfigState {

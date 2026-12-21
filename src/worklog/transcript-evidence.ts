@@ -82,6 +82,19 @@ export function markTranscriptEvidenceGap(tool: Tool, sessionId: string, configD
   }
 }
 
+/** True once anything of the session was not recorded: its transcript is never sent. */
+export function hasTranscriptEvidenceGap(tool: Tool, sessionId: string, configDir = getConfigDir()): boolean {
+  return gapPaths(configDir, tool, sessionId).some(file => fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined)
+}
+
+/** Remove the evidence of a session whose transcript must not be sent. */
+export function forgetTranscriptEvidence(tool: Tool, sessionId: string, configDir = getConfigDir()): void {
+  const root = journalRoot(configDir)
+  if (!root) return
+  const directory = sessionDirectory(root, tool, sessionId)
+  if (secureDirectory(directory)) fs.rmSync(directory, { recursive: true, force: true })
+}
+
 function pruneGapMarkers(directory: string, now: number, protectedMarkers: Set<string>): void {
   if (!fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return
   for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
