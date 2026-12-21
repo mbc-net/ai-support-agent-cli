@@ -28,8 +28,7 @@ import { readSmallJsonFile, repoConfigPath, userConfigPath } from './worklog-fil
  * 4. Otherwise `internal` with no subject (unclassified).
  *
  * When the rule that applies cannot be used, the result is pending and the
- * next rule is NOT tried: an untrusted repository config, `visibility:
- * tenant` (not available in phase 1), or a settings file that cannot be read
+ * next rule is NOT tried: an untrusted repository config or a settings file that cannot be read
  * (the rule it would have given is unknown, so falling through could send the
  * record to the wrong place).
  */
@@ -38,7 +37,7 @@ export type DestinationRuleSource = 'session' | 'user' | 'repository' | 'default
 
 export const PENDING_REASONS = [
   'resumed_elsewhere',
-  'visibility_tenant',
+  'visibility_tenant', // Older spool entries are re-evaluated with the current rules.
   'repository_untrusted',
   'invalid_session_target',
   'invalid_user_config',
@@ -95,10 +94,7 @@ export interface DestinationEventContext extends MatchContext {
 }
 
 function fromSpec(spec: DestinationSpec, source: DestinationRuleSource, resolvedResumedElsewhere: boolean): DestinationDecision {
-  if (spec.visibility !== 'internal') {
-    return { status: 'pending', pendingReason: 'visibility_tenant', source, detail: 'visibility "tenant" is not available yet' }
-  }
-  const destination: WorklogDestination = { visibility: 'internal' }
+  const destination: WorklogDestination = { visibility: spec.visibility }
   if (spec.subjectTenantCode !== undefined) destination.subjectTenantCode = spec.subjectTenantCode
   if (spec.subjectProjectCode !== undefined) destination.subjectProjectCode = spec.subjectProjectCode
   return { status: 'resolved', destination, source, resolvedResumedElsewhere }

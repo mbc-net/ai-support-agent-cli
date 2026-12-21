@@ -9,18 +9,16 @@ import { isPlainObject } from './worklog-files'
  * (`worklog.json`, the repository's `.ai-support-agent/worklog.json` and the
  * entries of `session-targets.json`).
  *
- * Validation only checks the shape. Whether a destination may be used (for
- * example `visibility: tenant`, which phase 1 does not offer) is decided by
- * the destination rules in destination.ts.
+ * The CLI validates the shape and resolves rules. The API authorizes delivery.
  */
 
-/** `tenant` is accepted in the files but is not usable in phase 1. */
+/** Supported visibility values. */
 export const VISIBILITIES = ['internal', 'tenant'] as const
 export type WorklogVisibility = (typeof VISIBILITIES)[number]
 
-/** A destination that may be written to the spool (phase 1: internal only). */
+/** A destination that may be written to the spool. */
 export interface WorklogDestination {
-  visibility: 'internal'
+  visibility: WorklogVisibility
   subjectTenantCode?: string
   subjectProjectCode?: string
 }
@@ -52,6 +50,7 @@ export interface DestinationRuleFile {
  * Codes are sent as HTTP header values, so only a conservative character set
  * is accepted here. The server validates them again.
  */
+const PROJECT_CODE_PATTERN = /^[A-Za-z0-9._-]{1,128}$/
 export const CODE_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
 export const MAX_RULES = 1000
 // Paths are shown to the user by `worklog target`; no terminal control sequences.
@@ -78,10 +77,16 @@ function validateDestinationFields(value: Record<string, unknown>): ValidationRe
   if (!VISIBILITIES.includes(visibility as WorklogVisibility)) {
     return { ok: false, error: `visibility must be one of ${VISIBILITIES.join(', ')}` }
   }
-  for (const [name, code] of [['subjectTenantCode', subjectTenantCode], ['subjectProjectCode', subjectProjectCode]] as const) {
-    if (code !== undefined && (typeof code !== 'string' || !CODE_PATTERN.test(code))) {
-      return { ok: false, error: `${name} must match ${CODE_PATTERN.source}` }
+  for (const [name, code, pattern] of [
+    ['subjectTenantCode', subjectTenantCode, CODE_PATTERN],
+    ['subjectProjectCode', subjectProjectCode, PROJECT_CODE_PATTERN],
+  ] as const) {
+    if (code !== undefined && (typeof code !== 'string' || !pattern.test(code))) {
+      return { ok: false, error: `${name} must match ${pattern.source}` }
     }
+  }
+  if (visibility === 'tenant' && subjectTenantCode === undefined) {
+    return { ok: false, error: 'tenant visibility requires subjectTenantCode' }
   }
   if (subjectProjectCode !== undefined && subjectTenantCode === undefined) {
     return { ok: false, error: 'subjectProjectCode requires subjectTenantCode' }
@@ -197,4 +202,12 @@ export function toDestinationSpec(value: DestinationSpec): DestinationSpec {
   if (value.subjectTenantCode !== undefined) spec.subjectTenantCode = value.subjectTenantCode
   if (value.subjectProjectCode !== undefined) spec.subjectProjectCode = value.subjectProjectCode
   return spec
+}
+
+export function worklogDestinationHeaders(destination: WorklogDestination): Record<string, string> {
+  const { subjectTenantCode, subjectProjectCode } = destination
+  const headers: Record<string, string> = { 'x-work-log-visibility': destination.visibility }
+  if (subjectTenantCode !== undefined) headers['x-work-log-subject-tenant-code'] = subjectTenantCode
+  if (subjectProjectCode !== undefined) headers['x-work-log-subject-project-code'] = subjectProjectCode
+  return headers
 }

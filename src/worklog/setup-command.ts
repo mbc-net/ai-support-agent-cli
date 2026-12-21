@@ -6,23 +6,25 @@ import * as path from 'path'
 import { escapeXml } from '../cli/service/escape-xml'
 import { getConfigDir } from '../config-manager'
 import { atomicWriteFile } from '../utils'
-import { saveWorklogCredential } from './credentials'
+import { bindWorklogOwner, fetchWorklogIdentity, readWorklogOwner, requireWorklogOwner, WorklogIdentityError } from './account'
+import { loadWorklogCredential, saveWorklogCredential, WorklogCredentialUnavailableError } from './credentials'
 import { getWorklogDevice } from './device'
-import { worklogApiOrigin } from './sync-command'
-import { readWorklogRetry } from './sync-retry'
+import { isWorklogEventTimeUnverified, readDamagedReceiptRefs, worklogApiOrigin } from './sync-command'
+import { projectCaptureTime, readCaptureClock, readServerClock } from './clock'
+import { isWorklogRetryPending, readWorklogRetry } from './sync-retry'
 import { acquireWorklogSyncLock } from './sync-lock'
 import { readWorklogRetention, WORKLOG_EVENT_FILE } from './spool-retention'
 import { readTranscriptSyncStatus } from './transcript-sync'
 import {
   endpointPath, hookMissingPath, isPlainObject, readSmallJsonFile,
-  ensureWorklogDir, schedulePath, spoolIncomingDir, spoolPendingDir, spoolRejectedDir, syncLockPath, syncStatePath,
+  deferredSyncDir, deferredSyncReceipts, ensureWorklogDir, schedulePath, spoolIncomingDir, spoolPendingDir, spoolRejectedDir, syncLockPath, syncStatePath,
   userConfigPath, writeWorklogJson,
 } from './worklog-files'
 import { validateRuleFile } from './destination-config'
 
 const LABEL = 'com.ai-support-agent.worklog.sync'
 
-export async function runWorklogLogin(apiUrlInput: string, deviceLabel?: string): Promise<void> {
+export async function runWorklogLogin(apiUrlInput: string, deviceLabel?: string, claimLegacyQueue = false, legacyOwner?: string): Promise<void> {
   const apiUrl = worklogApiOrigin(apiUrlInput)
   if (process.stdin.isTTY) throw new Error('Pass the worklog PAT through non-interactive standard input')
   let input = ''
@@ -43,6 +45,31 @@ export async function runWorklogLogin(apiUrlInput: string, deviceLabel?: string)
     if (existing.status !== 'missing' && (existing.status !== 'ok' || !isPlainObject(existing.value) || existing.value.apiUrl !== apiUrl)) {
       throw new Error('Use a separate configuration directory for a different worklog API origin')
     }
+    requireWorklogOwner(configDir, apiUrl, claimLegacyQueue)
+    const identity = await fetchWorklogIdentity(apiUrl, token)
+    if (legacyOwner !== undefined && (!claimLegacyQueue || legacyOwner !== identity.userId)) {
+      throw new Error('The confirmed legacy owner must match the authenticated user and requires --claim-legacy-queue')
+    }
+    if (existing.status === 'ok' && readWorklogOwner(configDir, apiUrl) === undefined) {
+      // Prefer verifying the installed credential, even when the user has confirmed the owner.
+      const previous = await loadWorklogCredential(apiUrl, configDir).catch(error => {
+        if (!(error instanceof WorklogCredentialUnavailableError) || legacyOwner === undefined) throw error
+        return undefined
+      })
+      let owner = identity
+      if (previous !== undefined && previous !== token) {
+        try {
+          owner = await fetchWorklogIdentity(apiUrl, previous)
+        } catch (error) {
+          if (!(error instanceof WorklogIdentityError) || ![401, 403].includes(error.status)) throw error
+          if (legacyOwner === undefined) {
+            throw new Error('The previous worklog credential was rejected; verify the previous owner and supply --legacy-owner <user-id>')
+          }
+        }
+      }
+      if (owner.userId !== identity.userId) throw new Error('Use a separate configuration directory for a different worklog account')
+    }
+    bindWorklogOwner(configDir, apiUrl, identity.userId)
     await saveWorklogCredential(apiUrl, configDir, token)
     getWorklogDevice(configDir, deviceLabel)
     writeWorklogJson(endpointPath(configDir), { apiUrl })
@@ -222,16 +249,33 @@ export function runWorklogStatus(): void {
   const configDir = existingConfigPath(requestedDir) ?? requestedDir
   const endpoint = readSmallJsonFile(endpointPath(configDir))
   const retry = readWorklogRetry(configDir)
-  const now = Date.now()
+  const clock = readServerClock(configDir)
+  const serverNow = projectCaptureTime(clock, readCaptureClock()) ?? clock?.serverTime
+  const now = serverNow ?? Date.now()
   const deferred = retry && endpoint.status === 'ok' && isPlainObject(endpoint.value) &&
-    endpoint.value.apiUrl === retry.origin && retry.retryAt > now && retry.retryAt - now <= 60 * 60 * 1000
+    endpoint.value.apiUrl === retry.origin && isWorklogRetryPending(retry, now)
+  const retryDate = deferred ? new Date(retry.retryAt) : undefined
   const incoming = spoolIncomingDir(configDir)
-  const pending = fs.existsSync(incoming) ? fs.readdirSync(incoming).filter(name => {
-    if (!WORKLOG_EVENT_FILE.test(name)) return false
+  const incomingEvents = fs.existsSync(incoming) ? fs.readdirSync(incoming).filter(name => WORKLOG_EVENT_FILE.test(name)) : []
+  const held = readDamagedReceiptRefs(configDir)
+  let heldByDamagedReceipt = 0
+  let heldForUnverifiedTime = 0
+  let pending = 0
+  for (const name of incomingEvents) {
+    if (!held || held.has(name)) {
+      heldByDamagedReceipt++
+      continue
+    }
     const event = readSmallJsonFile(path.join(incoming, name))
-    return event.status === 'ok' && isPlainObject(event.value) && typeof event.value.pendingReason === 'string'
-  }).length : 0
+    if (event.status !== 'ok' || !isPlainObject(event.value)) continue
+    if (clock && isWorklogEventTimeUnverified(event.value, clock, now)) heldForUnverifiedTime++
+    else if (typeof event.value.pendingReason === 'string') pending++
+  }
+  const deferredDir = deferredSyncDir(configDir)
+  const damagedReceipts = fs.lstatSync(deferredDir, { throwIfNoEntry: false })?.isDirectory()
+    ? fs.readdirSync(deferredDir, { withFileTypes: true }).filter(entry => entry.isFile() && /^[a-f0-9-]{36}\.damaged$/.test(entry.name)).length : 0
   const receipt = readSmallJsonFile(syncStatePath(configDir))
+  const deferredBatches = deferredSyncReceipts(configDir).length
   const config = readSmallJsonFile(userConfigPath(configDir))
   const hookSource = config.status === 'ok' && isPlainObject(config.value) ? config.value.hookSource : undefined
   process.stdout.write(`${JSON.stringify({
@@ -239,13 +283,18 @@ export function runWorklogStatus(): void {
     hookEnabled: isPlainObject(hookSource) && ['claude_code', 'codex'].some(tool => typeof hookSource[tool] === 'string'),
     endpointConfigured: endpoint.status === 'ok',
     scheduleConfigured: currentScheduleStatus(configDir),
-    queued: countJsonFiles(incoming) - pending,
+    queued: incomingEvents.length - pending - heldByDamagedReceipt - heldForUnverifiedTime,
+    heldByDamagedReceipt,
+    damagedReceiptRefsInvalid: held === undefined,
+    heldForUnverifiedTime,
+    damagedReceipts,
     pending: pending + countJsonFiles(spoolPendingDir(configDir)),
     rejected: countJsonFiles(spoolRejectedDir(configDir)),
     retentionDrops: readWorklogRetention(configDir),
     transcripts: readTranscriptSyncStatus(configDir),
-    nextRetryAt: deferred ? new Date(retry.retryAt).toISOString() : null,
-    batches: Number(receipt.status === 'ok' && isPlainObject(receipt.value) && typeof receipt.value.batchId === 'string'),
+    nextRetryAt: retryDate?.toJSON() ?? null,
+    batches: Number(receipt.status === 'ok' && isPlainObject(receipt.value) && typeof receipt.value.batchId === 'string') + deferredBatches,
+    deferredBatches,
     hookCliMissing: fs.existsSync(hookMissingPath(configDir)),
   }, null, 2)}\n`)
 }

@@ -47,8 +47,10 @@ export function registerWorklogCommands(program: Command): void {
     }
   })
   worklog.command('login').requiredOption('--api-url <url>').option('--device-label <label>')
-    .action((options: { apiUrl: string; deviceLabel?: string }) => reportFailure(
-      () => runWorklogLogin(options.apiUrl, options.deviceLabel),
+    .option('--claim-legacy-queue', 'Confirm that the existing local logs belong to this account')
+    .option('--legacy-owner <user-id>', 'Independently confirmed owner of the legacy queue when the old token is rejected')
+    .action((options: { apiUrl: string; deviceLabel?: string; claimLegacyQueue?: boolean; legacyOwner?: string }) => reportFailure(
+      () => runWorklogLogin(options.apiUrl, options.deviceLabel, options.claimLegacyQueue, options.legacyOwner),
     )())
   worklog.command('install').option('--no-plugin').requiredOption('--source <name>')
     .action((options: { plugin: boolean; source: string }) => reportFailure(() => {
