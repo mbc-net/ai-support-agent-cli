@@ -300,6 +300,7 @@
   "worklog.notice.link": "AI作業履歴: {{url}}",
   "worklog.notice.pending.resumedElsewhere": "AI作業履歴: 保留中（別の端末から再開した会話）。宛先の指定: ai-support-agent worklog target --session {{sessionId}} --visibility internal（案件なら --tenant・--project を付けてください）",
   "worklog.notice.pending.noMatchingRule": "AI作業履歴: 保留中（未登録のフォルダー）。worklog.json に登録してください",
+  "worklog.notice.pending.unverified": "AI作業履歴: 保留中（どの規則に当たるか確認できません。フォルダーが無いか、Git で読めない状態です）。フォルダーを読めるようになるか、宛先を指定すると送ります",
   "worklog.notice.pending.repositoryUntrusted": "AI作業履歴: 保留中（未確認のリポジトリ設定）。このフォルダーで確認: ai-support-agent worklog target",
   "worklog.notice.pending.invalidRepositoryConfig": "AI作業履歴: 保留中（リポジトリの設定に誤りがあります）。このフォルダーで詳細を確認: ai-support-agent worklog target",
   "worklog.notice.pending.invalidSessionTarget": "AI作業履歴: 保留中（session-targets.json の設定に誤りがあります）。詳細の確認: ai-support-agent worklog target --session {{sessionId}}",

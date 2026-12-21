@@ -6,11 +6,14 @@ import * as path from 'node:path'
 import { runWorklogHook } from '../../src/worklog/hook-command'
 import * as evidence from '../../src/worklog/transcript-evidence'
 import { countDroppedArtifactLinks, pruneArtifactState } from '../../src/worklog/artifact-transcript'
+import { decidePendingRecord, refreshUnreadRepositories } from '../../src/worklog/pending-records'
 import * as transcriptFile from '../../src/worklog/transcript-file'
 import { runWorklogTarget } from '../../src/worklog/target-command'
 import { discardUnsentRecords } from '../../src/worklog/unsent-records'
 import * as files from '../../src/worklog/worklog-files'
 
+// The namespace import cannot be spied on.
+const realFs = jest.requireActual<typeof import('node:fs')>('node:fs')
 const { hookErrorsPath, spoolIncomingDir, userConfigPath, worklogDir, writeWorklogJson } = files
 
 /*
@@ -443,12 +446,93 @@ describe('links to pages that an AI tool made', () => {
           await prompt({ cwd: other })
           append([...madeIn(other, 'o1'), ...madeIn(work, 'w1')])
           fs.rmSync(other, { recursive: true })
-          expect(await stop({ cwd: other })).toMatchObject({ text: 'done', destination: destination('ONE'), artifactLinks: [link('o1'), link('w1')] })
-          // Without a default, both wait for a decision.
+          expect(await stop({ cwd: other })).toMatchObject({ text: 'done', pendingReason: 'no_matching_rule', routingContext: { cwd: other }, artifactLinks: [link('o1')] })
+          // Without a default too, both wait for the same decision.
           configure({ ...byRemote, default: undefined })
           await prompt({ cwd: other })
           append([...madeIn(other, 'o2'), ...madeIn(work, 'w2')])
           expect(await stop({ cwd: other })).toMatchObject({ pendingReason: 'no_matching_rule', artifactLinks: [link('o2')] })
+        })
+
+        // Pages can be made long before the end of the reply. The folder may be another one by then.
+        describe('because it was replaced after the page was made', () => {
+          const later = () => { const end = Date.now() + 5; while (Date.now() < end) { /* The times have milliseconds. */ } }
+          const noRecord = (folder: string) => configure({ rules: [{ match: { path: folder }, record: false }] })
+          let alias: string
+          beforeEach(() => {
+            alias = path.join(root, 'alias')
+            fs.symlinkSync(other, alias)
+          })
+          const relink = () => {
+            later()
+            fs.rmSync(alias)
+            fs.mkdirSync(path.join(root, 'third'), { recursive: true })
+            fs.symlinkSync(path.join(root, 'third'), alias)
+          }
+
+          it.each<[string, () => void]>([
+            ['a new folder', () => { fs.rmSync(other, { recursive: true }); later(); fs.mkdirSync(other) }],
+            ['another repository', () => { fs.rmSync(other, { recursive: true }); later(); execFileSync('git', ['init', '-q', other]) }],
+          ])('leaves them out when it is %s', async (_label, change) => {
+            configure(byRemote)
+            expect(await linksAfter(other, change)).toEqual([link('w1')])
+          })
+
+          it('leaves them out when a link leads elsewhere, in the page or in a rule', async () => {
+            noRecord(other)
+            expect(await linksAfter(alias, relink)).toEqual([link('w1')])
+            fs.rmSync(alias)
+            fs.symlinkSync(other, alias)
+            noRecord(alias)
+            expect(await linksAfter(other, relink)).toEqual([link('w1')])
+          })
+
+          it('leaves them out also when the reply itself ends in the new folder', async () => {
+            noRecord(other)
+            await begin()
+            append(madeIn(alias, 'hidden'))
+            relink()
+            const event = await stop({ cwd: alias })
+            expect(event).toMatchObject({ destination: destination('ONE') })
+            expect(event).not.toHaveProperty('artifactLinks')
+          })
+
+          it('leaves them out on a volume that does not store when a folder was made, except those of the folder of the reply', async () => {
+            const { statSync } = realFs
+            jest.spyOn(realFs, 'statSync').mockImplementation(((file: string, options?: fs.StatSyncOptions) => {
+              const stat = statSync(file, options)
+              return options?.bigint && stat ? Object.assign(stat, { birthtimeNs: 0n }) : stat
+            }) as typeof statSync)
+            expect(await linksAfter(other, () => undefined)).toEqual([link('w1')])
+          })
+        })
+
+        it('sends the links of a held reply where the reply goes', async () => {
+          configure(byRemote)
+          await start()
+          await prompt({ cwd: other })
+          append(madeIn(other, 'o1'))
+          fs.rmSync(other, { recursive: true })
+          const event = await stop({ cwd: other }) as Record<string, unknown>
+          expect(decidePendingRecord(configDir, event)).toMatchObject({ status: 'pending' })
+          await runWorklogTarget({ session: sessionId, visibility: 'internal', tenant: 'example', project: 'TWO' }, { cwd: work, configDir, out: () => undefined, confirm: async () => true })
+          expect(decidePendingRecord(configDir, event)).toMatchObject({ status: 'resolved', destination: destination('TWO') })
+          expect(event.artifactLinks).toEqual([link('o1')])
+        })
+
+        it('keeps the links when the repository of a held reply is read again', async () => {
+          configure(byRemote)
+          await start()
+          await prompt({ cwd: other })
+          append(madeIn(other, 'o1'))
+          useGit('exit 128')
+          const event = await stop({ cwd: other })
+          expect(event).toMatchObject({ pendingReason: 'no_matching_rule', artifactLinks: [link('o1')] })
+          process.env.PATH = previousEnv.PATH
+          await refreshUnreadRepositories(configDir)
+          const again = JSON.parse(fs.readFileSync(path.join(spoolIncomingDir(configDir), `${event?.eventId}.json`), 'utf8'))
+          expect(decidePendingRecord(configDir, again)).toMatchObject({ status: 'resolved', destination: destination('TWO') })
+          expect(again.artifactLinks).toEqual([link('o1')])
         })
 
         it('has no links when the prompt of the reply was not recorded, also when its folder is gone', async () => {

@@ -270,6 +270,7 @@ export function runWorklogStatus(): void {
   let pending = 0
   const pendingReasons = new Map<string, number>()
   const unmatchedDirectories = new Set<string>()
+  const unverifiedDirectories = new Set<string>()
   for (const name of incomingEvents) {
     if (!held || held.has(name)) {
       heldByDamagedReceipt++
@@ -283,7 +284,8 @@ export function runWorklogStatus(): void {
       pending++
       pendingReasons.set(pendingReason, (pendingReasons.get(pendingReason) ?? 0) + 1)
       if (pendingReason === 'no_matching_rule' && isPlainObject(routingContext) && typeof routingContext.cwd === 'string') {
-        unmatchedDirectories.add(display(routingContext.cwd))
+        const directories = routingContext.unverified === true ? unverifiedDirectories : unmatchedDirectories
+        directories.add(display(routingContext.cwd))
       }
     }
   }
@@ -312,6 +314,9 @@ export function runWorklogStatus(): void {
     pendingReasons: Object.fromEntries(pendingReasons),
     unmatchedDirectories: [...unmatchedDirectories].sort().slice(0, MAX_UNMATCHED_DIRECTORIES),
     unmatchedDirectoriesOmitted: Math.max(0, unmatchedDirectories.size - MAX_UNMATCHED_DIRECTORIES),
+    // A rule may match, but the directory, its Git remote or its repository could not be read.
+    unverifiedDirectories: [...unverifiedDirectories].sort().slice(0, MAX_UNMATCHED_DIRECTORIES),
+    unverifiedDirectoriesOmitted: Math.max(0, unverifiedDirectories.size - MAX_UNMATCHED_DIRECTORIES),
     unrecorded: countUnrecorded(configDir),
     // Links to pages beyond the limit of one reply.
     artifactLinksDropped: countDroppedArtifactLinks(configDir),

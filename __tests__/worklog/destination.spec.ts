@@ -275,7 +275,7 @@ describe('loading the settings', () => {
   })
 
   it('loadDestinationSources defaults to the CLI config directory', () => {
-    const sources = loadDestinationSources({ sessionId: 's' })
+    const sources = loadDestinationSources({ sessionId: 's', cwd: configDir })
     expect(sources.repositoryConfig).toEqual({ status: 'missing' })
   })
 })

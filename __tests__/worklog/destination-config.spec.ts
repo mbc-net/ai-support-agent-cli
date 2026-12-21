@@ -138,7 +138,8 @@ describe('ruleMatches / findMatchingRule', () => {
     [{ cwd: '/srvx' }, undefined],
     [{ cwd: '/', gitRemote: 'git@git.example.com:example-org/b.git' }, undefined],
   ])('%j -> %s', (context, tenant) => {
-    expect(findMatchingRule(rules.value, { ...context, homeDir: home })?.subjectTenantCode).toBe(tenant)
+    const found = findMatchingRule(rules.value, { ...context, homeDir: home })
+    expect(found.status === 'match' ? found.rule.subjectTenantCode : undefined).toBe(tenant)
   })
 
   it('compares the normalized remote of the event', () => {

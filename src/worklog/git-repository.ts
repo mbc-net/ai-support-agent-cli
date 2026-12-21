@@ -67,3 +67,66 @@ export async function readWorklogRepository(cwd: string): Promise<WorklogReposit
   const known = remote.exitCode === 0 || (remote.exitCode === 1 && root.output !== undefined) || isOutsideGit(cwd)
   return { repoRoot: root.output, gitRemote: normalizeGitRemote(remote.output), gitRemoteUnknown: !known }
 }
+
+/** A repository together with proof of which directories were read. */
+export interface WorklogFolder extends WorklogRepository {
+  /** Undefined when the directory was gone, or was replaced meanwhile. */
+  cwdId?: string
+  repoRootId?: string
+}
+
+/** The ID of a directory that exists but has no creation time, such as the root of an exFAT volume. */
+const UNIDENTIFIED = 'unidentified'
+
+/**
+ * Tells a directory from another one that is made at the same path later.
+ * Without the device number, which can change when the computer restarts.
+ */
+export function readFolderId(directory: string): string | undefined {
+  try {
+    const stat = fs.statSync(directory, { bigint: true })
+    if (!stat.isDirectory()) return undefined
+    return stat.birthtimeNs > 0n ? `${stat.ino}-${stat.birthtimeNs}` : UNIDENTIFIED
+  } catch {
+    return undefined
+  }
+}
+
+/** Whether a directory is certainly the one that had this ID. */
+export function isSameFolder(directory: string, id: unknown): boolean {
+  return id !== undefined && id !== UNIDENTIFIED && readFolderId(directory) === id
+}
+
+/**
+ * Whether a directory, or a directory or link on the way to it, was made after
+ * a time: the path then led somewhere else before. A directory that was moved
+ * to the path keeps the time when it was made and is not noticed.
+ */
+export function isMadeAfter(directory: string, time: number): boolean {
+  const paths = new Set<string>()
+  const add = (file: string) => {
+    for (let current = file; !paths.has(current); current = path.dirname(current)) paths.add(current)
+  }
+  add(path.resolve(directory))
+  try {
+    add(fs.realpathSync.native(directory))
+  } catch {
+    // What is left of the path still counts.
+  }
+  return [...paths].some(file => {
+    try {
+      return Math.floor(fs.lstatSync(file).birthtimeMs) > time
+    } catch {
+      return false
+    }
+  })
+}
+
+export async function readWorklogFolder(cwd: string): Promise<WorklogFolder> {
+  const cwdId = readFolderId(cwd)
+  const repository = await readWorklogRepository(cwd)
+  const repoRootId = repository.repoRoot === undefined ? undefined : readFolderId(repository.repoRoot)
+  // What Git reported may be about another directory.
+  if (cwdId === undefined || readFolderId(cwd) !== cwdId) return { gitRemoteUnknown: true }
+  return { ...repository, cwdId, repoRootId }
+}

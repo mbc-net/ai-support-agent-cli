@@ -6,6 +6,7 @@ import {
   ARTIFACT_TOOL_RULES, type ArtifactLink, findArtifactRule, MAX_EVENT_ARTIFACT_LINKS, mergeArtifactLinks, readArtifactLink,
 } from './artifact-links'
 import type { DestinationDecision } from './destination'
+import { isMadeAfter } from './git-repository'
 import type { WorklogHookInput } from './hook-input'
 import { isValidSessionId } from './session-targets'
 import { claudeTranscriptPath, openClaudeTranscript } from './transcript-file'
@@ -62,8 +63,12 @@ interface ArtifactState {
 
 interface FoundLink {
   cwd: string
+  at: number
   link: ArtifactLink
 }
+
+/** The destination that a record made in a folder at a time would have, if it is certain. */
+type DecideFolder = (cwd: string, since: number) => Promise<DestinationDecision | undefined>
 
 export interface CollectedArtifactLinks {
   links: ArtifactLink[]
@@ -125,13 +130,16 @@ function sameDestination(first: DestinationDecision, second: DestinationDecision
 
 /** Leave out pages made in a folder whose own records would not go where this reply goes. */
 async function selectLinks(
-  found: readonly FoundLink[], cwd: string, decision: DestinationDecision, decide: (cwd: string) => Promise<DestinationDecision | undefined>,
+  found: readonly FoundLink[], cwd: string, decision: DestinationDecision, decide: DecideFolder,
 ): Promise<ArtifactLink[]> {
   const others = [...new Set(found.map(entry => entry.cwd))].filter(folder => folder !== cwd).slice(0, MAX_FOLDERS)
-  const allowed = new Set([cwd])
+  // The reply is decided from what its folder is now. Pages from before that are left out, unless the folder does not matter.
+  const allowed = new Set<string>()
+  const madeAt = (folder: string) => Math.min(...found.filter(entry => entry.cwd === folder).map(entry => entry.at))
+  if (decision.source === 'session' || !isMadeAfter(cwd, madeAt(cwd))) allowed.add(cwd)
   if (decision.status === 'resolved') {
     await Promise.all(others.map(async folder => {
-      if (path.isAbsolute(folder) && !folder.includes('\0') && sameDestination(decision, await decide(folder))) allowed.add(folder)
+      if (path.isAbsolute(folder) && !folder.includes('\0') && sameDestination(decision, await decide(folder, madeAt(folder)))) allowed.add(folder)
     }))
   }
   return found.filter(entry => allowed.has(entry.cwd)).map(entry => entry.link)
@@ -220,7 +228,7 @@ export function beginArtifactReply(configDir: string, hook: Hook, promptAt: numb
  * destination that a record made in another folder would have, if it is certain.
  */
 export async function collectArtifactLinks(
-  configDir: string, hook: Hook, decision: DestinationDecision, decide: (cwd: string) => Promise<DestinationDecision | undefined>,
+  configDir: string, hook: Hook, decision: DestinationDecision, decide: DecideFolder,
 ): Promise<CollectedArtifactLinks | undefined> {
   if (!supports(hook) || hook.transcriptPath === undefined || hook.promptId === undefined) return undefined
   const file = statePath(configDir, hook.sessionId)
@@ -371,7 +379,7 @@ class TranscriptReader {
       for (const block of blocks) if (block.type === 'tool_use') this.openCall(block, row.cwd)
     } else if (row.promptId === this.state.promptId) {
       // `toolUseResult` does not say which result it belongs to.
-      for (const block of results) this.closeCall(block, row.cwd, results.length === 1 ? row.toolUseResult : undefined)
+      for (const block of results) this.closeCall(block, row.cwd, at, results.length === 1 ? row.toolUseResult : undefined)
     }
   }
 
@@ -385,7 +393,7 @@ class TranscriptReader {
     if (ids.length > MAX_OPEN_CALLS) delete open[ids[0]]
   }
 
-  private closeCall(block: Record<string, unknown>, cwd: string, details: unknown): void {
+  private closeCall(block: Record<string, unknown>, cwd: string, at: number, details: unknown): void {
     const { open } = this.state
     if (typeof block.tool_use_id !== 'string' || !Object.hasOwn(open, block.tool_use_id)) return
     const call = open[block.tool_use_id]
@@ -393,6 +401,6 @@ class TranscriptReader {
     const rule = ARTIFACT_TOOL_RULES.find(candidate => candidate.id === call.rule)
     if (!rule || block.is_error === true || call.folder !== folderHash(cwd)) return
     const link = readArtifactLink(rule, this.titles.get(block.tool_use_id), block.content, details)
-    if (link) this.found.push({ cwd, link })
+    if (link) this.found.push({ cwd, at, link })
   }
 }

@@ -7,6 +7,7 @@ import { getConfigDir } from '../../src/config-manager'
 import * as worklogAccount from '../../src/worklog/account'
 import * as worklogClock from '../../src/worklog/clock'
 import { CredentialStore } from '../../src/vault/credential-store'
+import { readFolderId } from '../../src/worklog/git-repository'
 import { runWorklogStatus } from '../../src/worklog/setup-command'
 import { setSessionTarget } from '../../src/worklog/session-targets'
 import * as unsentRecords from '../../src/worklog/unsent-records'
@@ -124,6 +125,19 @@ describe('worklog sync', () => {
       expect(sent()).not.toHaveProperty('artifactLinks')
     })
 
+    it('sends those of a held reply together with it to the destination that the user chose', async () => {
+      queue({ destination: undefined, pendingReason: 'no_matching_rule', routingContext: { cwd: '/work/gone', resumedElsewhere: false, gitRemoteUnknown: true, folderMissing: true, unverified: true } })
+      features(['artifact-links'])
+      await runWorklogSync()
+      expect(fetchMock).not.toHaveBeenCalled()
+      setSessionTarget('synthetic-session', { visibility: 'internal', subjectTenantCode: 'example', subjectProjectCode: 'CHOSEN' }, { configDir: dir })
+      fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+      await runWorklogSync()
+      expect(new Headers(fetchMock.mock.calls[0][1]?.headers).get('x-work-log-subject-project-code')).toBe('CHOSEN')
+      expect(sent()).toMatchObject({ text: 'synthetic', artifactLinks: [link] })
+      expect(sent()).not.toHaveProperty('routingContext')
+    })
+
     it('sends nothing but the agreed fields', async () => {
       queue({ artifactLinks: [{ ...link, local: '/work' }, { ...link, url: 'https://claude.ai/artifact/a1?key=1' }, { ...link, title: 1 }, 'x'] })
       features(['artifact-links'])
@@ -200,7 +214,7 @@ describe('worklog sync', () => {
     })
 
     it('deletes a record held for damaged settings that unmatched: skip does not record', async () => {
-      writeWorklogJson(eventPath, held('invalid_user_config'))
+      writeWorklogJson(eventPath, held('invalid_user_config', { routingContext: { cwd: dir, resumedElsewhere: false, cwdId: readFolderId(dir) } }))
       writeWorklogJson(userConfigPath(), { version: 1, rules: [], unmatched: 'skip' })
       await runWorklogSync()
       expect(fs.existsSync(eventPath)).toBe(false)
@@ -218,6 +232,28 @@ describe('worklog sync', () => {
       await runWorklogSync()
       expect(fs.existsSync(eventPath)).toBe(kept)
       expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('reads a repository again that git could not read, and keeps a record whose folder is gone from the default', async () => {
+      const gitRemote = 'https://git.example.com/example/app.git'
+      const { execFileSync } = jest.requireActual<typeof import('node:child_process')>('node:child_process')
+      const repository = path.join(dir, 'app')
+      execFileSync('git', ['init', '-q', repository])
+      execFileSync('git', ['-C', repository, 'remote', 'add', 'origin', gitRemote])
+      const goneId = '00000000-0000-7000-8000-0000000000bb'
+      const gonePath = path.join(path.dirname(eventPath), `${goneId}.json`)
+      const context = (folder: string) => ({ routingContext: { cwd: folder, resumedElsewhere: false, gitRemoteUnknown: true, unverified: true, ...(readFolderId(folder) ? { cwdId: readFolderId(folder) } : { folderMissing: true }) } })
+      writeWorklogJson(eventPath, held('no_matching_rule', context(repository)))
+      writeWorklogJson(gonePath, held('no_matching_rule', { eventId: goneId, ...context(path.join(dir, 'gone')) }))
+      const to = (project: string) => ({ visibility: 'internal', subjectTenantCode: 'example', subjectProjectCode: project })
+      writeWorklogJson(userConfigPath(), { version: 1, rules: [{ match: { gitRemote }, ...to('APP') }], default: to('DEFAULT') })
+      fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+      await runWorklogSync()
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const request = fetchMock.mock.calls[0][1]
+      expect(new Headers(request?.headers).get('x-work-log-subject-project-code')).toBe('APP')
+      expect(gunzipSync(request?.body as Buffer).toString()).not.toMatch(/routingContext|unverified|cwdId|repoRootId/)
+      expect(fs.existsSync(gonePath)).toBe(true)
     })
 
     it('sends the other records when the held ones cannot be examined', async () => {
