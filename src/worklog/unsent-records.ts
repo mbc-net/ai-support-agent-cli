@@ -1,6 +1,7 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 
+import { forgetArtifactState } from './artifact-transcript'
 import { WORKLOG_EVENT_FILE } from './spool-retention'
 import { acquireWorklogSyncLock } from './sync-lock'
 import { forgetTranscriptEvidence } from './transcript-evidence'
@@ -80,6 +81,7 @@ export function discardUnsentRecords(configDir: string, sessionId: string): Sess
     if (!records) throw new Error('Nothing was deleted: cannot tell which records are being sent because a sync receipt is damaged')
     for (const file of records.unsent) fs.rmSync(file, { force: true })
     for (const tool of ['claude_code', 'codex'] as const) forgetTranscriptEvidence(tool, sessionId, configDir)
+    forgetArtifactState(configDir, sessionId)
     return records
   } finally {
     release()

@@ -1,5 +1,6 @@
 import { getConfigDir } from '../config-manager'
 
+import { forgetArtifactState } from './artifact-transcript'
 import { DestinationRule, DestinationSpec, isNoRecord, TargetSpec, validateTargetSpec, VISIBILITIES, WorklogVisibility } from './destination-config'
 import { decideDestination, DestinationDecision, loadRepositoryConfig, loadUserConfig } from './destination'
 import { setFolderRule } from './folder-rule'
@@ -124,6 +125,7 @@ function runSessionTarget(sessionId: string, options: WorklogTargetOptions, cont
   if (isNoRecord(target)) {
     // The next hook would do this too, but the session may end without one.
     for (const tool of ['claude_code', 'codex'] as const) markTranscriptEvidenceGap(tool, sessionId, configDir)
+    forgetArtifactState(configDir, sessionId)
   }
   const entry = setSessionTarget(sessionId, target, { configDir, now: context.now })
   context.out(`Session ${sessionId}: ${formatDestination(entry)}`)

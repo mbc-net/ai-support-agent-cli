@@ -47,7 +47,7 @@
   "scripts": {
     "dev": "node --env-file-if-exists=.env --require ts-node/register src/index.ts",
     "server-setup:local-run": "node --env-file-if-exists=.env --require ts-node/register src/server-setup/server-setup-local-run.cli.ts",
-    "build": "tsc && cp src/worklog/redaction-rules.json dist/worklog/redaction-rules.json && cp -r src/locales dist/locales && cp -r src/plugin dist/plugin && chmod +x dist/plugin/hooks/scripts/*.sh",
+    "build": "tsc && cp src/worklog/redaction-rules.json dist/worklog/redaction-rules.json && cp src/worklog/artifact-tools.json dist/worklog/artifact-tools.json && cp -r src/locales dist/locales && cp -r src/plugin dist/plugin && chmod +x dist/plugin/hooks/scripts/*.sh",
     "prepublishOnly": "npm run build && npm test",
     "test": "jest",
     "test:cov": "jest --coverage",

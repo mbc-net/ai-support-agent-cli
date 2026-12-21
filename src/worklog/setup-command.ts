@@ -5,6 +5,7 @@ import * as path from 'path'
 
 import { escapeXml } from '../cli/service/escape-xml'
 import { getConfigDir } from '../config-manager'
+import { countDroppedArtifactLinks } from './artifact-transcript'
 import { atomicWriteFile } from '../utils'
 import { bindWorklogOwner, fetchWorklogIdentity, readWorklogOwner, requireWorklogOwner, WorklogIdentityError } from './account'
 import { loadWorklogCredential, saveWorklogCredential, WorklogCredentialUnavailableError } from './credentials'
@@ -311,6 +312,8 @@ export function runWorklogStatus(): void {
     unmatchedDirectories: [...unmatchedDirectories].sort().slice(0, MAX_UNMATCHED_DIRECTORIES),
     unmatchedDirectoriesOmitted: Math.max(0, unmatchedDirectories.size - MAX_UNMATCHED_DIRECTORIES),
     unrecorded: countUnrecorded(configDir),
+    // Links to pages beyond the limit of one reply.
+    artifactLinksDropped: countDroppedArtifactLinks(configDir),
     rejected: countJsonFiles(spoolRejectedDir(configDir)),
     retentionDrops: readWorklogRetention(configDir),
     transcripts: readTranscriptSyncStatus(configDir),

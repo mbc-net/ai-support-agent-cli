@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "urlPattern": "^https://claude\\.ai/artifact/[A-Za-z0-9_-]{1,128}$",
+  "tools": [
+    {
+      "id": "artifact-publish",
+      "tool": "claude_code",
+      "name": "Artifact",
+      "input": { "action": "publish" },
+      "provider": "claude",
+      "kind": "artifact",
+      "action": "upsert",
+      "result": "details",
+      "url": ["url"],
+      "resultTitle": "title"
+    },
+    {
+      "id": "artifact-delete",
+      "tool": "claude_code",
+      "name": "Artifact",
+      "input": { "action": "delete" },
+      "provider": "claude",
+      "kind": "artifact",
+      "action": "remove",
+      "result": "details",
+      "require": { "artifact_delete.deleted": true },
+      "url": ["artifact_delete.url"]
+    },
+    {
+      "id": "docs-batch",
+      "tool": "claude_code",
+      "name": "mcp__claude_ai_Claude_Docs__batch",
+      "input": {},
+      "inputAny": [
+        { "object": "container.create" },
+        { "list": "batch", "has": { "verb": "create", "object": "node" } },
+        { "list": "batch", "has": { "verb": "update", "ref.object": "node" } }
+      ],
+      "provider": "claude",
+      "kind": "doc",
+      "action": "upsert",
+      "result": "text",
+      "require": { "verdict": "allow" },
+      "url": ["frame.url", "frame.artifactUrl"],
+      "inputTitle": "container.create.name"
+    }
+  ]
+}

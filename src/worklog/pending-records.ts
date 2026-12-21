@@ -1,6 +1,7 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 
+import { forgetArtifactState } from './artifact-transcript'
 import { type DestinationDecision, PENDING_REASONS, type PendingReason, resolveDestination } from './destination'
 import { isNoRecord } from './destination-config'
 import { normalizeGitRemote } from './git-remote'
@@ -71,6 +72,7 @@ export function discardUnrecordedPending(configDir: string): { deleted: number; 
         markTranscriptEvidenceGap(tool, sessionId, configDir)
         forgetTranscriptEvidence(tool, sessionId, configDir)
       }
+      forgetArtifactState(configDir, sessionId)
       fs.unlinkSync(file)
       result.deleted++
       addUnrecorded(configDir)

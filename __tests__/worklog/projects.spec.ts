@@ -135,4 +135,11 @@ describe('worklog projects', () => {
     fetchMock.mockResolvedValue(Response.json({ userId: 'user-a', tokenId: 't', serverTime: now, ...fields }))
     expect((await fetchWorklogIdentity('https://api.example.test', 'token')).link).toEqual(link)
   })
+
+  it.each([
+    [{}, undefined], [{ features: 'artifact-links' }, undefined], [{ features: ['artifact-links', 1] }, ['artifact-links']],
+  ])('reads the features of the identity response %j', async (fields, features) => {
+    fetchMock.mockResolvedValue(Response.json({ userId: 'user-a', tokenId: 't', serverTime: now, ...fields }))
+    expect((await fetchWorklogIdentity('https://api.example.test', 'token')).features).toEqual(features)
+  })
 })

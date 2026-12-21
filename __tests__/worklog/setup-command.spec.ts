@@ -136,7 +136,7 @@ describe('worklog launch agent lifecycle', () => {
     writeWorklogJson(userConfigPath(), { version: 1, default: { visibility: 'internal', subjectTenantCode: 'example', subjectProjectCode: 'EXAMPLE' } })
     addUnrecorded(configDir)
     addUnrecorded(configDir)
-    expect(status()).toMatchObject({ defaultConfigured: true, unmatched: 'default', unrecorded: 2 })
+    expect(status()).toMatchObject({ defaultConfigured: true, unmatched: 'default', unrecorded: 2, artifactLinksDropped: 0 })
     writeWorklogJson(userConfigPath(), { version: 1, unmatched: 'skip' })
     expect(status()).toMatchObject({ defaultConfigured: false, unmatched: 'skip' })
     writeWorklogJson(userConfigPath(), { version: 1, unmatched: 'broken' })

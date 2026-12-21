@@ -20,6 +20,8 @@ export interface WorklogIdentity {
   serverTime: number
   /** Absent when the server does not provide usable values for conversation links. */
   link?: WorklogLink
+  /** What the server accepts besides the basic fields. */
+  features?: string[]
 }
 
 export async function fetchWorklogIdentity(origin: string, token: string): Promise<WorklogIdentity> {
@@ -43,7 +45,8 @@ export async function fetchWorklogIdentity(origin: string, token: string): Promi
     throw new Error('Invalid worklog identity response')
   }
   const link = parseWorklogLink(identity)
-  return { userId: identity.userId, tokenId: identity.tokenId, serverTime: identity.serverTime, ...(link ? { link } : {}) }
+  const features = Array.isArray(identity.features) ? identity.features.filter((name): name is string => typeof name === 'string') : []
+  return { userId: identity.userId, tokenId: identity.tokenId, serverTime: identity.serverTime, ...(link ? { link } : {}), ...(features.length ? { features } : {}) }
 }
 
 export async function verifyWorklogIdentity(

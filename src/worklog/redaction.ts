@@ -161,6 +161,15 @@ export function sanitizeDeviceLabel(label: string, table: CompiledRedactionTable
   return Array.from(redactText(cleaned, table)).slice(0, table.deviceLabelMaxCodePoints).join('')
 }
 
+const MAX_LINK_TITLE_CODE_POINTS = 200
+
+/** Title of a link to a page: like `deviceLabel`, with its own length. */
+export function redactLinkTitle(title: string, table: CompiledRedactionTable = REDACTION_TABLE): string {
+  table.deviceLabelRemove.lastIndex = 0
+  const cleaned = title.replace(table.deviceLabelRemove, '')
+  return Array.from(redactText(cleaned, table)).slice(0, MAX_LINK_TITLE_CODE_POINTS).join('').trim()
+}
+
 /** `gitRemote`: normalize (credentials, query, fragment removed), then redact. */
 export function redactGitRemote(value: string, table: CompiledRedactionTable = REDACTION_TABLE): string | undefined {
   const normalized = normalizeGitRemote(value)
