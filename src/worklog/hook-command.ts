@@ -1,10 +1,10 @@
 import { execFile } from 'child_process'
 import * as fs from 'fs'
-import * as os from 'os'
 import * as path from 'path'
 import { promisify } from 'util'
 
 import { getConfigDir } from '../config-manager'
+import { limitCwdLabel, worklogCwdLabel } from './cwd-label'
 import { resolveDestination } from './destination'
 import { getWorklogDevice } from './device'
 import { normalizeGitRemote } from './git-remote'
@@ -16,7 +16,7 @@ import { markTranscriptEvidenceGap, recordTranscriptEvent } from './transcript-e
 import { uuidv7 } from './uuidv7'
 import {
   appendJsonLine, hookErrorsPath, isPlainObject, readSmallJsonFile,
-  ensureWorklogDir, readSmallFile, sessionsDir, spoolIncomingDir, userConfigPath, WORKLOG_FILE_MODE, writeWorklogJson,
+  ensureWorklogDir, sessionsDir, spoolIncomingDir, userConfigPath, WORKLOG_FILE_MODE, writeWorklogJson,
 } from './worklog-files'
 
 const execFileAsync = promisify(execFile)
@@ -38,42 +38,31 @@ export async function readWorklogGit(cwd: string, ...args: string[]): Promise<st
   }
 }
 
-function firstClaudePrompt(hook: WorklogHookInput): boolean {
-  if (hook.tool !== 'claude_code' || hook.kind !== 'prompt' || !hook.transcriptPath) return false
-  if (!path.basename(hook.transcriptPath).endsWith(`${hook.sessionId}.jsonl`)) return false
-  try {
-    const root = fs.realpathSync(path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects'))
-    const transcript = fs.realpathSync(hook.transcriptPath)
-    if (!transcript.startsWith(root + path.sep) || transcript !== path.resolve(hook.transcriptPath)) return false
-    const result = readSmallFile(transcript, 1024 * 1024)
-    if (result.status !== 'ok') return false
-    const users = result.raw.toString('utf8').trim().split('\n').map(line => JSON.parse(line) as unknown)
-      .filter(value => isPlainObject(value) && value.type === 'user')
-    if (users.length !== 1 || !isPlainObject(users[0])) return false
-    const [turn] = users
-    return turn.sessionId === hook.sessionId && turn.parentUuid === null &&
-      isPlainObject(turn.message) && turn.message.content === hook.text
-  } catch {
-    return false
-  }
+type WorklogTool = WorklogHookInput['tool']
+
+// After /clear, Claude Code continues in a new session. Codex accepts only a startup.
+const freshStartSources: Record<WorklogTool, readonly unknown[]> = {
+  claude_code: ['startup', 'clear'],
+  codex: ['startup'],
 }
 
-function codexStartPath(configDir: string, sessionId: string): string {
-  return path.join(sessionsDir(configDir), `codex-${sessionId}.start.json`)
+function sessionStartPath(configDir: string, tool: WorklogTool, sessionId: string): string {
+  return path.join(sessionsDir(configDir), `${tool}-${sessionId}.start.json`)
 }
 
-function recordCodexStart(configDir: string, input: Record<string, unknown>): void {
+function recordSessionStart(configDir: string, tool: WorklogTool, input: Record<string, unknown>): void {
   const { session_id: sessionId, source, transcript_path: transcriptPath } = input
   if (!isWorklogSessionId(sessionId)) return
-  const marker = codexStartPath(configDir, sessionId)
+  const marker = sessionStartPath(configDir, tool, sessionId)
   if (source === 'resume' || source === 'fork') {
-    writeWorklogJson(marker, { fresh: false })
-  } else if (source === 'startup' && typeof transcriptPath === 'string' &&
+    writeWorklogJson(marker, { fresh: false, source })
+  } else if (freshStartSources[tool].includes(source) && typeof transcriptPath === 'string' &&
       !transcriptPath.includes('\0') && path.isAbsolute(transcriptPath)) {
     ensureWorklogDir(path.dirname(marker))
     try {
       fs.writeFileSync(marker, JSON.stringify({
         fresh: true,
+        source,
         startedAt: Date.now(),
         transcriptPath,
       }), { flag: 'wx', mode: WORKLOG_FILE_MODE })
@@ -83,14 +72,16 @@ function recordCodexStart(configDir: string, input: Record<string, unknown>): vo
   }
 }
 
-function firstCodexPrompt(configDir: string, hook: WorklogHookInput): boolean {
+function isFirstPrompt(configDir: string, hook: WorklogHookInput): boolean {
   if (hook.kind !== 'prompt') return false
-  const marker = readSmallJsonFile(codexStartPath(configDir, hook.sessionId))
+  const marker = readSmallJsonFile(sessionStartPath(configDir, hook.tool, hook.sessionId))
   if (marker.status !== 'ok' || !isPlainObject(marker.value) || marker.value.fresh !== true) return false
   const { startedAt, transcriptPath } = marker.value
+  if (typeof transcriptPath !== 'string' || !path.isAbsolute(transcriptPath) || transcriptPath !== hook.transcriptPath) return false
+  // Claude Code reports the start when it opens, which can be hours before the first prompt.
+  if (hook.tool === 'claude_code') return true
   const elapsed = typeof startedAt === 'number' ? Date.now() - startedAt : NaN
-  return elapsed >= 0 && elapsed <= CODEX_START_WINDOW_MS &&
-    typeof transcriptPath === 'string' && path.isAbsolute(transcriptPath) && transcriptPath === hook.transcriptPath
+  return elapsed >= 0 && elapsed <= CODEX_START_WINDOW_MS
 }
 
 function isResumed(configDir: string, hook: WorklogHookInput): boolean {
@@ -99,7 +90,7 @@ function isResumed(configDir: string, hook: WorklogHookInput): boolean {
   const existing = readSmallJsonFile(marker)
   if (existing.status === 'ok') return !isPlainObject(existing.value) || existing.value.fresh !== true
   if (existing.status !== 'missing') return true
-  const fresh = hook.tool === 'codex' ? firstCodexPrompt(configDir, hook) : firstClaudePrompt(hook)
+  const fresh = isFirstPrompt(configDir, hook)
   ensureWorklogDir(directory)
   try {
     fs.writeFileSync(marker, JSON.stringify({ fresh }), { flag: 'wx', mode: WORKLOG_FILE_MODE })
@@ -121,7 +112,10 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
     const sources = config.value.hookSource
     if (!isPlainObject(sources)) return
     if (isPlainObject(input) && input.hook_event_name === 'SessionStart') {
-      if (sources.codex === source) recordCodexStart(configDir, input)
+      // Session starts do not identify the tool, so keep one marker for each tool that uses this source.
+      for (const tool of ['claude_code', 'codex'] as const) {
+        if (sources[tool] === source) recordSessionStart(configDir, tool, input)
+      }
       return
     }
     const hook = parseWorklogHookInput(input)
@@ -150,7 +144,7 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
       captureClock, trustedCaptureTime,
       kind: hook.kind, state: hook.kind === 'prompt' ? 'working' : 'done', occurredAt,
       text: eventText ?? '', textMissing: eventText === undefined ? true : undefined,
-      cwdLabel: path.basename(hook.cwd), gitRemote, gitBranch,
+      cwdLabel: worklogCwdLabel(hook.cwd), gitRemote, gitBranch,
       gitCommit: gitCommit && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(gitCommit) ? gitCommit : undefined,
       ...getWorklogDevice(configDir),
       ...(target.status === 'resolved' ? { destination: target.destination } : {
@@ -167,7 +161,7 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
       markTranscriptEvidenceGap(hook.tool, hook.sessionId, configDir)
     }
     const text = new TextDecoder().decode(Buffer.from(event.text).subarray(0, 32 * 1024), { stream: true })
-    writeWorklogJson(path.join(spoolIncomingDir(configDir), `${eventId}.json`), { ...event, text })
+    writeWorklogJson(path.join(spoolIncomingDir(configDir), `${eventId}.json`), { ...event, text, cwdLabel: limitCwdLabel(event.cwdLabel) })
   } catch {
     try {
       appendJsonLine(hookErrorsPath(configDir), { occurredAt: new Date(wallTime).toISOString(), reason: 'hook_failed' })

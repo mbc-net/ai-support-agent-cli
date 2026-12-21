@@ -862,6 +862,44 @@ describe('worklog sync', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
+  describe('records held because no rule matches', () => {
+    beforeEach(() => {
+      writeWorklogJson(eventPath, {
+        eventId, sessionId: 'unmatched-session', occurredAt, text: 'synthetic',
+        pendingReason: 'no_matching_rule', routingContext: { cwd: dir, resumedElsewhere: false },
+      })
+      writeWorklogJson(userConfigPath(), { version: 1, rules: [], unmatched: 'hold' })
+    })
+
+    it('are sent to the project once a rule is added', async () => {
+      await runWorklogSync()
+      await runWorklogSync()
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(fs.existsSync(eventPath)).toBe(true)
+
+      const rule = { match: { path: dir }, visibility: 'internal', subjectTenantCode: 'tenant-1', subjectProjectCode: 'project-1' }
+      writeWorklogJson(userConfigPath(), { version: 1, rules: [rule], unmatched: 'hold' })
+      fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+      await runWorklogSync()
+      const [, request] = fetchMock.mock.calls[0]
+      expect(request?.headers).toMatchObject({
+        'x-work-log-visibility': 'internal', 'x-work-log-subject-tenant-code': 'tenant-1', 'x-work-log-subject-project-code': 'project-1',
+      })
+      expect(JSON.parse(gunzipSync(request?.body as Uint8Array).toString())).toEqual({
+        eventId, sessionId: 'unmatched-session', occurredAt, text: 'synthetic',
+      })
+    })
+
+    it('are sent unclassified once the setting is removed', async () => {
+      writeWorklogJson(userConfigPath(), { version: 1, rules: [] })
+      fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+      await runWorklogSync()
+      const headers = fetchMock.mock.calls[0][1]?.headers
+      expect(headers).toMatchObject({ 'x-work-log-visibility': 'internal' })
+      expect(headers).not.toHaveProperty('x-work-log-subject-tenant-code')
+    })
+  })
+
   it('keeps repository-routed events pending until the exact rule file is trusted', async () => {
     const repository = fs.realpathSync(dir)
     const configPath = repoConfigPath(repository)

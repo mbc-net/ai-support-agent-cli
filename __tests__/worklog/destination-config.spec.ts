@@ -43,6 +43,20 @@ describe('validateDestinationSpec', () => {
 })
 
 describe('validateRuleFile', () => {
+  it.each(['hold', 'internal'])('accepts unmatched: %s in the user settings', (unmatched) => {
+    expect(validateRuleFile({ version: 1, unmatched }, true)).toEqual({ ok: true, value: { version: 1, rules: [], unmatched } })
+    expect(validateRuleFile({ version: 1, rules: [], unmatched }, true)).toEqual({ ok: true, value: { version: 1, rules: [], unmatched } })
+  })
+
+  it.each(['drop', '', null, true, ['hold']])('rejects unmatched: %j in the user settings', (unmatched) => {
+    expect(validateRuleFile({ version: 1, unmatched }, true)).toEqual({ ok: false, error: 'unmatched must be one of internal, hold' })
+  })
+
+  it('ignores unmatched in a repository config, like other unknown top-level keys', () => {
+    expect(validateRuleFile({ version: 1, rules: [], unmatched: 'hold' }, false)).toEqual({ ok: true, value: { version: 1, rules: [] } })
+    expect(validateRuleFile({ version: 1, rules: [], unmatched: 'drop' }, false)).toEqual({ ok: true, value: { version: 1, rules: [] } })
+  })
+
   const remote = 'git@git.example.com:example-org/example-app.git'
 
   it('accepts a user config and normalizes gitRemote', () => {
