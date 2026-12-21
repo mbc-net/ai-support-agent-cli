@@ -11,9 +11,11 @@ describe('readWorklogRepository', () => {
   let dir: string
   let plain: string
   let repo: string
-  const previousPath = process.env.PATH
+  const previousEnv = process.env
 
   beforeEach(() => {
+    // The Git settings of the machine must not matter: GitHub runners trust every owner (safe.directory = *).
+    process.env = { ...previousEnv, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull }
     dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'worklog-git-')))
     plain = path.join(dir, 'plain')
     repo = path.join(dir, 'repo')
@@ -22,13 +24,12 @@ describe('readWorklogRepository', () => {
     fs.mkdirSync(path.join(repo, 'sub'))
   })
   afterEach(() => {
-    process.env.PATH = previousPath
-    delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER
+    process.env = previousEnv
     fs.rmSync(dir, { recursive: true, force: true })
   })
   const useGit = (script: string) => {
     fs.writeFileSync(path.join(dir, 'git'), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
-    process.env.PATH = `${dir}${path.delimiter}${previousPath}`
+    process.env.PATH = `${dir}${path.delimiter}${previousEnv.PATH}`
   }
 
   it('reads the repository, and knows when there is no remote', async () => {
