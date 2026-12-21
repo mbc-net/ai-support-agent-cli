@@ -289,5 +289,21 @@
   "service.loadWarning": "警告: サービス {{label}} が正しくロードされていない可能性があります。'ai-support-agent service start' で再試行してください。",
   "service.status.noProjects": "登録済みプロジェクトがありません。'ai-support-agent configure --token <token>' でプロジェクトを登録してください。",
   "service.status.projectRunning": "✓ {{projectCode}}: 実行中 (PID: {{pid}})",
-  "service.status.projectStopped": "✗ {{projectCode}}: 停止中"
+  "service.status.projectStopped": "✗ {{projectCode}}: 停止中",
+  "worklog.notice.recorded": "AI作業履歴: {{destination}} に記録します",
+  "worklog.notice.default": "AI作業履歴: 未登録のフォルダーのため、既定の {{destination}} に記録します",
+  "worklog.notice.unclassified": "AI作業履歴: 未分類で記録します",
+  "worklog.notice.folderNotRecorded": "AI作業履歴: このフォルダーは記録しません",
+  "worklog.notice.unmatchedNotRecorded": "AI作業履歴: 登録したフォルダーの外のため、記録しません",
+  "worklog.notice.sessionNotRecorded": "AI作業履歴: この会話は記録しません",
+  "worklog.notice.sessionCommand": "この会話の変更: ai-support-agent worklog target --session {{sessionId}} --tenant <テナント> --project <プロジェクト>（記録しない場合は --no-record）",
+  "worklog.notice.link": "AI作業履歴: {{url}}",
+  "worklog.notice.pending.resumedElsewhere": "AI作業履歴: 保留中（別の端末から再開した会話）。宛先の指定: ai-support-agent worklog target --session {{sessionId}} --visibility internal（案件なら --tenant・--project を付けてください）",
+  "worklog.notice.pending.noMatchingRule": "AI作業履歴: 保留中（未登録のフォルダー）。worklog.json に登録してください",
+  "worklog.notice.pending.unverified": "AI作業履歴: 保留中（どの規則に当たるか確認できません。フォルダーが無いか、Git で読めない状態です）。フォルダーを読めるようになるか、宛先を指定すると送ります",
+  "worklog.notice.pending.repositoryUntrusted": "AI作業履歴: 保留中（未確認のリポジトリ設定）。このフォルダーで確認: ai-support-agent worklog target",
+  "worklog.notice.pending.invalidRepositoryConfig": "AI作業履歴: 保留中（リポジトリの設定に誤りがあります）。このフォルダーで詳細を確認: ai-support-agent worklog target",
+  "worklog.notice.pending.invalidSessionTarget": "AI作業履歴: 保留中（session-targets.json の設定に誤りがあります）。詳細の確認: ai-support-agent worklog target --session {{sessionId}}",
+  "worklog.notice.pending.invalidUserConfig": "AI作業履歴: 保留中（worklog.json の設定に誤りがあります）。詳細の確認: ai-support-agent worklog target",
+  "worklog.notice.pending.other": "AI作業履歴: 保留中。詳細の確認: ai-support-agent worklog status"
 }

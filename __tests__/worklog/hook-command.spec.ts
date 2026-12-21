@@ -5,7 +5,7 @@ import * as path from 'path'
 
 import { runWorklogHook } from '../../src/worklog/hook-command'
 import { setSessionTarget } from '../../src/worklog/session-targets'
-import { spoolIncomingDir, userConfigPath, worklogDir, writeWorklogJson } from '../../src/worklog/worklog-files'
+import { sessionsDir, spoolIncomingDir, userConfigPath, worklogDir, writeWorklogJson } from '../../src/worklog/worklog-files'
 
 describe('worklog hook recording', () => {
   let configDir: string
@@ -24,7 +24,7 @@ describe('worklog hook recording', () => {
   }
 
   function configure() {
-    writeWorklogJson(userConfigPath(configDir), { version: 1, rules: [], hookSource: { claude_code: 'mbc', codex: 'mbc' } })
+    writeWorklogJson(userConfigPath(configDir), { version: 1, rules: [], unmatched: 'internal', hookSource: { claude_code: 'mbc', codex: 'mbc' } })
   }
 
   function readEvent() {
@@ -133,6 +133,15 @@ describe('worklog hook recording', () => {
       expect(readEvent()).toMatchObject({ destination: { visibility: 'internal' } })
     })
 
+    it('accepts a session start that an earlier version stored with the transcript path', async () => {
+      configure()
+      writeWorklogJson(path.join(sessionsDir(configDir), `claude_code-${sessionId}.start.json`), {
+        fresh: true, source: 'startup', startedAt: Date.now(), transcriptPath: transcriptPath(),
+      })
+      await runWorklogHook('mbc', claudePrompt(), configDir)
+      expect(readEvent()).toMatchObject({ destination: { visibility: 'internal' } })
+    })
+
     it('keeps a session pending when no session start was observed', async () => {
       configure()
       await runWorklogHook('mbc', claudePrompt(), configDir)
@@ -186,7 +195,7 @@ describe('worklog hook recording', () => {
     })
 
     it('records a session start when only Claude uses the source', async () => {
-      writeWorklogJson(userConfigPath(configDir), { version: 1, rules: [], hookSource: { claude_code: 'mbc' } })
+      writeWorklogJson(userConfigPath(configDir), { version: 1, rules: [], unmatched: 'internal', hookSource: { claude_code: 'mbc' } })
       await runWorklogHook('mbc', start('startup'), configDir)
       await runWorklogHook('mbc', claudePrompt(), configDir)
       expect(readEvent()).toMatchObject({ destination: { visibility: 'internal' } })

@@ -5,20 +5,24 @@ import * as path from 'node:path'
 import { gzipSync } from 'node:zlib'
 
 import { getConfigDir } from '../config-manager'
+import { wireArtifactLinks } from './artifact-links'
+import { pruneArtifactState } from './artifact-transcript'
 import { bindWorklogOwner, fetchWorklogIdentity, requireWorklogOwner, verifyWorklogIdentity } from './account'
 import { observeServerClock, parseCaptureClock, projectCaptureTime, readCaptureClock, readServerClock, type ServerClock } from './clock'
+import { saveWorklogLink } from './conversation-link'
 import { loadWorklogCredential } from './credentials'
-import { PENDING_REASONS, resolveDestination } from './destination'
 import { validateDestinationSpec, worklogDestinationHeaders } from './destination-config'
+import { decidePendingRecord, discardUnrecordedPending, refreshUnreadRepositories } from './pending-records'
+import { refreshWorklogProjects } from './projects'
 import { isWorklogSessionId } from './hook-input'
-import { normalizeGitRemote } from './git-remote'
-import { isValidSessionId, lookupSessionTarget, readSessionTargets } from './session-targets'
+import { isValidSessionId } from './session-targets'
 import { acquireWorklogSyncLock } from './sync-lock'
 import { retryAfterMs, TransientWorklogError, withWorklogRetry } from './sync-retry'
 import { pruneWorklogSpool, withinWorklogSendAge, WORKLOG_EVENT_FILE } from './spool-retention'
 import { acknowledgeTranscriptEvent, listTranscriptEvidence, markTranscriptEvidenceGap } from './transcript-evidence'
 import { prepareWorklogTranscript } from './transcript-preparation'
 import { syncWorklogTranscripts } from './transcript-sync'
+import { damagedRefsPath, readDamagedReceiptRefs } from './unsent-records'
 import { uuidv7, UUID_V7_PATTERN } from './uuidv7'
 import {
   appendJsonLine, deferredSyncDir, deferredSyncReceipts, endpointPath, ensureWorklogDir, isPlainObject, readSmallJsonFile,
@@ -33,9 +37,10 @@ const API_EVENT_FIELDS = new Set([
   'gitRemote', 'gitBranch', 'cwdLabel', 'gitCommit', 'gitDirty', 'deviceId', 'deviceLabel', 'redactedCount',
 ])
 
-type EventRef = { file: string; hash: string; occurredAt?: string }
+/** `links`: the event was sent with its links. A repeated batch must have the same content. */
+type EventRef = { file: string; hash: string; occurredAt?: string; links?: true }
 type DestinationHeaders = Record<string, string>
-type WorklogCredential = { token: string; tokenId: string; serverTime: number; clock: ServerClock; now: () => number }
+type WorklogCredential = { token: string; tokenId: string; serverTime: number; clock: ServerClock; now: () => number; acceptsLinks: boolean }
 type QueuedEvent = { ref: EventRef; record: Record<string, unknown>; headers: DestinationHeaders }
 
 class WorklogHttpError extends Error {
@@ -104,29 +109,13 @@ function destinationHeaders(value: unknown): DestinationHeaders | undefined {
   return worklogDestinationHeaders(destination.value)
 }
 
-function isAbsolutePath(value: unknown): value is string {
-  return typeof value === 'string' && path.isAbsolute(value) && !value.includes('\0')
+function pendingDestination(configDir: string, event: Record<string, unknown>): unknown {
+  const decision = decidePendingRecord(configDir, event)
+  return decision?.status === 'resolved' ? decision.destination : undefined
 }
 
-function resolvePendingDestination(configDir: string, event: Record<string, unknown>): unknown {
-  const { sessionId, pendingReason, routingContext } = event
-  if (!isValidSessionId(sessionId) || !PENDING_REASONS.some(reason => reason === pendingReason)) return undefined
-  if (pendingReason === 'resumed_elsewhere' || !isPlainObject(routingContext) || routingContext.resumedElsewhere !== false ||
-      !isAbsolutePath(routingContext.cwd)) {
-    const target = lookupSessionTarget(readSessionTargets(configDir), sessionId)
-    return target.status === 'ok' ? target.entry : undefined
-  }
-  const { cwd, repoRoot, gitRemote } = routingContext
-  if (repoRoot !== undefined && !isAbsolutePath(repoRoot)) return undefined
-  if (gitRemote !== undefined && typeof gitRemote !== 'string') return undefined
-  const decision = resolveDestination({
-    configDir, sessionId, cwd, repoRoot, gitRemote: normalizeGitRemote(gitRemote), resumedElsewhere: false,
-  })
-  return decision.status === 'resolved' ? decision.destination : undefined
-}
-
-function readEvent(configDir: string, file: string, clock: ServerClock): QueuedEvent | undefined {
-  return parseEvent(configDir, file, clock, readSmallJsonFile(path.join(spoolIncomingDir(configDir), file)))
+function readEvent(configDir: string, file: string, { clock, acceptsLinks }: WorklogCredential): QueuedEvent | undefined {
+  return parseEvent(configDir, file, clock, readSmallJsonFile(path.join(spoolIncomingDir(configDir), file)), acceptsLinks)
 }
 
 function capturedEventTime(event: Record<string, unknown>, clock: ServerClock): number | undefined {
@@ -145,7 +134,7 @@ function isFutureEvent(occurredAt: unknown, now: number): boolean {
 
 function parseEvent(
   configDir: string, file: string, clock: ServerClock,
-  result: ReturnType<typeof readSmallJsonFile>, originalHeaders?: DestinationHeaders, wireTime?: string,
+  result: ReturnType<typeof readSmallJsonFile>, sendLinks: boolean, originalHeaders?: DestinationHeaders, wireTime?: string,
 ): QueuedEvent | undefined {
   if (result.status !== 'ok' || !isPlainObject(result.value)) return undefined
   const hash = createHash('sha256').update(result.raw).digest('hex')
@@ -157,12 +146,14 @@ function parseEvent(
     finishEvents(configDir, [{ file, hash }], true)
     return undefined
   }
-  const headers = originalHeaders ?? destinationHeaders(event.pendingReason === undefined ? event.destination : resolvePendingDestination(configDir, event))
+  const headers = originalHeaders ?? destinationHeaders(event.pendingReason === undefined ? event.destination : pendingDestination(configDir, event))
   if (!headers) return undefined
   // Only wire-format fields leave the computer, including when a spool record has local routing data.
   const record = Object.fromEntries(Object.entries(event).filter(([key]) => API_EVENT_FIELDS.has(key)))
   record.occurredAt = occurredAt
-  return { ref: { file, hash, occurredAt }, record, headers }
+  const links = sendLinks && event.kind === 'final' ? wireArtifactLinks(event.artifactLinks) : []
+  if (links.length) record.artifactLinks = links
+  return { ref: { file, hash, occurredAt, ...(links.length ? { links: true as const } : {}) }, record, headers }
 }
 
 function readRetryEvents(configDir: string, refs: EventRef[], headers: DestinationHeaders, clock: ServerClock): { events: QueuedEvent[]; damaged: string[]; waitingForTime: boolean } {
@@ -184,7 +175,7 @@ function readRetryEvents(configDir: string, refs: EventRef[], headers: Destinati
       continue
     }
     if (typeof occurredAt !== 'string' || !withinWorklogSendAge(occurredAt, clock.serverTime)) continue
-    const event = parseEvent(configDir, ref.file, clock, result, headers, occurredAt)
+    const event = parseEvent(configDir, ref.file, clock, result, ref.links === true, headers, occurredAt)
     if (event) events.push(event)
     else damaged.push(ref.file)
   }
@@ -309,23 +300,6 @@ function finishEvents(
     if (rejected) fs.renameSync(source, path.join(rejectedDir, ref.file))
     else fs.unlinkSync(source)
   }
-}
-
-// A damaged receipt no longer proves which routing decision was sent to the server.
-const MAX_DAMAGED_REFS_BYTES = 1024 * 1024
-
-function damagedRefsPath(configDir: string): string {
-  return path.join(deferredSyncDir(configDir), 'damaged-event-refs.json')
-}
-
-export function readDamagedReceiptRefs(configDir: string): Set<string> | undefined {
-  const result = readSmallJsonFile(damagedRefsPath(configDir), MAX_DAMAGED_REFS_BYTES)
-  if (result.status === 'missing') return new Set()
-  if (result.status !== 'ok' || !Array.isArray(result.value) ||
-      !result.value.every((entry): entry is string => typeof entry === 'string' && WORKLOG_EVENT_FILE.test(entry))) {
-    return undefined
-  }
-  return new Set(result.value)
 }
 
 async function acknowledge(configDir: string, apiUrl: string, credential: WorklogCredential, receiptPath: string, deferredRefs: Set<string>, cooldowns: ReturnType<typeof tenantCooldowns>, deferred = false, claimPoll = () => true): Promise<boolean> {
@@ -568,7 +542,7 @@ async function sendQueuedEvents(configDir: string, apiUrl: string, credential: W
     let batchDestination: string | undefined
     for (const file of files) {
       if (deferredRefs.has(file)) continue
-      const event = readEvent(configDir, file, credential.clock)
+      const event = readEvent(configDir, file, credential)
       if (!event || cooldowns.waiting(event.headers)) continue
       // Destination headers apply to every event in the batch.
       const destination = JSON.stringify(event.headers)
@@ -659,6 +633,7 @@ async function syncToEndpoint(configDir: string, apiUrl: string, retryFailed: bo
   if (!identity) return
   const { userId, tokenId, serverTime } = identity
   bindWorklogOwner(configDir, apiUrl, userId)
+  saveWorklogLink(configDir, identity.link)
   const captureClock = readCaptureClock()
   const receivedAt = performance.now()
   const receivedUptime = linuxUptimeMs()
@@ -677,7 +652,8 @@ async function syncToEndpoint(configDir: string, apiUrl: string, retryFailed: bo
     return latestTime
   }
   prune(serverTime)
-  const credential = { token, tokenId, serverTime, clock, now }
+  await refreshWorklogProjects(configDir, apiUrl, token, serverTime)
+  const credential = { token, tokenId, serverTime, clock, now, acceptsLinks: identity.features?.includes('artifact-links') === true }
   await withWorklogRetry(apiUrl, now, () => synchronizeQueue(configDir, apiUrl, retryFailed, credential, now), configDir)
 }
 
@@ -758,10 +734,29 @@ async function synchronizeQueue(configDir: string, apiUrl: string, retryFailed: 
   if (denied) throw denied
 }
 
+/** A failure leaves the records held. It must not keep the others from being sent. */
+async function updateHeldRecords(configDir: string): Promise<void> {
+  const records = (count: number) => `${count} held ${count === 1 ? 'record' : 'records'} that the current settings do not record`
+  try {
+    await refreshUnreadRepositories(configDir)
+    const { deleted, failures } = discardUnrecordedPending(configDir)
+    if (deleted) process.stdout.write(`Deleted ${records(deleted)}.\n`)
+    if (failures.length) process.stderr.write(`${records(failures.length)} could not be deleted: ${failures[0]}\n`)
+  } catch (error) {
+    process.stderr.write(`Held records could not be checked: ${error instanceof Error ? error.message : 'unknown error'}\n`)
+  }
+}
+
 async function sync(configDir: string, retryFailed: boolean): Promise<void> {
   const config = readSmallJsonFile(userConfigPath(configDir))
   if (config.status === 'missing') return
   if (config.status !== 'ok' || !isPlainObject(config.value)) throw new Error('Invalid worklog configuration')
+  await updateHeldRecords(configDir)
+  try {
+    pruneArtifactState(configDir, Date.now())
+  } catch (error) {
+    process.stderr.write(`Old reading positions could not be deleted: ${error instanceof Error ? error.message : 'unknown error'}\n`)
+  }
   let pruned = false
   const prune = (now: number | null, confirmed = true) => {
     pruned = true

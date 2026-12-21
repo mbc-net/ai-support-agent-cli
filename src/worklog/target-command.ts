@@ -1,9 +1,13 @@
 import { getConfigDir } from '../config-manager'
 
-import { DestinationRule, DestinationSpec, VISIBILITIES, WorklogVisibility } from './destination-config'
-import { decideDestination, DestinationDecision, loadRepositoryConfig, loadUserConfig } from './destination'
+import { forgetArtifactState } from './artifact-transcript'
+import { DestinationRule, DestinationSpec, isNoRecord, TargetSpec, validateTargetSpec, VISIBILITIES, WorklogVisibility } from './destination-config'
+import { decideDestination, DestinationDecision, findRepositoryConfig, loadRepositoryConfig, loadUserConfig } from './destination'
+import { setFolderRule } from './folder-rule'
 import { isValidSessionId, lookupSessionTarget, readSessionTargets, removeSessionTarget, setSessionTarget } from './session-targets'
+import { markTranscriptEvidenceGap } from './transcript-evidence'
 import { readTrust, recordTrust } from './trust'
+import { discardUnsentRecords, findSessionRecords } from './unsent-records'
 
 /**
  * Body of `worklog target` (design §5.2). The commander registration lives in
@@ -12,6 +16,11 @@ import { readTrust, recordTrust } from './trust'
  * - `--session <id>` with `--tenant` / `--project` / `--visibility`: write the
  *   session's destination to `session-targets.json` (rule 1). This is also
  *   the only way to resolve a session pending as `resumed_elsewhere`.
+ * - `--session <id> --no-record`: do not record the session from now on.
+ *   Records that are not sent yet stay unless `--discard-unsent` is given.
+ * - `--folder <path>` with the same options: write the rule of a folder to the
+ *   user's `worklog.json` (rule 2). Can be combined with `--session`.
+ * - `--current-folder`: the same as `--folder` with the working directory.
  * - `--session <id> --clear`: remove the session's entry.
  * - `--session <id>` alone: show the session's entry.
  * - Without `--session`: show which rule decides the destination for the
@@ -23,9 +32,15 @@ import { readTrust, recordTrust } from './trust'
 
 export interface WorklogTargetOptions {
   session?: string
+  folder?: string
+  /** The folder is the working directory, so that no path has to be written in a shell command. */
+  currentFolder?: boolean
   tenant?: string
   project?: string
   visibility?: string
+  /** False for `--no-record`. */
+  record?: boolean
+  discardUnsent?: boolean
   clear?: boolean
   yes?: boolean
 }
@@ -36,6 +51,7 @@ export interface WorklogTargetContext {
   repoRoot?: string
   /** Remote URL of the work tree, as git prints it. */
   gitRemote?: string
+  gitRemoteUnknown?: boolean
   configDir?: string
   now?: Date
   out: (line: string) => void
@@ -50,7 +66,8 @@ export function display(value: string): string {
   return value.replace(CONTROL_CHARS, '?')
 }
 
-export function formatDestination(spec: DestinationSpec): string {
+export function formatDestination(spec: TargetSpec): string {
+  if (isNoRecord(spec)) return 'not recorded'
   const parts = [`visibility=${spec.visibility}`]
   parts.push(`tenant=${spec.subjectTenantCode ?? '-'}`)
   parts.push(`project=${spec.subjectProjectCode ?? '-'}`)
@@ -67,6 +84,7 @@ function formatRule(rule: DestinationRule): string {
 
 export function formatDecision(decision: DestinationDecision): string {
   if (decision.status === 'resolved') return `${formatDestination(decision.destination)} (rule: ${decision.source})`
+  if (decision.status === 'skipped') return `not recorded (rule: ${decision.source})`
   const detail = decision.detail === undefined ? '' : ` - ${display(decision.detail)}`
   return `pending: ${decision.pendingReason}${detail}`
 }
@@ -74,6 +92,9 @@ export function formatDecision(decision: DestinationDecision): string {
 export async function runWorklogTarget(options: WorklogTargetOptions, context: WorklogTargetContext): Promise<number> {
   try {
     const configDir = context.configDir ?? getConfigDir()
+    if (options.currentFolder && options.folder !== undefined) throw new Error('--current-folder cannot be combined with --folder')
+    const folder = options.currentFolder ? context.cwd : options.folder
+    if (folder !== undefined) return runFolderTarget(folder, options, context, configDir)
     if (options.session !== undefined) return runSessionTarget(options.session, options, context, configDir)
     return await runRepositoryTarget(options, context, configDir)
   } catch (error) {
@@ -86,39 +107,81 @@ export async function runWorklogTarget(options: WorklogTargetOptions, context: W
 
 function runSessionTarget(sessionId: string, options: WorklogTargetOptions, context: WorklogTargetContext, configDir: string): number {
   if (!isValidSessionId(sessionId)) throw new Error('Invalid session ID')
-  const setting = options.tenant !== undefined || options.project !== undefined || options.visibility !== undefined
+  const target = requestedTarget(options)
   if (options.clear) {
-    if (setting) throw new Error('--clear cannot be combined with --tenant, --project or --visibility')
+    if (target) throw new Error('--clear cannot be combined with --tenant, --project, --visibility or --no-record')
     const removed = removeSessionTarget(sessionId, { configDir })
     context.out(removed ? `Removed the target of session ${sessionId}.` : `Session ${sessionId} has no target.`)
     return 0
   }
-  if (!setting) {
+  if (!target) {
     const lookup = lookupSessionTarget(readSessionTargets(configDir), sessionId)
     if (lookup.status === 'none') context.out(`Session ${sessionId} has no target.`)
     else if (lookup.status === 'invalid') context.out(`Session ${sessionId}: ${display(lookup.error)}`)
     else context.out(`Session ${sessionId}: ${formatDestination(lookup.entry)}`)
+    showUnsent(sessionId, context, configDir)
     return 0
   }
-  const visibility = options.visibility ?? 'internal'
-  if (!VISIBILITIES.includes(visibility as WorklogVisibility)) throw new Error(`--visibility must be one of ${VISIBILITIES.join(', ')}`)
-  const spec: DestinationSpec = { visibility: visibility as WorklogVisibility }
-  if (options.tenant !== undefined) spec.subjectTenantCode = options.tenant
-  if (options.project !== undefined) spec.subjectProjectCode = options.project
-  const entry = setSessionTarget(sessionId, spec, { configDir, now: context.now })
+  if (isNoRecord(target)) {
+    // The next hook would do this too, but the session may end without one.
+    for (const tool of ['claude_code', 'codex'] as const) markTranscriptEvidenceGap(tool, sessionId, configDir)
+    forgetArtifactState(configDir, sessionId)
+  }
+  const entry = setSessionTarget(sessionId, target, { configDir, now: context.now })
   context.out(`Session ${sessionId}: ${formatDestination(entry)}`)
+  if (options.discardUnsent) {
+    const { unsent, sending, rejected } = discardUnsentRecords(configDir, sessionId)
+    context.out(`Discarded ${unsent.length} unsent records of this session.`)
+    if (sending) context.out(`${sending} ${sending === 1 ? 'record' : 'records'} of this session are in a batch being sent and were not changed.`)
+    if (rejected) context.out(`${rejected} ${rejected === 1 ? 'record that the server did not accept remains' : 'records that the server did not accept remain'} on this device.`)
+  } else if (isNoRecord(target)) {
+    showUnsent(sessionId, context, configDir, ' (add --discard-unsent to delete them)')
+  }
   return 0
 }
 
-async function runRepositoryTarget(options: WorklogTargetOptions, context: WorklogTargetContext, configDir: string): Promise<number> {
-  if (options.tenant !== undefined || options.project !== undefined || options.visibility !== undefined || options.clear) {
-    throw new Error('--tenant, --project, --visibility and --clear need --session')
+/** The destination that the options ask for, or undefined when they set none. */
+function requestedTarget(options: WorklogTargetOptions): TargetSpec | undefined {
+  const { tenant, project, visibility, record, discardUnsent } = options
+  const destination = tenant !== undefined || project !== undefined || visibility !== undefined
+  if (discardUnsent && (record !== false || options.session === undefined)) throw new Error('--discard-unsent needs --session and --no-record')
+  if (record === false) {
+    if (destination) throw new Error('--no-record cannot be combined with --tenant, --project or --visibility')
+    return { record: false }
   }
+  if (!destination) return undefined
+  const requested = visibility ?? 'internal'
+  if (!VISIBILITIES.includes(requested as WorklogVisibility)) throw new Error(`--visibility must be one of ${VISIBILITIES.join(', ')}`)
+  const spec: DestinationSpec = { visibility: requested as WorklogVisibility }
+  if (tenant !== undefined) spec.subjectTenantCode = tenant
+  if (project !== undefined) spec.subjectProjectCode = project
+  const validated = validateTargetSpec(spec)
+  if (!validated.ok) throw new Error(`Invalid destination: ${validated.error}`)
+  return validated.value
+}
+
+function showUnsent(sessionId: string, context: WorklogTargetContext, configDir: string, hint = ''): void {
+  const unsent = findSessionRecords(configDir, sessionId)?.unsent.length
+  if (unsent) context.out(`Unsent records of this session: ${unsent}${hint}`)
+}
+
+function runFolderTarget(folder: string, options: WorklogTargetOptions, context: WorklogTargetContext, configDir: string): number {
+  if (options.clear) throw new Error('--clear cannot be combined with --folder')
+  if (options.session !== undefined && !isValidSessionId(options.session)) throw new Error('Invalid session ID')
+  const target = requestedTarget(options)
+  if (!target) throw new Error('--folder needs --tenant and --project, or --no-record')
+  context.out(`Folder ${display(setFolderRule(folder, target, configDir))}: ${formatDestination(target)}`)
+  return options.session === undefined ? 0 : runSessionTarget(options.session, options, context, configDir)
+}
+
+async function runRepositoryTarget(options: WorklogTargetOptions, context: WorklogTargetContext, configDir: string): Promise<number> {
+  if (requestedTarget(options)) throw new Error('--tenant, --project, --visibility and --no-record need --session or --folder')
+  if (options.clear) throw new Error('--clear needs --session')
   const userConfig = loadUserConfig(configDir)
-  const repositoryConfig = loadRepositoryConfig(context.repoRoot, readTrust(configDir))
+  const repositoryConfig = findRepositoryConfig(context.cwd, context.repoRoot, readTrust(configDir))
   const decision = decideDestination(
     { sessionTarget: { status: 'none' }, userConfig, repositoryConfig },
-    { cwd: context.cwd, gitRemote: context.gitRemote, resumedElsewhere: false },
+    { cwd: context.cwd, gitRemote: context.gitRemote, gitRemoteUnknown: context.gitRemoteUnknown, resumedElsewhere: false },
   )
 
   if (userConfig.status === 'invalid') context.out(`User settings: ${display(userConfig.error)}`)

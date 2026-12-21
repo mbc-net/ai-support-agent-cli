@@ -1,7 +1,11 @@
 import { Command } from 'commander'
 import { createInterface } from 'node:readline/promises'
 
-import { readWorklogGit, runWorklogHook } from '../worklog/hook-command'
+import { getConfigDir } from '../config-manager'
+import { readWorklogRepository } from '../worklog/git-repository'
+import { runWorklogHook } from '../worklog/hook-command'
+import { worklogHookNotice } from '../worklog/hook-notice'
+import { runWorklogProjects } from '../worklog/projects'
 import { runWorklogInstall, runWorklogLogin, runWorklogStatus, runWorklogUninstall } from '../worklog/setup-command'
 import { runWorklogSync } from '../worklog/sync-command'
 import { runWorklogTarget, type WorklogTargetOptions } from '../worklog/target-command'
@@ -41,9 +45,15 @@ export function registerWorklogCommands(program: Command): void {
   const worklog = program.command('worklog').description('Record and sync AI work history')
   worklog.command('hook').requiredOption('--source <name>').action(async ({ source }: { source: string }) => {
     try {
-      await runWorklogHook(source, await readHookPayload())
+      const outcome = await runWorklogHook(source, await readHookPayload())
+      // The record is already written. Only a message for the user may follow: standard output of a
+      // hook can reach the AI's context, and other keys could change what the AI tool does.
+      const systemMessage = outcome && worklogHookNotice(outcome, getConfigDir())
+      if (systemMessage === undefined) return
+      process.stdout.on('error', () => {})
+      process.stdout.write(`${JSON.stringify({ systemMessage })}\n`)
     } catch {
-      // Malformed input must never emit output or interrupt the calling AI tool.
+      // Malformed input or a failed message must never emit output or interrupt the calling AI tool.
     }
   })
   worklog.command('login').requiredOption('--api-url <url>').option('--device-label <label>')
@@ -61,16 +71,22 @@ export function registerWorklogCommands(program: Command): void {
   worklog.command('status').action(reportFailure(runWorklogStatus))
   worklog.command('sync').option('--retry-failed', 'Retry failed transcript uploads')
     .action((options: { retryFailed?: boolean }) => reportFailure(() => runWorklogSync(options))())
-  worklog.command('target').option('--session <id>').option('--clear').option('--visibility <visibility>')
+  worklog.command('projects').description('List the stored projects that can be chosen as a destination').option('--json', 'Print JSON')
+    .action((options: { json?: boolean }) => reportFailure(() => runWorklogProjects(options, {
+      configDir: getConfigDir(), cwd: process.cwd(), out: line => process.stdout.write(`${line}\n`),
+    }))())
+  worklog.command('target').option('--session <id>').option('--folder <path>', 'Set the rule of a folder (absolute path or ~/...)')
+    .option('--current-folder', 'Set the rule of the working directory')
+    .option('--clear').option('--visibility <visibility>')
     .option('--tenant <code>').option('--project <code>').option('--yes')
+    .option('--no-record', 'Do not record the session or folder')
+    .option('--discard-unsent', 'With --session and --no-record: delete the records that are not sent yet')
     .action((options: WorklogTargetOptions) => reportFailure(async () => {
       const cwd = process.cwd()
-      const [repoRoot, gitRemote] = options.session === undefined ? await Promise.all([
-        readWorklogGit(cwd, 'rev-parse', '--show-toplevel'),
-        readWorklogGit(cwd, 'config', '--get', 'remote.origin.url'),
-      ]) : []
+      const needsRepository = options.session === undefined && options.folder === undefined && !options.currentFolder
+      const repository = needsRepository ? await readWorklogRepository(cwd) : {}
       process.exitCode = await runWorklogTarget(options, {
-        cwd, repoRoot, gitRemote,
+        cwd, ...repository,
         out: line => process.stdout.write(`${line}\n`),
         confirm: confirmRepository,
       })

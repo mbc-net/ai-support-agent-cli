@@ -14,6 +14,8 @@ interface HookEnvelope {
   cwd: string
   turnId?: string
   transcriptPath?: string
+  /** Claude Code writes the same ID to the transcript lines that a prompt led to. */
+  promptId?: string
 }
 
 export type WorklogHookInput = HookEnvelope & (
@@ -31,6 +33,8 @@ export function parseWorklogHookInput(value: unknown): WorklogHookInput | undefi
   const envelope: HookEnvelope = { tool: turnId === undefined ? 'claude_code' : 'codex', sessionId, cwd }
   if (turnId !== undefined) envelope.turnId = turnId
   if (typeof transcriptPath === 'string') envelope.transcriptPath = transcriptPath
+
+  if (isValidSessionId(value.prompt_id)) envelope.promptId = value.prompt_id
 
   if (value.hook_event_name === 'UserPromptSubmit' && typeof value.prompt === 'string') {
     return { ...envelope, kind: 'prompt', text: value.prompt }

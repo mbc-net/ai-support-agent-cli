@@ -7,6 +7,7 @@ import { gunzipSync } from 'node:zlib'
 import { getConfigDir } from '../../src/config-manager'
 import * as worklogAccount from '../../src/worklog/account'
 import { CredentialStore } from '../../src/vault/credential-store'
+import * as projects from '../../src/worklog/projects'
 import * as batchIds from '../../src/worklog/uuidv7'
 import { runWorklogSync } from '../../src/worklog/sync-command'
 import { recordTranscriptEvent } from '../../src/worklog/transcript-evidence'
@@ -34,6 +35,7 @@ describe('worklog transcript pipeline', () => {
 
   beforeEach(() => {
     jest.spyOn(batchIds, 'uuidv7')
+    jest.spyOn(projects, 'refreshWorklogProjects').mockResolvedValue(undefined)
     configDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'worklog-transcript-pipeline-')))
     jest.mocked(getConfigDir).mockReturnValue(configDir)
     process.env.CLAUDE_CONFIG_DIR = configDir

@@ -1,6 +1,7 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 
+import { parseWorklogLink, type WorklogLink } from './conversation-link'
 import { projectCaptureTime, readCaptureClock, readServerClock } from './clock'
 import { retryAfterMs, TransientWorklogError } from './sync-retry'
 import { isPlainObject, readSmallJsonFile, spoolBatchesDir, spoolIncomingDir, spoolPendingDir, syncStatePath, worklogDir, writeWorklogJson } from './worklog-files'
@@ -13,7 +14,17 @@ export class WorklogIdentityError extends Error {
   }
 }
 
-export async function fetchWorklogIdentity(origin: string, token: string): Promise<{ userId: string; tokenId: string; serverTime: number }> {
+export interface WorklogIdentity {
+  userId: string
+  tokenId: string
+  serverTime: number
+  /** Absent when the server does not provide usable values for conversation links. */
+  link?: WorklogLink
+  /** What the server accepts besides the basic fields. */
+  features?: string[]
+}
+
+export async function fetchWorklogIdentity(origin: string, token: string): Promise<WorklogIdentity> {
   const response = await fetch(origin + '/api/my/work-logs/identity', {
     headers: { authorization: 'Bearer ' + token, 'cache-control': 'no-store' },
     redirect: 'error',
@@ -33,7 +44,9 @@ export async function fetchWorklogIdentity(origin: string, token: string): Promi
       typeof identity.serverTime !== 'number' || !validServerTime(identity.serverTime)) {
     throw new Error('Invalid worklog identity response')
   }
-  return { userId: identity.userId, tokenId: identity.tokenId, serverTime: identity.serverTime }
+  const link = parseWorklogLink(identity)
+  const features = Array.isArray(identity.features) ? identity.features.filter((name): name is string => typeof name === 'string') : []
+  return { userId: identity.userId, tokenId: identity.tokenId, serverTime: identity.serverTime, ...(link ? { link } : {}), ...(features.length ? { features } : {}) }
 }
 
 export async function verifyWorklogIdentity(
