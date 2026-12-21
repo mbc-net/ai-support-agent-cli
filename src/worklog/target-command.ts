@@ -46,7 +46,7 @@ export interface WorklogTargetContext {
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g
 
 /** File paths come from the file system; never print control sequences. */
-function display(value: string): string {
+export function display(value: string): string {
   return value.replace(CONTROL_CHARS, '?')
 }
 

@@ -44,7 +44,12 @@ export interface DestinationRule extends DestinationSpec {
 export interface DestinationRuleFile {
   version: 1
   rules: DestinationRule[]
+  /** User's `worklog.json` only: what to do with a record that no rule matches (default `internal`). */
+  unmatched?: UnmatchedAction
 }
+
+export const UNMATCHED_ACTIONS = ['internal', 'hold'] as const
+export type UnmatchedAction = (typeof UNMATCHED_ACTIONS)[number]
 
 /**
  * Codes are sent as HTTP header values, so only a conservative character set
@@ -124,24 +129,31 @@ function validateMatch(value: unknown): ValidationResult<RuleMatch> {
 }
 
 /**
- * Validate a rule file. `requireMatch` is true for the user's `worklog.json`
+ * Validate a rule file. `isUserConfig` is true for the user's `worklog.json`
  * (its rules apply to every repository, so each must say where it applies).
  * A repository config may omit `match`: such a rule applies to the whole
- * repository.
+ * repository. `unmatched` is read from the user's file only; other top-level
+ * keys, such as `hookSource`, are not checked here.
  */
-export function validateRuleFile(value: unknown, requireMatch: boolean): ValidationResult<DestinationRuleFile> {
+export function validateRuleFile(value: unknown, isUserConfig: boolean): ValidationResult<DestinationRuleFile> {
   if (!isPlainObject(value)) return { ok: false, error: 'the file must contain a JSON object' }
   if (value.version !== 1) return { ok: false, error: 'version must be 1' }
-  if (value.rules === undefined) return { ok: true, value: { version: 1, rules: [] } }
+  const file: DestinationRuleFile = { version: 1, rules: [] }
+  if (isUserConfig && value.unmatched !== undefined) {
+    if (!UNMATCHED_ACTIONS.includes(value.unmatched as UnmatchedAction)) {
+      return { ok: false, error: `unmatched must be one of ${UNMATCHED_ACTIONS.join(', ')}` }
+    }
+    file.unmatched = value.unmatched as UnmatchedAction
+  }
+  if (value.rules === undefined) return { ok: true, value: file }
   if (!Array.isArray(value.rules)) return { ok: false, error: 'rules must be an array' }
   if (value.rules.length > MAX_RULES) return { ok: false, error: `at most ${MAX_RULES} rules` }
-  const rules: DestinationRule[] = []
   for (const [index, entry] of value.rules.entries()) {
-    const result = validateRule(entry, requireMatch)
+    const result = validateRule(entry, isUserConfig)
     if (!result.ok) return { ok: false, error: `rules[${index}]: ${result.error}` }
-    rules.push(result.value)
+    file.rules.push(result.value)
   }
-  return { ok: true, value: { version: 1, rules } }
+  return { ok: true, value: file }
 }
 
 function validateRule(entry: unknown, requireMatch: boolean): ValidationResult<DestinationRule> {
@@ -165,7 +177,7 @@ function expandHome(p: string, homeDir: string): string {
   return p.startsWith('~/') ? path.join(homeDir, p.slice(2)) : p
 }
 
-function isSameOrInside(dir: string, base: string): boolean {
+export function isSameOrInside(dir: string, base: string): boolean {
   const relative = path.relative(base, dir)
   if (relative === '') return true
   // POSIX only (Windows is out of scope), so `relative` is never absolute.
