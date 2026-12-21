@@ -33,6 +33,15 @@ export async function readWorklogGit(cwd: string, ...args: string[]): Promise<st
   return (await runGit(cwd, args)).output
 }
 
+/**
+ * False when anything about the repository of a folder may be missing from what
+ * was read, also because the folder or its repository is gone.
+ */
+export function isRepositoryCertain(cwd: string, { repoRoot, gitRemoteUnknown }: WorklogRepository): boolean {
+  if (gitRemoteUnknown || !fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return false
+  return repoRoot !== undefined || isOutsideGit(cwd)
+}
+
 /** True only when no parent directory has a `.git`. Does not use Git, which may have failed. */
 function isOutsideGit(cwd: string): boolean {
   try {
@@ -86,6 +95,31 @@ export function readFolderId(directory: string): string | undefined {
 /** Whether a directory is certainly the one that had this ID. */
 export function isSameFolder(directory: string, id: unknown): boolean {
   return id !== undefined && id !== UNIDENTIFIED && readFolderId(directory) === id
+}
+
+/**
+ * Whether a directory, or a directory or link on the way to it, was made after
+ * a time: the path then led somewhere else before. A directory that was moved
+ * to the path keeps the time when it was made and is not noticed.
+ */
+export function isMadeAfter(directory: string, time: number): boolean {
+  const paths = new Set<string>()
+  const add = (file: string) => {
+    for (let current = file; !paths.has(current); current = path.dirname(current)) paths.add(current)
+  }
+  add(path.resolve(directory))
+  try {
+    add(fs.realpathSync.native(directory))
+  } catch {
+    // What is left of the path still counts.
+  }
+  return [...paths].some(file => {
+    try {
+      return Math.floor(fs.lstatSync(file).birthtimeMs) > time
+    } catch {
+      return false
+    }
+  })
 }
 
 export async function readWorklogFolder(cwd: string): Promise<WorklogFolder> {

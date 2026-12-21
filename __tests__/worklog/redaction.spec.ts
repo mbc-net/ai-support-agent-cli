@@ -7,6 +7,7 @@ import {
   redactEventFields,
   redactGitRemote,
   redactLines,
+  redactLinkTitle,
   redactText,
   REDACTION_TABLE,
   RedactionTable,
@@ -177,5 +178,27 @@ describe('redactEventFields', () => {
     expect(output).toEqual({ text: 'hello', other: 'AKIAIOSFODNN7EXAMPLE' })
     expect(output).not.toBe(input)
     expect(redactEventFields({})).toEqual({})
+  })
+
+  describe('titles of links', () => {
+    const words = (length: number) => 'word '.repeat(length).slice(0, length - 1) + 'x'
+
+    it('shortens a title up to the limit and drops a longer one', () => {
+      expect(redactLinkTitle(words(4096))).toBe('word '.repeat(40).trim())
+      expect(redactLinkTitle(words(4097))).toBe('')
+    })
+
+    it('counts code points, without the removed control characters', () => {
+      expect(Array.from(redactLinkTitle('\u{1F600}'.repeat(4096)))).toHaveLength(200)
+      expect(redactLinkTitle('\u{1F600}'.repeat(4097))).toBe('')
+      expect(redactLinkTitle(`${words(4096)}\u0000\u0007`)).toBe('word '.repeat(40).trim())
+    })
+
+    it('shows nothing of a token that is longer than the limit', () => {
+      const jwt = (length: number) => `eyJ${'a'.repeat(20)}.eyJ${'b'.repeat(length)}.${'c'.repeat(40)}`
+      expect(redactLinkTitle(jwt(5000))).toBe('')
+      expect(redactLinkTitle(`Plan ${jwt(5000)}`)).toBe('')
+      expect(redactLinkTitle(`Plan ${jwt(3000)}`)).toBe('Plan [REDACTED:jwt]')
+    })
   })
 })

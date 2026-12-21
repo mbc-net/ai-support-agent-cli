@@ -5,6 +5,8 @@ import * as path from 'node:path'
 import { gzipSync } from 'node:zlib'
 
 import { getConfigDir } from '../config-manager'
+import { wireArtifactLinks } from './artifact-links'
+import { pruneArtifactState } from './artifact-transcript'
 import { bindWorklogOwner, fetchWorklogIdentity, requireWorklogOwner, verifyWorklogIdentity } from './account'
 import { observeServerClock, parseCaptureClock, projectCaptureTime, readCaptureClock, readServerClock, type ServerClock } from './clock'
 import { saveWorklogLink } from './conversation-link'
@@ -35,9 +37,10 @@ const API_EVENT_FIELDS = new Set([
   'gitRemote', 'gitBranch', 'cwdLabel', 'gitCommit', 'gitDirty', 'deviceId', 'deviceLabel', 'redactedCount',
 ])
 
-type EventRef = { file: string; hash: string; occurredAt?: string }
+/** `links`: the event was sent with its links. A repeated batch must have the same content. */
+type EventRef = { file: string; hash: string; occurredAt?: string; links?: true }
 type DestinationHeaders = Record<string, string>
-type WorklogCredential = { token: string; tokenId: string; serverTime: number; clock: ServerClock; now: () => number }
+type WorklogCredential = { token: string; tokenId: string; serverTime: number; clock: ServerClock; now: () => number; acceptsLinks: boolean }
 type QueuedEvent = { ref: EventRef; record: Record<string, unknown>; headers: DestinationHeaders }
 
 class WorklogHttpError extends Error {
@@ -111,8 +114,8 @@ function pendingDestination(configDir: string, event: Record<string, unknown>): 
   return decision?.status === 'resolved' ? decision.destination : undefined
 }
 
-function readEvent(configDir: string, file: string, clock: ServerClock): QueuedEvent | undefined {
-  return parseEvent(configDir, file, clock, readSmallJsonFile(path.join(spoolIncomingDir(configDir), file)))
+function readEvent(configDir: string, file: string, { clock, acceptsLinks }: WorklogCredential): QueuedEvent | undefined {
+  return parseEvent(configDir, file, clock, readSmallJsonFile(path.join(spoolIncomingDir(configDir), file)), acceptsLinks)
 }
 
 function capturedEventTime(event: Record<string, unknown>, clock: ServerClock): number | undefined {
@@ -131,7 +134,7 @@ function isFutureEvent(occurredAt: unknown, now: number): boolean {
 
 function parseEvent(
   configDir: string, file: string, clock: ServerClock,
-  result: ReturnType<typeof readSmallJsonFile>, originalHeaders?: DestinationHeaders, wireTime?: string,
+  result: ReturnType<typeof readSmallJsonFile>, sendLinks: boolean, originalHeaders?: DestinationHeaders, wireTime?: string,
 ): QueuedEvent | undefined {
   if (result.status !== 'ok' || !isPlainObject(result.value)) return undefined
   const hash = createHash('sha256').update(result.raw).digest('hex')
@@ -148,7 +151,9 @@ function parseEvent(
   // Only wire-format fields leave the computer, including when a spool record has local routing data.
   const record = Object.fromEntries(Object.entries(event).filter(([key]) => API_EVENT_FIELDS.has(key)))
   record.occurredAt = occurredAt
-  return { ref: { file, hash, occurredAt }, record, headers }
+  const links = sendLinks && event.kind === 'final' ? wireArtifactLinks(event.artifactLinks) : []
+  if (links.length) record.artifactLinks = links
+  return { ref: { file, hash, occurredAt, ...(links.length ? { links: true as const } : {}) }, record, headers }
 }
 
 function readRetryEvents(configDir: string, refs: EventRef[], headers: DestinationHeaders, clock: ServerClock): { events: QueuedEvent[]; damaged: string[]; waitingForTime: boolean } {
@@ -170,7 +175,7 @@ function readRetryEvents(configDir: string, refs: EventRef[], headers: Destinati
       continue
     }
     if (typeof occurredAt !== 'string' || !withinWorklogSendAge(occurredAt, clock.serverTime)) continue
-    const event = parseEvent(configDir, ref.file, clock, result, headers, occurredAt)
+    const event = parseEvent(configDir, ref.file, clock, result, ref.links === true, headers, occurredAt)
     if (event) events.push(event)
     else damaged.push(ref.file)
   }
@@ -537,7 +542,7 @@ async function sendQueuedEvents(configDir: string, apiUrl: string, credential: W
     let batchDestination: string | undefined
     for (const file of files) {
       if (deferredRefs.has(file)) continue
-      const event = readEvent(configDir, file, credential.clock)
+      const event = readEvent(configDir, file, credential)
       if (!event || cooldowns.waiting(event.headers)) continue
       // Destination headers apply to every event in the batch.
       const destination = JSON.stringify(event.headers)
@@ -648,7 +653,7 @@ async function syncToEndpoint(configDir: string, apiUrl: string, retryFailed: bo
   }
   prune(serverTime)
   await refreshWorklogProjects(configDir, apiUrl, token, serverTime)
-  const credential = { token, tokenId, serverTime, clock, now }
+  const credential = { token, tokenId, serverTime, clock, now, acceptsLinks: identity.features?.includes('artifact-links') === true }
   await withWorklogRetry(apiUrl, now, () => synchronizeQueue(configDir, apiUrl, retryFailed, credential, now), configDir)
 }
 
@@ -747,6 +752,11 @@ async function sync(configDir: string, retryFailed: boolean): Promise<void> {
   if (config.status === 'missing') return
   if (config.status !== 'ok' || !isPlainObject(config.value)) throw new Error('Invalid worklog configuration')
   await updateHeldRecords(configDir)
+  try {
+    pruneArtifactState(configDir, Date.now())
+  } catch (error) {
+    process.stderr.write(`Old reading positions could not be deleted: ${error instanceof Error ? error.message : 'unknown error'}\n`)
+  }
   let pruned = false
   const prune = (now: number | null, confirmed = true) => {
     pruned = true

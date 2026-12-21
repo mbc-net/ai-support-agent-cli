@@ -39,12 +39,19 @@ function sameSnapshot(before: fs.Stats, after: fs.Stats): boolean {
     before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs
 }
 
-function readTranscript(configuredRoot: string, filename: string, tailBytes?: number): Buffer | undefined {
+/** The canonical path of a transcript, or undefined when it is outside the root or reached through a link. */
+function canonicalTranscript(configuredRoot: string, filename: string): string | undefined {
   // The configured home can use a system alias such as macOS /var. Paths
   // inside projects/ or sessions/ themselves must still be canonical.
   const root = path.join(fs.realpathSync(path.dirname(configuredRoot)), path.basename(configuredRoot))
   if (isWithin(configuredRoot, filename)) filename = path.join(root, path.relative(configuredRoot, filename))
   if (!isWithin(root, filename) || fs.realpathSync(root) !== root || fs.realpathSync(filename) !== filename) return undefined
+  return filename
+}
+
+function readTranscript(configuredRoot: string, input: string, tailBytes?: number): Buffer | undefined {
+  const filename = canonicalTranscript(configuredRoot, input)
+  if (filename === undefined) return undefined
   const fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
   try {
     const before = fs.fstatSync(fd)
@@ -136,6 +143,28 @@ function transcriptFilename(tool: TranscriptTool, sessionId: string, input: stri
   const filename = path.resolve(input)
   if (!matchesFilename(tool, sessionId, path.basename(filename)) || filename.split(path.sep).includes('subagents')) return undefined
   return filename
+}
+
+/** The transcript path of a Claude Code session, or undefined when the hook reported something else. */
+export function claudeTranscriptPath(sessionId: string, input: string): string | undefined {
+  return transcriptFilename('claude_code', sessionId, input)
+}
+
+/** Open a transcript of Claude Code, also of a subagent, that may still be growing. The caller closes it. */
+export function openClaudeTranscript(input: string): number | undefined {
+  let filename: string | undefined
+  try {
+    filename = canonicalTranscript(transcriptRoot('claude_code'), input)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
+  if (filename === undefined) return undefined
+  const fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+  const stat = fs.fstatSync(fd)
+  if (stat.isFile() && stat.nlink === 1) return fd
+  fs.closeSync(fd)
+  return undefined
 }
 
 /** Reads a bounded, consistent local transcript for a single main session. */

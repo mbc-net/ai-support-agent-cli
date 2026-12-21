@@ -5,6 +5,7 @@ import * as path from 'path'
 
 import { escapeXml } from '../cli/service/escape-xml'
 import { getConfigDir } from '../config-manager'
+import { clearArtifactStates, countDroppedArtifactLinks } from './artifact-transcript'
 import { atomicWriteFile } from '../utils'
 import { bindWorklogOwner, fetchWorklogIdentity, readWorklogOwner, requireWorklogOwner, WorklogIdentityError } from './account'
 import { loadWorklogCredential, saveWorklogCredential, WorklogCredentialUnavailableError } from './credentials'
@@ -230,6 +231,7 @@ export function runWorklogUninstall(): void {
       delete settings.hookSource
       writeWorklogJson(configPath, settings)
     }
+    clearArtifactStates(configDir)
 
     const owner = launchAgentOwner(file)
     if (isLaunchAgentOwner(owner, configDir)) {
@@ -316,6 +318,8 @@ export function runWorklogStatus(): void {
     unverifiedDirectories: [...unverifiedDirectories].sort().slice(0, MAX_UNMATCHED_DIRECTORIES),
     unverifiedDirectoriesOmitted: Math.max(0, unverifiedDirectories.size - MAX_UNMATCHED_DIRECTORIES),
     unrecorded: countUnrecorded(configDir),
+    // Links to pages beyond the limit of one reply.
+    artifactLinksDropped: countDroppedArtifactLinks(configDir),
     rejected: countJsonFiles(spoolRejectedDir(configDir)),
     retentionDrops: readWorklogRetention(configDir),
     transcripts: readTranscriptSyncStatus(configDir),

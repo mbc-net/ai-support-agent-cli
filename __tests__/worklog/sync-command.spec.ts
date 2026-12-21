@@ -96,6 +96,80 @@ describe('worklog sync', () => {
     })
   })
 
+  describe('links to pages', () => {
+    const link = { provider: 'claude', kind: 'artifact', action: 'upsert', title: 'Example plan', url: 'https://claude.ai/artifact/a1' }
+    const features = (values?: string[]) => jest.mocked(worklogAccount.fetchWorklogIdentity)
+      .mockResolvedValue({ userId: 'user-a', tokenId: 'token-a', serverTime: Date.now(), ...(values && { features: values }) })
+    const queue = (extra: object = {}) => writeWorklogJson(eventPath, {
+      eventId, sessionId: 'synthetic-session', text: 'synthetic', kind: 'final', occurredAt, destination: { visibility: 'internal' }, artifactLinks: [link], ...extra,
+    })
+    const sent = (index = 0) => {
+      const bodies = fetchMock.mock.calls.map(([, init]) => init?.body).filter(body => body instanceof Uint8Array)
+      return JSON.parse(gunzipSync(bodies[index] as Uint8Array).toString())
+    }
+
+    it('sends them only when the server accepts them', async () => {
+      queue()
+      features(['artifact-links'])
+      fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+      await runWorklogSync()
+      expect(sent().artifactLinks).toEqual([link])
+    })
+
+    it.each([[undefined], [[]], [['other']]])('sends the reply without them when the features are %p', async (values) => {
+      queue()
+      features(values)
+      fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+      await runWorklogSync()
+      expect(sent()).toMatchObject({ text: 'synthetic' })
+      expect(sent()).not.toHaveProperty('artifactLinks')
+    })
+
+    it('sends those of a held reply together with it to the destination that the user chose', async () => {
+      queue({ destination: undefined, pendingReason: 'no_matching_rule', routingContext: { cwd: '/work/gone', resumedElsewhere: false, gitRemoteUnknown: true, folderMissing: true, unverified: true } })
+      features(['artifact-links'])
+      await runWorklogSync()
+      expect(fetchMock).not.toHaveBeenCalled()
+      setSessionTarget('synthetic-session', { visibility: 'internal', subjectTenantCode: 'example', subjectProjectCode: 'CHOSEN' }, { configDir: dir })
+      fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+      await runWorklogSync()
+      expect(new Headers(fetchMock.mock.calls[0][1]?.headers).get('x-work-log-subject-project-code')).toBe('CHOSEN')
+      expect(sent()).toMatchObject({ text: 'synthetic', artifactLinks: [link] })
+      expect(sent()).not.toHaveProperty('routingContext')
+    })
+
+    it('sends nothing but the agreed fields', async () => {
+      queue({ artifactLinks: [{ ...link, local: '/work' }, { ...link, url: 'https://claude.ai/artifact/a1?key=1' }, { ...link, title: 1 }, 'x'] })
+      features(['artifact-links'])
+      fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+      await runWorklogSync()
+      expect(sent().artifactLinks).toEqual([link])
+    })
+
+    it.each([['a prompt', { kind: 'prompt' }], ['a value that is not a list', { artifactLinks: link }], ['no usable link', { artifactLinks: [{}] }]])('leaves the field out for %s', async (_label, extra) => {
+      queue(extra)
+      features(['artifact-links'])
+      fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+      await runWorklogSync()
+      expect(sent()).not.toHaveProperty('artifactLinks')
+    })
+
+    it.each([[true], [false]])('repeats a batch without an answer with the same content (links: %p)', async (withLinks) => {
+      queue()
+      features(withLinks ? ['artifact-links'] : [])
+      jest.mocked(batchIds.uuidv7).mockReturnValueOnce(batchId)
+      fetchMock.mockRejectedValueOnce(new TypeError('connection lost'))
+      await runWorklogSync().catch(() => undefined)
+      expect(JSON.parse(fs.readFileSync(syncStatePath(), 'utf8'))).toMatchObject({ batchId, submitting: true })
+      fs.rmSync(path.join(dir, 'worklog', 'sync-retry.json'), { force: true })
+      features(withLinks ? [] : ['artifact-links'])
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 })).mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
+      await runWorklogSync()
+      expect(sent(1)).toEqual(sent(0))
+      expect('artifactLinks' in sent(1)).toBe(withLinks)
+    })
+  })
+
   describe('held records that are not recorded any more', () => {
     const cwd = '/work/private'
     const held = (pendingReason: string, extra: object = {}) => ({
