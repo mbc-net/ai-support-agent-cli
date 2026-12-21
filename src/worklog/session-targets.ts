@@ -115,14 +115,12 @@ function readForUpdate(configDir: string): SessionTargetsFile {
 }
 
 /**
- * Record the destination of one session. `visibility: tenant` is rejected
- * (it cannot be used in phase 1, so the session would stay pending).
+ * Record the destination of one session.
  */
 export function setSessionTarget(sessionId: string, destination: DestinationSpec, options: SessionTargetsWriteOptions = {}): SessionTargetEntry {
   if (!isValidSessionId(sessionId)) throw new Error('Invalid session ID')
   const validated = validateDestinationSpec(destination)
   if (!validated.ok) throw new Error(`Invalid destination: ${validated.error}`)
-  if (validated.value.visibility !== 'internal') throw new Error('Invalid destination: only visibility "internal" is available')
   const configDir = options.configDir ?? getConfigDir()
   const file = readForUpdate(configDir)
   const entry: SessionTargetEntry = { ...toDestinationSpec(validated.value), updatedAt: (options.now ?? new Date()).toISOString() }

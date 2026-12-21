@@ -124,6 +124,21 @@ export function syncStatePath(configDir: string = getConfigDir()): string {
   return path.join(worklogDir(configDir), SYNC_STATE_FILE_NAME)
 }
 
+export function deferredSyncDir(configDir: string = getConfigDir()): string {
+  return path.join(worklogDir(configDir), 'sync-deferred')
+}
+
+export function deferredSyncReceipts(configDir?: string): string[] {
+  const directory = deferredSyncDir(configDir)
+  const stat = fs.lstatSync(directory, { throwIfNoEntry: false })
+  if (!stat) return []
+  if (!stat.isDirectory()) throw new Error('Worklog deferred receipts must be a directory without symbolic links')
+  return fs.readdirSync(directory, { withFileTypes: true })
+    .filter(entry => entry.isFile() && /^[a-f0-9-]{36}\.json$/.test(entry.name))
+    .map(entry => path.join(directory, entry.name))
+    .sort()
+}
+
 export function syncRetryPath(configDir: string = getConfigDir()): string {
   return path.join(worklogDir(configDir), 'sync-retry.json')
 }
@@ -174,9 +189,12 @@ export function readSmallFile(filePath: string, maxBytes: number = MAX_CONFIG_FI
     if (stat.size > maxBytes) return { status: 'invalid', error: `larger than ${maxBytes} bytes` }
     const buffer = Buffer.alloc(stat.size)
     const read = stat.size === 0 ? 0 : fs.readSync(fd, buffer, 0, stat.size, 0)
-    return { status: 'ok', raw: buffer.subarray(0, read) }
+    if (read !== stat.size) return { status: 'invalid', error: 'incomplete read' }
+    return { status: 'ok', raw: buffer }
+  } catch (error) {
+    return { status: 'invalid', error: `cannot read (${String((error as NodeJS.ErrnoException).code)})` }
   } finally {
-    fs.closeSync(fd)
+    try { fs.closeSync(fd) } catch { /* Preserve the read result on close failure. */ }
   }
 }
 

@@ -1,3 +1,4 @@
+import { validateDestinationSpec } from './destination-config'
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
@@ -10,7 +11,7 @@ import {
 } from './worklog-files'
 
 type Tool = WorklogTranscriptEvidence['tool']
-type Receipt = NonNullable<WorklogTranscriptEvent['receipt']>
+type Receipt = NonNullable<WorklogTranscriptEvent['receipt']> & { occurredAt?: number }
 
 interface JournalEvent {
   event: WorklogTranscriptEvent
@@ -81,10 +82,10 @@ export function markTranscriptEvidenceGap(tool: Tool, sessionId: string, configD
   }
 }
 
-function pruneGapMarkers(directory: string, now: number): void {
+function pruneGapMarkers(directory: string, now: number, protectedMarkers: Set<string>): void {
   if (!fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return
   for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-    if (!entry.isFile() || !/^transcript-gap-[0-9a-f]{64}\.json$/.test(entry.name)) continue
+    if (protectedMarkers.has(entry.name) || !entry.isFile() || !/^transcript-gap-[0-9a-f]{64}\.json$/.test(entry.name)) continue
     const file = path.join(directory, entry.name)
     const stat = fs.lstatSync(file, { throwIfNoEntry: false })
     if (stat?.isFile() && stat.mtimeMs < now - RETENTION_MS) fs.rmSync(file, { force: true })
@@ -134,38 +135,34 @@ function parseJournalEvent(value: unknown, eventId: string): JournalEvent | unde
       typeof occurredAt !== 'number' || !Number.isFinite(occurredAt) || occurredAt <= 0 ||
       (turnId !== undefined && !isValidSessionId(turnId)) ||
       (textMissing !== undefined && typeof textMissing !== 'boolean')) return undefined
-  if (destination !== undefined && (!isPlainObject(destination) ||
-      destination.visibility !== 'internal' ||
-      (destination.subjectTenantCode !== undefined && typeof destination.subjectTenantCode !== 'string') ||
-      (destination.subjectProjectCode !== undefined && typeof destination.subjectProjectCode !== 'string'))) return undefined
+  const parsedDestination = destination === undefined ? undefined : validateDestinationSpec(destination)
+  if (parsedDestination && !parsedDestination.ok) return undefined
   const transcriptPath = eventPath(value.transcriptPath)
   if (value.transcriptPath !== undefined && !transcriptPath) return undefined
   return {
     startedHere, pending, transcriptPath,
     event: {
       eventId, kind, occurredAt, turnId, textMissing,
-      destination: isPlainObject(destination) ? {
-        visibility: 'internal',
-        subjectTenantCode: typeof destination.subjectTenantCode === 'string' ? destination.subjectTenantCode : undefined,
-        subjectProjectCode: typeof destination.subjectProjectCode === 'string' ? destination.subjectProjectCode : undefined,
-      } : undefined,
+      destination: parsedDestination?.value,
     },
   }
 }
 
 function parseReceipt(value: unknown): Receipt | undefined {
   if (!isPlainObject(value)) return undefined
-  const { origin, batchId, status, skippedCount } = value
+  const { origin, batchId, status, skippedCount, occurredAt } = value
   if (typeof origin !== 'string' || typeof batchId !== 'string' || !UUID_V7.test(batchId) ||
       (status !== 'ingested' && status !== 'rejected') ||
-      typeof skippedCount !== 'number' || !Number.isSafeInteger(skippedCount) || skippedCount < 0) return undefined
+      typeof skippedCount !== 'number' || !Number.isSafeInteger(skippedCount) || skippedCount < 0 ||
+      (occurredAt !== undefined &&
+        (typeof occurredAt !== 'number' || !Number.isSafeInteger(occurredAt) || occurredAt <= 0))) return undefined
   try {
     const url = new URL(origin)
     if (url.protocol !== 'https:' || url.origin !== origin) return undefined
   } catch {
     return undefined
   }
-  return { origin, batchId, status, skippedCount }
+  return { origin, batchId, status, skippedCount, occurredAt: typeof occurredAt === 'number' ? occurredAt : undefined }
 }
 
 export function recordTranscriptEvent(
@@ -182,7 +179,7 @@ export function recordTranscriptEvent(
 
 export function acknowledgeTranscriptEvent(
   tool: Tool, sessionId: string, eventId: string, receipt: {
-    origin: string; batchId: string; status: 'ingested' | 'rejected'; skippedCount: number
+    origin: string; batchId: string; status: 'ingested' | 'rejected'; skippedCount: number; occurredAt?: number
   }, configDir = getConfigDir(),
 ): void {
   if (!UUID_V7.test(eventId)) return
@@ -197,11 +194,12 @@ export function acknowledgeTranscriptEvent(
   writeEvidence(directory, `${eventId}.receipt.json`, parsed)
 }
 
-function readCandidate(directory: string, tool: Tool, sessionId: string, now: number): Candidate | undefined {
+function readCandidate(directory: string, tool: Tool, sessionId: string, serverTime: number, localTime: number, incoming: string): Candidate | undefined {
   if (!secureDirectory(directory)) return undefined
   const facts = new Map<string, { event?: JournalEvent; receipt?: Receipt }>()
-  const expiry = now - RETENTION_MS
-  const files: Array<{ filename: string; oldest: boolean }> = []
+  const expiry = serverTime - RETENTION_MS
+  const unconfirmedExpiry = localTime - RETENTION_MS
+  const files: Array<{ filename: string; eventId: string; modifiedAt: number }> = []
   let valid = true
   for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
     if (entry.isDirectory() && entry.name.startsWith('.evidence-')) continue
@@ -216,13 +214,13 @@ function readCandidate(directory: string, tool: Tool, sessionId: string, now: nu
       valid = false
       continue
     }
-    files.push({ filename, oldest: stat.mtimeMs < expiry })
+    const [ , eventId, kind ] = match
+    files.push({ filename, eventId, modifiedAt: stat.mtimeMs })
     const result = readSmallJsonFile(filename)
     if (result.status !== 'ok') {
       valid = false
       continue
     }
-    const [ , eventId, kind ] = match
     const fact = facts.get(eventId) ?? {}
     if (kind === 'event') {
       fact.event = parseJournalEvent(result.value, eventId)
@@ -234,7 +232,11 @@ function readCandidate(directory: string, tool: Tool, sessionId: string, now: nu
     facts.set(eventId, fact)
   }
   // Never remove fresh evidence written concurrently or drop a prefix of a live session.
-  if (files.length && files.every(file => file.oldest)) {
+  if (files.length && files.every(({ eventId, modifiedAt }) => {
+    const confirmedAt = facts.get(eventId)?.receipt?.occurredAt
+    return confirmedAt === undefined ? modifiedAt < unconfirmedExpiry : confirmedAt < expiry
+  }) && !Array.from(facts.keys()).some(eventId =>
+    fs.lstatSync(path.join(incoming, eventId + '.json'), { throwIfNoEntry: false })?.isFile())) {
     for (const file of files) fs.rmSync(file.filename, { force: true })
     return undefined
   }
@@ -248,7 +250,12 @@ function readCandidate(directory: string, tool: Tool, sessionId: string, now: nu
     transcriptPath = journal.transcriptPath
     startedHere &&= journal.startedHere
     rerouted ||= journal.pending
-    events.push({ ...journal.event, receipt })
+    if (receipt) {
+      const { occurredAt, ...acknowledgment } = receipt
+      events.push({ ...journal.event, occurredAt: occurredAt ?? journal.event.occurredAt, receipt: acknowledgment })
+    } else {
+      events.push(journal.event)
+    }
   }
   if (transcriptPath === undefined) return undefined
   events.sort((a, b) => a.occurredAt - b.occurredAt || a.eventId.localeCompare(b.eventId))
@@ -256,18 +263,22 @@ function readCandidate(directory: string, tool: Tool, sessionId: string, now: nu
   return { sessionId, transcriptPath, evidence: { tool, startedHere, hasGap, rerouted, events } }
 }
 
-export function listTranscriptEvidence(configDir = getConfigDir()): Candidate[] {
-  const now = Date.now()
-  pruneGapMarkers(spoolIncomingDir(configDir), now)
-  pruneGapMarkers(worklogDir(configDir), now)
+export function listTranscriptEvidence(configDir = getConfigDir(), serverTime = Date.now()): Candidate[] {
+  const now = Math.min(Date.now(), serverTime)
   const root = journalRoot(configDir)
-  if (!root) return []
   const candidates: Candidate[] = []
-  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+  const protectedMarkers = new Set<string>()
+  const entries = root ? fs.readdirSync(root, { withFileTypes: true }) : []
+  for (const entry of entries) {
     const match = SESSION_DIRECTORY.exec(entry.name)
-    if (!entry.isDirectory() || !match) continue
+    if (!root || !entry.isDirectory() || !match) continue
+    const [, tool, sessionId] = match
+    const directory = path.join(root, entry.name)
+    protectedMarkers.add(gapName(tool as Tool, sessionId))
     try {
-      const candidate = readCandidate(path.join(root, entry.name), match[1] as Tool, match[2], now)
+      const candidate = readCandidate(directory, tool as Tool, sessionId, serverTime, now, spoolIncomingDir(configDir))
+      // Keep the guard whenever the journal still has evidence, including malformed evidence.
+      if (fs.readdirSync(directory).length === 0) protectedMarkers.delete(gapName(tool as Tool, sessionId))
       if (candidate && gapPaths(configDir, candidate.evidence.tool, candidate.sessionId)
         .every(file => readSmallJsonFile(file).status === 'missing')) {
         candidates.push(candidate)
@@ -276,5 +287,7 @@ export function listTranscriptEvidence(configDir = getConfigDir()): Candidate[] 
       // An unreadable or changing session is not eligible.
     }
   }
+  pruneGapMarkers(spoolIncomingDir(configDir), now, protectedMarkers)
+  pruneGapMarkers(worklogDir(configDir), now, protectedMarkers)
   return candidates
 }

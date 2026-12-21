@@ -1,3 +1,4 @@
+import { type WorklogDestination, worklogDestinationHeaders } from './destination-config'
 import { isPlainObject } from './worklog-files'
 
 const API_PATH = '/api/my/work-logs/transcripts'
@@ -13,11 +14,12 @@ const REQUIRED_FIELDS = [
 ] as const
 const FIELD_NAMES = new Set<string>([...REQUIRED_FIELDS, 'X-Amz-Security-Token'])
 const STATUSES = ['issued', 'ready', 'revoked', 'rejected'] as const
-const RETRYABLE_REASONS = ['stale', 'replaced'] as const
+const RETRYABLE_REASONS = ['stale', 'replaced', 'unauthorized'] as const
 type RetryableReason = (typeof RETRYABLE_REASONS)[number]
 type TranscriptStatus = (typeof STATUSES)[number]
 
 interface IssueInput {
+  destination?: WorklogDestination
   tool: 'claude_code' | 'codex'
   sessionId: string
   batchIds: string[]
@@ -41,7 +43,7 @@ export class TranscriptTicketError extends Error {
 }
 
 export class TranscriptHttpError extends Error {
-  constructor(readonly status: number, readonly reason?: 'no_session' | 'not_issued') {
+  constructor(readonly status: number, readonly reason?: 'no_session' | 'not_issued', readonly retryAfter?: string | null) {
     super(`Worklog transcript request returned HTTP ${status}${reason ? ` (${reason})` : ''}`)
   }
 }
@@ -63,7 +65,7 @@ function allowedS3Url(value: string, bucket: string): boolean {
     || (url.hostname === regionHost && (url.pathname === `/${bucket}` || url.pathname === `/${bucket}/`))
 }
 
-function readTicket(value: unknown, bucket: string): TranscriptTicket {
+function readTicket(value: unknown, bucket: string, now: number): TranscriptTicket {
   if (!isPlainObject(value) || !validUploadId(value.uploadId) || typeof value.expiresAt !== 'string'
     || !Number.isFinite(Date.parse(value.expiresAt))
     || typeof value.maxBytes !== 'number' || !Number.isSafeInteger(value.maxBytes)
@@ -72,7 +74,7 @@ function readTicket(value: unknown, bucket: string): TranscriptTicket {
     || !isPlainObject(value.upload.fields)) {
     throw new TranscriptTicketError('invalid')
   }
-  if (Date.parse(value.expiresAt) <= Date.now()) throw new TranscriptTicketError('expired')
+  if (Date.parse(value.expiresAt) <= now) throw new TranscriptTicketError('expired')
   const fields = value.upload.fields
   if (REQUIRED_FIELDS.some(field => !Object.hasOwn(fields, field))
     || Object.entries(fields).some(([field, item]) => !FIELD_NAMES.has(field) || typeof item !== 'string' || !item || item.length > 16_384)
@@ -107,7 +109,11 @@ async function json(response: Response): Promise<unknown> {
 export class WorklogTranscriptTransport {
   private readonly bucket: string
 
-  constructor(private readonly apiOrigin: string, private readonly token: string) {
+  constructor(
+    private readonly apiOrigin: string,
+    private readonly token: string,
+    private readonly now: () => number = Date.now,
+  ) {
     const bucket = S3_BUCKETS.get(apiOrigin)
     if (!bucket) throw new Error('Unsupported worklog transcript API origin')
     if (!/^[!-~]+$/.test(token)) throw new Error('Invalid worklog transcript credential')
@@ -122,7 +128,7 @@ export class WorklogTranscriptTransport {
     const body = response.status === 422 ? await json(response).catch(() => undefined) : undefined
     const reason = isPlainObject(body) && (body.reason === 'no_session' || body.reason === 'not_issued')
       ? body.reason : undefined
-    throw new TranscriptHttpError(response.status, reason)
+    throw new TranscriptHttpError(response.status, reason, response.headers.get('retry-after'))
   }
 
   async issue(input: IssueInput): Promise<TranscriptTicket> {
@@ -134,13 +140,13 @@ export class WorklogTranscriptTransport {
     }
     return readTicket(await this.api('/upload-urls', 200, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-work-log-visibility': 'internal' },
+      headers: { 'Content-Type': 'application/json', ...worklogDestinationHeaders(input.destination ?? { visibility: 'internal' }) },
       body: JSON.stringify({ tool, sessionId, batchIds }),
-    }), this.bucket)
+    }), this.bucket, this.now())
   }
 
   async upload(ticket: TranscriptTicket, gzip: Blob): Promise<void> {
-    const { upload, maxBytes } = readTicket(ticket, this.bucket)
+    const { upload, maxBytes } = readTicket(ticket, this.bucket, this.now())
     if (gzip.size === 0 || gzip.size > maxBytes || gzip.type !== 'application/gzip') {
       throw new Error('Invalid worklog transcript upload payload')
     }
@@ -148,20 +154,20 @@ export class WorklogTranscriptTransport {
     for (const [field, value] of Object.entries(upload.fields)) body.append(field, value)
     body.append('file', gzip, 'transcript.jsonl.gz')
     const response = await send('upload', upload.url, { method: 'POST', body, credentials: 'omit' })
-    if (response.status !== 204) throw new TranscriptHttpError(response.status)
+    if (response.status !== 204) throw new TranscriptHttpError(response.status, undefined, response.headers.get('retry-after'))
   }
 
-  async complete(uploadId: string): Promise<void> {
+  async complete(uploadId: string, destination?: WorklogDestination): Promise<void> {
     if (!validUploadId(uploadId)) throw new Error('Invalid worklog transcript upload ID')
-    const result = await this.api(`/${uploadId}/complete`, 202, { method: 'POST' })
+    const result = await this.api(`/${uploadId}/complete`, 202, { method: 'POST', headers: destination && worklogDestinationHeaders(destination) })
     if (!isPlainObject(result) || result.uploadId !== uploadId || result.status !== 'issued') {
       throw new Error('Unexpected worklog transcript completion response')
     }
   }
 
-  async poll(uploadId: string): Promise<{ status: TranscriptStatus; completedAt: string | null; retryableReason?: RetryableReason; superseded?: boolean }> {
+  async poll(uploadId: string, destination?: WorklogDestination): Promise<{ status: TranscriptStatus; completedAt: string | null; retryableReason?: RetryableReason; superseded?: boolean }> {
     if (!validUploadId(uploadId)) throw new Error('Invalid worklog transcript upload ID')
-    const result = await this.api(`/${uploadId}`, 200)
+    const result = await this.api(`/${uploadId}`, 200, destination && { headers: worklogDestinationHeaders(destination) })
     if (!isPlainObject(result) || result.uploadId !== uploadId || !STATUSES.includes(result.status as TranscriptStatus)
       || (result.completedAt !== null && (typeof result.completedAt !== 'string' || !Number.isFinite(Date.parse(result.completedAt))))) {
       throw new Error('Unexpected worklog transcript status response')

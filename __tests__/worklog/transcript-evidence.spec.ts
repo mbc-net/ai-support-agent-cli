@@ -3,9 +3,9 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 
 import {
-  acknowledgeTranscriptEvent, listTranscriptEvidence, recordTranscriptEvent,
+  acknowledgeTranscriptEvent, listTranscriptEvidence, markTranscriptEvidenceGap, recordTranscriptEvent,
 } from '../../src/worklog/transcript-evidence'
-import type { WorklogTranscriptEvent } from '../../src/worklog/transcript-eligibility'
+import { getWorklogTranscriptEligibility, type WorklogTranscriptEvent } from '../../src/worklog/transcript-eligibility'
 
 const sessionId = 'test-session'
 const promptId = '00000000-0000-7000-8000-000000000001'
@@ -59,6 +59,32 @@ describe('transcript evidence journal', () => {
       expect(fs.statSync(filename).mode & 0o777).toBe(0o600)
       expect(fs.readFileSync(filename, 'utf8')).not.toContain('must never be recorded')
     }
+  })
+
+  it('uses the acknowledged event times for transcript eligibility after clock correction', () => {
+    const corrected = Date.now() - 20 * 60_000
+    record('prompt')
+    record('final')
+    acknowledgeTranscriptEvent('codex', sessionId, promptId, { ...receipt, occurredAt: corrected }, directory)
+    acknowledgeTranscriptEvent('codex', sessionId, finalId, { ...receipt, occurredAt: corrected + 1000 }, directory)
+    const { evidence } = listTranscriptEvidence(directory)[0]
+    expect(getWorklogTranscriptEligibility(evidence, receipt.origin, 1, Date.now())).toMatchObject({ eligible: true })
+    expect(evidence.events.map(event => event.occurredAt)).toEqual([corrected, corrected + 1000])
+  })
+
+  it('keeps a gap marker when its journal survives an apparent expiration', () => {
+    const now = Date.now()
+    record('prompt')
+    record('final')
+    acknowledgeTranscriptEvent('codex', sessionId, promptId, { ...receipt, occurredAt: now - 20 * 60_000 }, directory)
+    acknowledgeTranscriptEvent('codex', sessionId, finalId, { ...receipt, occurredAt: now - 19 * 60_000 }, directory)
+    markTranscriptEvidenceGap('codex', sessionId, directory)
+    const incoming = path.join(directory, 'worklog', 'spool', 'incoming')
+    const marker = path.join(incoming, fs.readdirSync(incoming).find(file => file.startsWith('transcript-gap-'))!)
+    const old = new Date(now - 61 * 24 * 60 * 60_000)
+    fs.utimesSync(marker, old, old)
+    expect(listTranscriptEvidence(directory, now)).toEqual([])
+    expect(fs.existsSync(marker)).toBe(true)
   })
 
   it('never removes pending status and refuses mixed transcript paths', () => {
@@ -124,6 +150,41 @@ describe('transcript evidence journal', () => {
     expect(listTranscriptEvidence(directory)[0].evidence.events).toHaveLength(2)
     fs.utimesSync(path.join(journal, `${finalId}.event.json`), old, old)
     expect(listTranscriptEvidence(directory)).toEqual([])
+    expect(fs.readdirSync(journal)).toHaveLength(0)
+  })
+
+  it('expires acknowledged evidence by server time while preserving a journal with an unconfirmed event', () => {
+    const day = 24 * 60 * 60_000
+    const localTime = Date.now()
+    const serverTime = localTime + 61 * day
+    record('prompt')
+    record('final')
+    acknowledgeTranscriptEvent('codex', sessionId, promptId, { ...receipt, occurredAt: localTime }, directory)
+
+    const wall = jest.spyOn(Date, 'now').mockReturnValue(localTime)
+    try {
+      expect(listTranscriptEvidence(directory, serverTime)[0].evidence.events).toHaveLength(2)
+      acknowledgeTranscriptEvent('codex', sessionId, finalId, { ...receipt, occurredAt: localTime + 1 }, directory)
+      expect(listTranscriptEvidence(directory, localTime + 59 * day)[0].evidence.events).toHaveLength(2)
+      expect(listTranscriptEvidence(directory, serverTime)).toEqual([])
+      expect(fs.readdirSync(journal)).toHaveLength(0)
+    } finally {
+      wall.mockRestore()
+    }
+  })
+
+  it('expires acknowledged evidence even when journal file timestamps are ahead', () => {
+    const day = 24 * 60 * 60_000
+    const confirmedAt = Date.now()
+    record('prompt')
+    acknowledgeTranscriptEvent('codex', sessionId, promptId, { ...receipt, occurredAt: confirmedAt }, directory)
+    const future = new Date(confirmedAt + 30 * day)
+    for (const name of fs.readdirSync(journal)) {
+      const filename = path.join(journal, name)
+      fs.utimesSync(filename, future, future)
+    }
+    expect(listTranscriptEvidence(directory, confirmedAt + 60 * day)).toHaveLength(1)
+    expect(listTranscriptEvidence(directory, confirmedAt + 60 * day + 1)).toEqual([])
     expect(fs.readdirSync(journal)).toHaveLength(0)
   })
 })
