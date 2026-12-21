@@ -21,8 +21,10 @@ import {
   userConfigPath, writeWorklogJson,
 } from './worklog-files'
 import { validateRuleFile } from './destination-config'
+import { display } from './target-command'
 
 const LABEL = 'com.ai-support-agent.worklog.sync'
+const MAX_UNMATCHED_DIRECTORIES = 20
 
 export async function runWorklogLogin(apiUrlInput: string, deviceLabel?: string, claimLegacyQueue = false, legacyOwner?: string): Promise<void> {
   const apiUrl = worklogApiOrigin(apiUrlInput)
@@ -261,6 +263,8 @@ export function runWorklogStatus(): void {
   let heldByDamagedReceipt = 0
   let heldForUnverifiedTime = 0
   let pending = 0
+  const pendingReasons = new Map<string, number>()
+  const unmatchedDirectories = new Set<string>()
   for (const name of incomingEvents) {
     if (!held || held.has(name)) {
       heldByDamagedReceipt++
@@ -269,7 +273,14 @@ export function runWorklogStatus(): void {
     const event = readSmallJsonFile(path.join(incoming, name))
     if (event.status !== 'ok' || !isPlainObject(event.value)) continue
     if (clock && isWorklogEventTimeUnverified(event.value, clock, now)) heldForUnverifiedTime++
-    else if (typeof event.value.pendingReason === 'string') pending++
+    else if (typeof event.value.pendingReason === 'string') {
+      const { pendingReason, routingContext } = event.value
+      pending++
+      pendingReasons.set(pendingReason, (pendingReasons.get(pendingReason) ?? 0) + 1)
+      if (pendingReason === 'no_matching_rule' && isPlainObject(routingContext) && typeof routingContext.cwd === 'string') {
+        unmatchedDirectories.add(display(routingContext.cwd))
+      }
+    }
   }
   const deferredDir = deferredSyncDir(configDir)
   const damagedReceipts = fs.lstatSync(deferredDir, { throwIfNoEntry: false })?.isDirectory()
@@ -289,6 +300,9 @@ export function runWorklogStatus(): void {
     heldForUnverifiedTime,
     damagedReceipts,
     pending: pending + countJsonFiles(spoolPendingDir(configDir)),
+    pendingReasons: Object.fromEntries(pendingReasons),
+    unmatchedDirectories: [...unmatchedDirectories].sort().slice(0, MAX_UNMATCHED_DIRECTORIES),
+    unmatchedDirectoriesOmitted: Math.max(0, unmatchedDirectories.size - MAX_UNMATCHED_DIRECTORIES),
     rejected: countJsonFiles(spoolRejectedDir(configDir)),
     retentionDrops: readWorklogRetention(configDir),
     transcripts: readTranscriptSyncStatus(configDir),

@@ -49,6 +49,12 @@ describe('runWorklogTarget', () => {
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
+  it('explains that no rule matches when unmatched is hold', async () => {
+    writeFile(userConfigPath(configDir), JSON.stringify({ version: 1, rules: [], unmatched: 'hold' }))
+    expect(await runWorklogTarget({}, context())).toBe(0)
+    expect(lines).toEqual(['Destination for this directory: pending: no_matching_rule - add a rule for this directory to worklog.json'])
+  })
+
   describe('--session', () => {
     it('writes the session target (default visibility internal)', async () => {
       expect(await runWorklogTarget({ session: 's1', tenant: 'example_corp', project: 'EXAMPLE_01' }, context())).toBe(0)

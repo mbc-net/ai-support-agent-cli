@@ -105,6 +105,47 @@ describe('worklog launch agent lifecycle', () => {
     expect(loaded).toBe(true)
   })
 
+  it('keeps the unmatched setting when installing and uninstalling', () => {
+    writeWorklogJson(userConfigPath(), { version: 1, rules: [], unmatched: 'hold' })
+    runWorklogInstall('test-hook')
+    expect(readSmallJsonFile(userConfigPath())).toMatchObject({ value: { unmatched: 'hold', hookSource: { claude_code: 'test-hook' } } })
+    runWorklogUninstall()
+    expect(JSON.parse(fs.readFileSync(userConfigPath(), 'utf8'))).toEqual({ version: 1, rules: [], unmatched: 'hold' })
+  })
+
+  it('reports pending reasons and the directories that no rule matches', () => {
+    const stdout = jest.spyOn(process.stdout, 'write').mockReturnValue(true)
+    const status = () => {
+      runWorklogStatus()
+      return JSON.parse(String(stdout.mock.lastCall?.[0]))
+    }
+    expect(status()).toMatchObject({ pending: 0, pendingReasons: {}, unmatchedDirectories: [], unmatchedDirectoriesOmitted: 0 })
+
+    let id = 0
+    const hold = (pendingReason: string, cwd: unknown) => writeWorklogJson(
+      path.join(spoolIncomingDir(), `00000000-0000-7000-8000-${String(++id).padStart(12, '0')}.json`),
+      { pendingReason, routingContext: { cwd } },
+    )
+    hold('no_matching_rule', '/work/b')
+    hold('no_matching_rule', '/work/a')
+    hold('no_matching_rule', '/work/b')
+    hold('no_matching_rule', '/work/\u001b[31m\u009b')
+    hold('no_matching_rule', undefined)
+    hold('resumed_elsewhere', '/work/resumed')
+    expect(status()).toMatchObject({
+      queued: 0,
+      pending: 6,
+      pendingReasons: { no_matching_rule: 5, resumed_elsewhere: 1 },
+      unmatchedDirectories: ['/work/?[31m?', '/work/a', '/work/b'],
+      unmatchedDirectoriesOmitted: 0,
+    })
+
+    for (let i = 0; i < 20; i++) hold('no_matching_rule', `/work/more-${i}`)
+    const limited = status()
+    expect(limited.unmatchedDirectories).toHaveLength(20)
+    expect(limited.unmatchedDirectoriesOmitted).toBe(3)
+  })
+
   it('reports and stops the same launch agent through a directory alias', () => {
     runWorklogInstall('test-hook')
     const alias = path.join(folder, 'alias')
