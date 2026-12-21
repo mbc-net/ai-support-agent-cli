@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
 
+import type { WorklogDestination } from './destination-config'
 import { createLineRedactor, redactText } from './redaction'
 import { getWorklogTranscriptEligibility, type WorklogTranscriptEvidence } from './transcript-eligibility'
 import { parseWorklogTranscript } from './transcript-file'
@@ -12,6 +13,7 @@ const MAX_REDACTED_BYTES = 256 * 1024 * 1024
 
 export interface PreparedWorklogTranscript {
   batchIds: string[]
+  destination?: WorklogDestination
   gzip: Buffer
   digest: string
 }
@@ -62,5 +64,10 @@ export function prepareWorklogTranscript(input: {
   const content = redacted.join('\n')
   const gzip = gzipSync(content)
   if (gzip.byteLength > MAX_COMPRESSED_BYTES) return undefined
-  return { batchIds: eligibility.batchIds, gzip, digest: createHash('sha256').update(content).digest('hex') }
+  const { batchIds, destination } = eligibility
+  const digest = createHash('sha256')
+  if (destination) {
+    digest.update(JSON.stringify([destination.visibility, destination.subjectTenantCode, destination.subjectProjectCode]) + '\n')
+  }
+  return { batchIds, gzip, digest: digest.update(content).digest('hex'), ...(destination ? { destination } : {}) }
 }

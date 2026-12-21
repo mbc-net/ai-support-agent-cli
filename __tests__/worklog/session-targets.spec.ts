@@ -72,7 +72,7 @@ describe('session-targets', () => {
   it('rejects invalid input to setSessionTarget', () => {
     expect(() => setSessionTarget('a b', { visibility: 'internal' }, { configDir })).toThrow('Invalid session ID')
     expect(() => setSessionTarget('s', { visibility: 'internal', subjectProjectCode: 'P' }, { configDir })).toThrow('Invalid destination')
-    expect(() => setSessionTarget('s', { visibility: 'tenant', subjectTenantCode: 'example_corp' }, { configDir })).toThrow('only visibility "internal"')
+    expect(setSessionTarget('s', { visibility: 'tenant', subjectTenantCode: 'example_corp' }, { configDir })).toMatchObject({ visibility: 'tenant', subjectTenantCode: 'example_corp' })
   })
 
   it('does not overwrite an unreadable file', () => {

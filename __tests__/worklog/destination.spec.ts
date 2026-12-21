@@ -49,13 +49,13 @@ describe('decideDestination (rules 0-4)', () => {
     })
   })
 
-  it('rule 1: tenant visibility is pending and does not fall through', () => {
+  it('rule 1: tenant visibility resolves without falling through', () => {
     const decision = decideDestination({
       ...none,
       sessionTarget: { status: 'ok', entry: { visibility: 'tenant', subjectTenantCode: 't' } },
       userConfig: { status: 'ok', file: rules({ match: { gitRemote: REMOTE }, visibility: 'internal' }) },
     }, ctx)
-    expect(decision).toMatchObject({ status: 'pending', pendingReason: 'visibility_tenant', source: 'session' })
+    expect(decision).toMatchObject({ status: 'resolved', destination: { visibility: 'tenant', subjectTenantCode: 't' }, source: 'session' })
   })
 
   it('rule 1: an unreadable session target is pending and does not fall through', () => {
@@ -81,9 +81,9 @@ describe('decideDestination (rules 0-4)', () => {
       expect(decision).toEqual({ status: 'resolved', destination: { visibility: 'internal', subjectTenantCode: 'session_t' }, source: 'session', resolvedResumedElsewhere: true })
     })
 
-    it('an unusable rule 1 keeps it pending', () => {
-      expect(decideDestination({ ...everything, sessionTarget: { status: 'ok', entry: { visibility: 'tenant' } } }, resumed))
-        .toMatchObject({ status: 'pending', pendingReason: 'visibility_tenant' })
+    it('an explicit tenant target resolves a resumed session', () => {
+      expect(decideDestination({ ...everything, sessionTarget: { status: 'ok', entry: { visibility: 'tenant', subjectTenantCode: 't' } } }, resumed))
+        .toMatchObject({ status: 'resolved', destination: { visibility: 'tenant', subjectTenantCode: 't' }, resolvedResumedElsewhere: true })
     })
   })
 
@@ -105,13 +105,13 @@ describe('decideDestination (rules 0-4)', () => {
       .toEqual({ status: 'resolved', destination: { visibility: 'internal' }, source: 'user', resolvedResumedElsewhere: false })
   })
 
-  it('rule 2: tenant visibility is pending and does not fall through', () => {
+  it('rule 2: tenant visibility resolves without falling through', () => {
     const decision = decideDestination({
       ...none,
       userConfig: { status: 'ok', file: rules({ match: { gitRemote: REMOTE }, visibility: 'tenant', subjectTenantCode: 't' }) },
       repositoryConfig: { status: 'ok', path: '/r', sha256: 'h', trusted: true, file: rules({ visibility: 'internal' }) },
     }, ctx)
-    expect(decision).toMatchObject({ status: 'pending', pendingReason: 'visibility_tenant', source: 'user' })
+    expect(decision).toMatchObject({ status: 'resolved', destination: { visibility: 'tenant', subjectTenantCode: 't' }, source: 'user' })
   })
 
   it('rule 2: an unreadable user config is pending', () => {
@@ -136,11 +136,11 @@ describe('decideDestination (rules 0-4)', () => {
     expect(decision).toMatchObject({ status: 'pending', pendingReason: 'repository_untrusted', source: 'repository' })
   })
 
-  it('rule 3: a trusted tenant rule is pending', () => {
+  it('rule 3: a trusted tenant rule resolves', () => {
     expect(decideDestination({
       ...none,
       repositoryConfig: { status: 'ok', path: '/r', sha256: 'h', trusted: true, file: rules({ visibility: 'tenant', subjectTenantCode: 't' }) },
-    }, ctx)).toMatchObject({ status: 'pending', pendingReason: 'visibility_tenant', source: 'repository' })
+    }, ctx)).toMatchObject({ status: 'resolved', destination: { visibility: 'tenant', subjectTenantCode: 't' }, source: 'repository' })
   })
 
   it('rule 3: an untrusted repository config whose rules do not match falls to rule 4', () => {

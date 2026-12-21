@@ -48,6 +48,18 @@ describe('worklog transcript eligibility', () => {
     }
   })
 
+  it('allows scoped internal transcripts only and rejects tenant transcripts', () => {
+    const session = evidence()
+    const tenant = { visibility: 'tenant', subjectTenantCode: 'tenant-a', subjectProjectCode: 'project-a' } as const
+    const internal = { ...tenant, visibility: 'internal' } as const
+    for (const event of session.events) event.destination = internal
+    expect(getWorklogTranscriptEligibility(session, origin, 1, now)).toMatchObject({
+      eligible: true, destination: internal,
+    })
+    for (const event of session.events) event.destination = tenant
+    expect(getWorklogTranscriptEligibility(session, origin, 1, now)).toEqual({ eligible: false, reason: 'destination' })
+  })
+
   it('blocks a receipt from a different origin, or a different destination', () => {
     const session = evidence()
     expect(getWorklogTranscriptEligibility(session, 'https://elsewhere.example.test', 1, now)).toEqual({

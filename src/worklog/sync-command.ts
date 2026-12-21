@@ -1,23 +1,28 @@
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
+import { uptime } from 'node:os'
 import * as path from 'node:path'
 import { gzipSync } from 'node:zlib'
 
 import { getConfigDir } from '../config-manager'
+import { bindWorklogOwner, fetchWorklogIdentity, requireWorklogOwner, verifyWorklogIdentity } from './account'
+import { observeServerClock, projectCaptureTime, readCaptureClock, readServerClock, type ServerClock } from './clock'
 import { loadWorklogCredential } from './credentials'
 import { PENDING_REASONS, resolveDestination } from './destination'
+import { validateDestinationSpec, worklogDestinationHeaders } from './destination-config'
 import { isWorklogSessionId } from './hook-input'
 import { normalizeGitRemote } from './git-remote'
 import { isValidSessionId, lookupSessionTarget, readSessionTargets } from './session-targets'
 import { acquireWorklogSyncLock } from './sync-lock'
-import { TransientWorklogError, withWorklogRetry } from './sync-retry'
+import { retryAfterMs, TransientWorklogError, withWorklogRetry } from './sync-retry'
 import { pruneWorklogSpool, withinWorklogSendAge, WORKLOG_EVENT_FILE } from './spool-retention'
 import { acknowledgeTranscriptEvent, listTranscriptEvidence, markTranscriptEvidenceGap } from './transcript-evidence'
 import { prepareWorklogTranscript } from './transcript-preparation'
 import { syncWorklogTranscripts } from './transcript-sync'
+import { uuidv7, UUID_V7_PATTERN } from './uuidv7'
 import {
-  appendJsonLine, endpointPath, ensureWorklogDir, isPlainObject, readSmallJsonFile,
-  spoolIncomingDir, spoolRejectedDir, syncErrorsPath, syncLockPath, syncStatePath, userConfigPath, writeWorklogJson,
+  appendJsonLine, deferredSyncDir, deferredSyncReceipts, endpointPath, ensureWorklogDir, isPlainObject, readSmallJsonFile,
+  spoolIncomingDir, spoolRejectedDir, syncErrorsPath, syncLockPath, syncStatePath, userConfigPath, worklogDir, writeWorklogJson,
 } from './worklog-files'
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
@@ -28,13 +33,54 @@ const API_EVENT_FIELDS = new Set([
   'gitRemote', 'gitBranch', 'cwdLabel', 'gitCommit', 'gitDirty', 'deviceId', 'deviceLabel', 'redactedCount',
 ])
 
-type EventRef = { file: string; hash: string }
+type EventRef = { file: string; hash: string; occurredAt?: string }
 type DestinationHeaders = Record<string, string>
+type WorklogCredential = { token: string; tokenId: string; serverTime: number; clock: ServerClock; now: () => number }
 type QueuedEvent = { ref: EventRef; record: Record<string, unknown>; headers: DestinationHeaders }
 
 class WorklogHttpError extends Error {
   constructor(readonly status: number) {
     super(`Worklog API returned HTTP ${status}`)
+  }
+}
+
+class InvalidWorklogReceipt extends Error {
+  constructor(message: string, readonly refs?: EventRef[]) {
+    super(message)
+  }
+}
+
+class WorklogClockSkewError extends TransientWorklogError {}
+class WorklogBatchIdExpiredError extends WorklogClockSkewError {}
+class WorklogRateLimitError extends TransientWorklogError {}
+class WorklogTenantQuotaError extends WorklogRateLimitError {}
+
+function quotaScope(headers: DestinationHeaders): string {
+  return headers['x-work-log-visibility'] === 'tenant'
+    ? 'tenant:' + headers['x-work-log-subject-tenant-code']
+    : 'internal'
+}
+
+function tenantCooldowns(configDir: string, now: () => number) {
+  const serverTime = now()
+  const file = path.join(worklogDir(configDir), 'tenant-cooldowns-server.json')
+  const stored = readSmallJsonFile(file)
+  const values = new Map<string, number>()
+  if (stored.status === 'ok' && isPlainObject(stored.value) &&
+      stored.value.clock === 'server' && isPlainObject(stored.value.deadlines)) {
+    for (const [scope, until] of Object.entries(stored.value.deadlines)) {
+      if (typeof until === 'number' && Number.isFinite(until) && until > serverTime) values.set(scope, until)
+    }
+  }
+  return {
+    waiting(headers: DestinationHeaders) {
+      return (values.get(quotaScope(headers)) ?? 0) > now()
+    },
+    defer(headers: DestinationHeaders, error: WorklogTenantQuotaError) {
+      const serverTime = now()
+      values.set(quotaScope(headers), serverTime + Math.max(5 * 60_000, retryAfterMs(error.retryAfter, serverTime)))
+      writeWorklogJson(file, { clock: 'server', deadlines: Object.fromEntries(values) })
+    },
   }
 }
 
@@ -47,10 +93,15 @@ export function worklogApiOrigin(input: string): string {
 }
 
 function destinationHeaders(value: unknown): DestinationHeaders | undefined {
-  if (!isPlainObject(value) || value.visibility !== 'internal') return undefined
-  // Initial trial is confined to the operator's unclassified internal history.
-  if (value.subjectTenantCode != null || value.subjectProjectCode != null) return undefined
-  return { 'x-work-log-visibility': 'internal' }
+  if (!isPlainObject(value)) return undefined
+  const destination = validateDestinationSpec({
+    visibility: value.visibility,
+    subjectTenantCode: value.subjectTenantCode ?? undefined,
+    subjectProjectCode: value.subjectProjectCode ?? undefined,
+  })
+  if (!destination.ok) return undefined
+
+  return worklogDestinationHeaders(destination.value)
 }
 
 function isAbsolutePath(value: unknown): value is string {
@@ -74,20 +125,81 @@ function resolvePendingDestination(configDir: string, event: Record<string, unkn
   return decision.status === 'resolved' ? decision.destination : undefined
 }
 
-function readEvent(configDir: string, file: string, now: number): QueuedEvent | undefined {
-  const result = readSmallJsonFile(path.join(spoolIncomingDir(configDir), file))
+function readEvent(configDir: string, file: string, clock: ServerClock): QueuedEvent | undefined {
+  return parseEvent(configDir, file, clock, readSmallJsonFile(path.join(spoolIncomingDir(configDir), file)))
+}
+
+function capturedEventTime(event: Record<string, unknown>, clock: ServerClock): number | undefined {
+  const captured = typeof event.trustedCaptureTime === 'number' ? event.trustedCaptureTime : projectCaptureTime(clock, event.captureClock)
+  return captured !== undefined && Number.isSafeInteger(captured) && captured > 0 && captured < 2 ** 48 ? captured : undefined
+}
+
+export function isWorklogEventTimeUnverified(event: Record<string, unknown>, clock: ServerClock, now: number): boolean {
+  return parseCaptureClock(event.captureClock) !== undefined && capturedEventTime(event, clock) === undefined &&
+    (!withinWorklogSendAge(event.occurredAt, now) || isFutureEvent(event.occurredAt, now))
+}
+
+function isFutureEvent(occurredAt: unknown, now: number): boolean {
+  return typeof occurredAt === 'string' && Date.parse(occurredAt) > now + 24 * 60 * 60_000
+}
+
+function parseEvent(
+  configDir: string, file: string, clock: ServerClock,
+  result: ReturnType<typeof readSmallJsonFile>, originalHeaders?: DestinationHeaders, wireTime?: string,
+): QueuedEvent | undefined {
   if (result.status !== 'ok' || !isPlainObject(result.value)) return undefined
+  const hash = createHash('sha256').update(result.raw).digest('hex')
   const event = result.value
-  if (event.eventId !== file.slice(0, -5) || !withinWorklogSendAge(event.occurredAt, now)) return undefined
+  const captured = wireTime === undefined ? capturedEventTime(event, clock) : undefined
+  const occurredAt = wireTime ?? (captured === undefined ? event.occurredAt : new Date(captured).toISOString())
+  if (typeof occurredAt !== 'string' || event.eventId !== file.slice(0, -5) || !withinWorklogSendAge(occurredAt, clock.serverTime) || isFutureEvent(occurredAt, clock.serverTime)) return undefined
   if (!isWorklogSessionId(event.sessionId)) {
-    finishEvents(configDir, [{ file, hash: createHash('sha256').update(result.raw).digest('hex') }], true)
+    finishEvents(configDir, [{ file, hash }], true)
     return undefined
   }
-  const headers = destinationHeaders(event.pendingReason === undefined ? event.destination : resolvePendingDestination(configDir, event))
+  const headers = originalHeaders ?? destinationHeaders(event.pendingReason === undefined ? event.destination : resolvePendingDestination(configDir, event))
   if (!headers) return undefined
   // Only wire-format fields leave the computer, including when a spool record has local routing data.
   const record = Object.fromEntries(Object.entries(event).filter(([key]) => API_EVENT_FIELDS.has(key)))
-  return { ref: { file, hash: createHash('sha256').update(result.raw).digest('hex') }, record, headers }
+  record.occurredAt = occurredAt
+  return { ref: { file, hash, occurredAt }, record, headers }
+}
+
+function readRetryEvents(configDir: string, refs: EventRef[], headers: DestinationHeaders, clock: ServerClock): { events: QueuedEvent[]; damaged: string[]; waitingForTime: boolean } {
+  const events: QueuedEvent[] = []
+  const damaged: string[] = []
+  let waitingForTime = false
+  for (const ref of refs) {
+    const result = readSmallJsonFile(path.join(spoolIncomingDir(configDir), ref.file))
+    if (result.status === 'missing') continue
+    if (result.status !== 'ok' || !isPlainObject(result.value) || !isWorklogSessionId(result.value.sessionId) ||
+        createHash('sha256').update(result.raw).digest('hex') !== ref.hash) {
+      damaged.push(ref.file)
+      continue
+    }
+    // Re-observing the server clock must not change a pending submission payload.
+    const occurredAt = ref.occurredAt ?? result.value.occurredAt
+    if (isFutureEvent(occurredAt, clock.serverTime)) {
+      waitingForTime = true
+      continue
+    }
+    if (typeof occurredAt !== 'string' || !withinWorklogSendAge(occurredAt, clock.serverTime)) continue
+    const event = parseEvent(configDir, ref.file, clock, result, headers, occurredAt)
+    if (event) events.push(event)
+    else damaged.push(ref.file)
+  }
+  return { events, damaged, waitingForTime }
+}
+
+function quarantineDamagedEvents(configDir: string, files: string[]): void {
+  for (const file of files) {
+    const source = path.join(spoolIncomingDir(configDir), file)
+    if (!fs.lstatSync(source, { throwIfNoEntry: false })?.isFile()) continue
+    const rejected = spoolRejectedDir(configDir)
+    ensureWorklogDir(rejected)
+    const target = path.join(rejected, file)
+    fs.renameSync(source, fs.existsSync(target) ? path.join(rejected, uuidv7() + '.json') : target)
+  }
 }
 
 function eventFiles(configDir: string): string[] {
@@ -102,20 +214,40 @@ function eventFiles(configDir: string): string[] {
 function isRef(value: unknown): value is EventRef {
   return isPlainObject(value) && typeof value.file === 'string' && WORKLOG_EVENT_FILE.test(value.file)
     && typeof value.hash === 'string' && SHA256.test(value.hash)
+    && (value.occurredAt === undefined || (typeof value.occurredAt === 'string' && Number.isFinite(Date.parse(value.occurredAt))))
 }
 
-async function request(apiUrl: string, token: string, suffix: string, options?: { headers: DestinationHeaders; body: Uint8Array }): Promise<unknown> {
+async function request(apiUrl: string, token: string, suffix: string, options?: { headers: DestinationHeaders; body?: Uint8Array; close?: boolean }): Promise<unknown> {
   const response = await fetch(`${apiUrl}/api/my/work-logs/batches${suffix}`, {
-    method: options ? 'POST' : 'GET',
+    method: options?.body || options?.close ? 'POST' : 'GET',
     headers: { authorization: `Bearer ${token}`, ...options?.headers },
     body: options?.body,
     redirect: 'error',
     signal: AbortSignal.timeout(15_000),
   }).catch(() => { throw new TransientWorklogError('Worklog API request failed') })
-  if (response.status === 429 || response.status >= 500) {
+  if (response.status === 400) {
+    const error: unknown = await response.clone().json().catch(() => undefined)
+    if (isPlainObject(error) && error.code === 'WORK_LOG_BATCH_CLOCK_SKEW') {
+      throw new WorklogClockSkewError('Worklog is paused because the device clock is ahead of the server')
+    }
+    if (isPlainObject(error) && error.code === 'WORK_LOG_BATCH_ID_EXPIRED') {
+      throw new WorklogBatchIdExpiredError('Worklog batch ID expired before it could be verified')
+    }
+  }
+  if (options?.body && response.status === 429) {
+    const error: unknown = await response.clone().json().catch(() => undefined)
+    if (isPlainObject(error) && error.code === 'WORK_LOG_DAILY_QUOTA_EXCEEDED') {
+      throw new WorklogTenantQuotaError('Worklog tenant daily quota exceeded', response.headers.get('retry-after'))
+    }
+  }
+  if (response.status === 429) {
+    throw new WorklogRateLimitError('Worklog API returned HTTP 429', response.headers.get('retry-after'))
+  }
+  if (response.status >= 500) {
     throw new TransientWorklogError(`Worklog API returned HTTP ${response.status}`, response.headers.get('retry-after'))
   }
-  if (response.status !== (options ? 202 : 200)) throw new WorklogHttpError(response.status)
+  if (response.status !== (options?.close ? 204 : options?.body ? 202 : 200)) throw new WorklogHttpError(response.status)
+  if (options?.close) return undefined
   try {
     return await response.json()
   } catch (error) {
@@ -124,6 +256,28 @@ async function request(apiUrl: string, token: string, suffix: string, options?: 
     }
     throw error
   }
+}
+
+async function closeUnreservedBatch(
+  apiUrl: string, token: string, batchId: string, headers: DestinationHeaders, eventCount: number, now: () => number,
+): Promise<number | undefined> {
+  try {
+    await request(apiUrl, token, '/' + batchId + '/close', {
+      close: true,
+      headers: { ...headers, 'x-work-log-event-count': String(eventCount) },
+    })
+  } catch (error) {
+    if (error instanceof TransientWorklogError) {
+      const serverTime = now()
+      return serverTime + Math.max(
+        5 * 60_000,
+        retryAfterMs(error.retryAfter, serverTime, Number.MAX_SAFE_INTEGER - serverTime),
+      )
+    }
+    if (error instanceof WorklogHttpError && [400, 403, 404, 409, 410].includes(error.status)) return
+    throw error
+  }
+  return undefined
 }
 
 function finishEvents(
@@ -136,12 +290,17 @@ function finishEvents(
   for (const ref of refs) {
     const source = path.join(incoming, ref.file)
     const current = readSmallJsonFile(source)
-    if (current.status !== 'ok' || createHash('sha256').update(current.raw).digest('hex') !== ref.hash) continue
+    if (current.status === 'missing') continue
+    if (current.status !== 'ok' || createHash('sha256').update(current.raw).digest('hex') !== ref.hash) {
+      quarantineDamagedEvents(configDir, [ref.file])
+      continue
+    }
     if (transcriptReceipt && isPlainObject(current.value)) {
       const { tool, sessionId, eventId } = current.value
       if ((tool === 'claude_code' || tool === 'codex') && isValidSessionId(sessionId) && eventId === ref.file.slice(0, -5)) {
         try {
-          acknowledgeTranscriptEvent(tool, sessionId, eventId, transcriptReceipt, configDir)
+          acknowledgeTranscriptEvent(tool, sessionId, eventId,
+            ref.occurredAt ? { ...transcriptReceipt, occurredAt: Date.parse(ref.occurredAt) } : transcriptReceipt, configDir)
         } catch {
           markTranscriptEvidenceGap(tool, sessionId, configDir)
         }
@@ -152,108 +311,475 @@ function finishEvents(
   }
 }
 
-async function acknowledge(configDir: string, apiUrl: string, token: string): Promise<boolean> {
-  const receipt = readSmallJsonFile(syncStatePath(configDir))
+// A damaged receipt no longer proves which routing decision was sent to the server.
+const MAX_DAMAGED_REFS_BYTES = 1024 * 1024
+
+function damagedRefsPath(configDir: string): string {
+  return path.join(deferredSyncDir(configDir), 'damaged-event-refs.json')
+}
+
+export function readDamagedReceiptRefs(configDir: string): Set<string> | undefined {
+  const result = readSmallJsonFile(damagedRefsPath(configDir), MAX_DAMAGED_REFS_BYTES)
+  if (result.status === 'missing') return new Set()
+  if (result.status !== 'ok' || !Array.isArray(result.value) ||
+      !result.value.every((entry): entry is string => typeof entry === 'string' && WORKLOG_EVENT_FILE.test(entry))) {
+    return undefined
+  }
+  return new Set(result.value)
+}
+
+async function acknowledge(configDir: string, apiUrl: string, credential: WorklogCredential, receiptPath: string, deferredRefs: Set<string>, cooldowns: ReturnType<typeof tenantCooldowns>, deferred = false, claimPoll = () => true): Promise<boolean> {
+  const receipt = readSmallJsonFile(receiptPath)
   if (receipt.status === 'missing') return true
-  if (receipt.status !== 'ok' || !isPlainObject(receipt.value)) throw new Error('Invalid worklog upload receipt')
-  const { batchId, origin, refs, rejected } = receipt.value
-  if (origin !== apiUrl || !Array.isArray(refs) || !refs.length || refs.length > MAX_EVENTS || !refs.every(isRef)) {
-    throw new Error('Invalid worklog upload receipt or endpoint changed')
+  if (receipt.status !== 'ok' || !isPlainObject(receipt.value)) throw new InvalidWorklogReceipt('Invalid worklog upload receipt')
+  const { batchId, origin, refs, rejected, subjectTenantCode, tokenId, destination, retryServerAt, replacementBatchId, replacementRefs, replacementTokenId, replacementFailures, submitting, submissionFailures, closeRetryAt, closeBatchId } = receipt.value
+  if (!Array.isArray(refs) || !refs.length || refs.length > MAX_EVENTS || !refs.every(isRef)) {
+    throw new InvalidWorklogReceipt('Invalid worklog upload receipt')
+  }
+  if (typeof origin !== 'string') throw new InvalidWorklogReceipt('Invalid worklog upload receipt origin', refs)
+  if (deferred && refs.every(ref => !fs.lstatSync(
+    path.join(spoolIncomingDir(configDir), ref.file), { throwIfNoEntry: false },
+  ))) {
+    // The spool has already applied retention. This receipt no longer protects local events.
+    fs.unlinkSync(receiptPath)
+    return true
+  }
+  const preserve = () => {
+    for (const ref of refs) deferredRefs.add(ref.file)
+  }
+  if (origin !== apiUrl) {
+    if (!deferred) throw new Error('Worklog upload receipt endpoint changed')
+    preserve()
+    return true
   }
   if (rejected === true) {
     finishEvents(configDir, refs, true)
-    fs.unlinkSync(syncStatePath(configDir))
+    fs.unlinkSync(receiptPath)
     return true
   }
-  if (typeof batchId !== 'string' || !UUID.test(batchId)) throw new Error('Invalid worklog upload receipt')
+  if (typeof batchId !== 'string' || !UUID.test(batchId)) throw new InvalidWorklogReceipt('Invalid worklog upload receipt ID', refs)
+  const park = () => {
+    if (!deferred) {
+      const directory = deferredSyncDir(configDir)
+      ensureWorklogDir(directory)
+      fs.renameSync(receiptPath, path.join(directory, batchId + '.json'))
+    }
+    preserve()
+    return true
+  }
+  const statusHeaders = subjectTenantCode === undefined ? undefined : destinationHeaders({ visibility: 'tenant', subjectTenantCode })
+  if (subjectTenantCode !== undefined && !statusHeaders) {
+    throw new InvalidWorklogReceipt('Invalid worklog upload destination', refs)
+  }
+  if (typeof retryServerAt === 'number' && retryServerAt > credential.now()) return park()
+  if (!claimPoll()) {
+    preserve()
+    return true
+  }
+  const persistedReceipt = receipt.value
+  const pause = (error: TransientWorklogError, state = persistedReceipt) => {
+    const now = credential.now()
+    writeWorklogJson(receiptPath, {
+      ...state,
+      retryServerAt: now + Math.max(5 * 60_000, retryAfterMs(error.retryAfter, now)),
+    })
+    return park()
+  }
+  const close = async (id: string, headers: DestinationHeaders, count: number) => {
+    if (closeBatchId === id && typeof closeRetryAt === 'number' && closeRetryAt > credential.now()) return
+    const nextAttempt = await closeUnreservedBatch(apiUrl, credential.token, id, headers, count, credential.now)
+    if (nextAttempt !== undefined) {
+      writeWorklogJson(receiptPath, { ...persistedReceipt, closeBatchId: id, closeRetryAt: nextAttempt })
+    }
+  }
   let result: unknown
   try {
-    result = await request(apiUrl, token, `/${batchId}`)
+    result = await request(apiUrl, credential.token, `/${batchId}`, statusHeaders && { headers: statusHeaders })
   } catch (error) {
-    if (!(error instanceof WorklogHttpError) || ![404, 410].includes(error.status)) throw error
+    if (deferred && error instanceof TransientWorklogError) return pause(error)
+    if (!(error instanceof WorklogHttpError)) throw error
+    if (submitting === true && error.status === 404) {
+      const headers = destinationHeaders(destination)
+      if (!headers || cooldowns.waiting(headers)) return park()
+      const { events: pending, waitingForTime } = readRetryEvents(configDir, refs, headers, credential.clock)
+      if (waitingForTime) return park()
+      if (pending.length !== refs.length) {
+        await close(batchId, headers, refs.length)
+        return park()
+      }
+      try {
+        await submitBatch(apiUrl, credential.token, pending, batchId)
+        saveBatchReceipt(receiptPath, apiUrl, credential.tokenId, batchId, headers, refs, { submissionFailures })
+        if (deferred) preserve()
+        return deferred
+      } catch (sendError) {
+        if (sendError instanceof WorklogBatchIdExpiredError) {
+          await close(batchId, headers, refs.length)
+          return park()
+        }
+        if (sendError instanceof WorklogTenantQuotaError) cooldowns.defer(headers, sendError)
+        if (sendError instanceof TransientWorklogError) return pause(sendError)
+        if (sendError instanceof WorklogHttpError && [400, 403, 404, 409, 410, 413, 422].includes(sendError.status)) return park()
+        throw sendError
+      }
+    }
+    if ([403, 404].includes(error.status) || (deferred && error.status === 410)) {
+      return park()
+    }
+    if (error.status !== 410) throw error
     finishEvents(configDir, refs, true)
-    fs.unlinkSync(syncStatePath(configDir))
+    fs.unlinkSync(receiptPath)
     throw error
   }
   if (!isPlainObject(result) || result.batchId !== batchId || result.eventCount !== refs.length) {
     throw new Error('Unexpected worklog batch status')
   }
-  if (result.status === 'accepted' || result.status === 'reserved') return false
+  if (result.status === 'accepted' || result.status === 'reserved') {
+    if (deferred) preserve()
+    return deferred
+  }
+  if (result.status === 'rejected' && isRecoverableSubmissionFailure(result.reason) && UUID_V7_PATTERN.test(batchId)) {
+    const failures = typeof submissionFailures === 'number' ? submissionFailures : 0
+    const headers = destinationHeaders(destination)
+    const pending = headers && (result.reason === 'submission_closed' || failures < 2)
+      ? readRetryEvents(configDir, refs, headers, credential.clock) : undefined
+    if (pending?.waitingForTime) return park()
+    if (pending) quarantineDamagedEvents(configDir, pending.damaged)
+    if (headers && pending?.events.length) {
+      saveBatchReceipt(receiptPath, apiUrl, credential.tokenId, uuidv7(credential.serverTime), headers, pending.events.map(event => event.ref), {
+        submitting: true, submissionFailures: failures + Number(result.reason !== 'submission_closed'),
+        retryServerAt: credential.serverTime + 5 * 60_000,
+      })
+      return park()
+    }
+  }
+  if (result.status === 'rejected' && result.reason === 'unauthorized' && typeof tokenId === 'string') {
+    // The worker rejected before ingesting any rows. Retry only using a different token
+    // and the original request destination, never today's routing rules.
+    if (tokenId === credential.tokenId) return park()
+    const headers = destinationHeaders(destination)
+    if (headers) {
+      const recovering = typeof replacementBatchId === 'string' && UUID_V7_PATTERN.test(replacementBatchId) &&
+        Array.isArray(replacementRefs) && replacementRefs.length > 0 && replacementRefs.every(isRef)
+      if (recovering) {
+        try {
+          const existing = await request(apiUrl, credential.token, `/${replacementBatchId}`, { headers })
+          if (!isPlainObject(existing) || existing.batchId !== replacementBatchId || existing.eventCount !== replacementRefs.length) {
+            throw new Error('Unexpected worklog replacement status')
+          }
+          const failures = typeof replacementFailures === 'number' ? replacementFailures : 0
+          if (existing.status === 'rejected' && isRecoverableSubmissionFailure(existing.reason) &&
+              (existing.reason === 'submission_closed' || failures < 2)) {
+            // The server explicitly failed before ingestion and exempts this batch from quota.
+            // Use a new ID only after seeing that terminal status for the previous attempt.
+            writeWorklogJson(receiptPath, {
+              ...receipt.value, replacementBatchId: undefined, replacementRefs: undefined,
+              replacementTokenId: undefined, replacementFailures: failures + Number(existing.reason !== 'submission_closed'),
+              retryServerAt: credential.serverTime + 5 * 60_000,
+            })
+            return park()
+          }
+          saveBatchReceipt(
+            receiptPath, apiUrl, typeof replacementTokenId === 'string' ? replacementTokenId : credential.tokenId,
+            replacementBatchId, headers, replacementRefs, { submissionFailures: failures },
+          )
+          if (deferred) preserve()
+          return deferred
+        } catch (error) {
+          if (error instanceof TransientWorklogError) return pause(error)
+          if (error instanceof WorklogHttpError && error.status === 403) return park()
+          if (!(error instanceof WorklogHttpError) || error.status !== 404) throw error
+        }
+      }
+      if (cooldowns.waiting(headers)) return park()
+      const retryRefs = recovering ? replacementRefs : refs
+      const { events: retryEvents, damaged, waitingForTime } = readRetryEvents(configDir, retryRefs, headers, credential.clock)
+      if (waitingForTime) return park()
+      if (recovering && retryEvents.length !== retryRefs.length) {
+        await close(replacementBatchId, headers, retryRefs.length)
+        return park()
+      }
+      quarantineDamagedEvents(configDir, damaged)
+      if (!retryEvents.length) {
+        // Locally expired events age out under the usual retention rules.
+        fs.unlinkSync(receiptPath)
+        return true
+      }
+      const requestId = recovering ? replacementBatchId : uuidv7(credential.serverTime)
+      const intent = {
+        ...receipt.value, replacementBatchId: requestId, replacementTokenId: credential.tokenId,
+        replacementRefs: retryEvents.map(event => event.ref),
+      }
+      writeWorklogJson(receiptPath, intent)
+      let replacementId: string | undefined
+      try {
+        replacementId = await submitBatch(apiUrl, credential.token, retryEvents, requestId)
+      } catch (error) {
+        if (error instanceof WorklogBatchIdExpiredError && recovering) {
+          await close(requestId, headers, retryRefs.length)
+          return park()
+        }
+        if (error instanceof WorklogClockSkewError && !recovering) {
+          writeWorklogJson(receiptPath, receipt.value)
+          return park()
+        }
+        if (error instanceof WorklogTenantQuotaError) {
+          cooldowns.defer(headers, error)
+          if (!recovering) {
+            // This attempt was definitively refused before reservation. The next attempt can omit expired events.
+            writeWorklogJson(receiptPath, receipt.value)
+          }
+          return park()
+        }
+        if (error instanceof TransientWorklogError) return pause(error, intent)
+        if (!(error instanceof WorklogHttpError)) throw error
+        if ([403, 404].includes(error.status)) return park()
+        if (![400, 410, 413, 422].includes(error.status)) throw error
+        // A terminal refusal falls through to the existing rejected-event handling.
+      }
+      if (replacementId) {
+        saveBatchReceipt(receiptPath, apiUrl, credential.tokenId, replacementId, headers, intent.replacementRefs, {
+          submissionFailures: replacementFailures,
+        })
+        if (deferred) preserve()
+        return deferred
+      }
+    }
+  }
   if (result.status === 'rejected' || (result.status === 'ingested' && typeof result.skippedCount === 'number' && result.skippedCount > 0)) {
     finishEvents(configDir, refs, true, {
       origin: apiUrl, batchId, status: 'rejected', skippedCount: typeof result.skippedCount === 'number' ? result.skippedCount : 0,
     })
-    fs.unlinkSync(syncStatePath(configDir))
+    fs.unlinkSync(receiptPath)
     return true
   }
   if (result.status !== 'ingested' || result.skippedCount !== 0) throw new Error('Unexpected worklog batch status')
   finishEvents(configDir, refs, false, { origin: apiUrl, batchId, status: 'ingested', skippedCount: 0 })
-  fs.unlinkSync(syncStatePath(configDir))
+  fs.unlinkSync(receiptPath)
   return true
 }
 
-async function sendQueuedEvents(configDir: string, apiUrl: string, token: string): Promise<void> {
-  const selected: QueuedEvent[] = []
-  const now = Date.now()
-  for (const file of eventFiles(configDir)) {
-    const event = readEvent(configDir, file, now)
-    if (event) selected.push(event)
-    if (selected.length === MAX_EVENTS) break
+async function sendQueuedEvents(configDir: string, apiUrl: string, credential: WorklogCredential, deferredRefs: ReadonlySet<string>, cooldowns: ReturnType<typeof tenantCooldowns>): Promise<WorklogHttpError | undefined> {
+  const files = eventFiles(configDir)
+  const excluded = new Set<string>()
+  let denied: WorklogHttpError | undefined
+  while (true) {
+    const selected: QueuedEvent[] = []
+    let batchDestination: string | undefined
+    for (const file of files) {
+      if (deferredRefs.has(file)) continue
+      const event = readEvent(configDir, file, credential.clock)
+      if (!event || cooldowns.waiting(event.headers)) continue
+      // Destination headers apply to every event in the batch.
+      const destination = JSON.stringify(event.headers)
+      if (excluded.has(destination)) continue
+      batchDestination ??= destination
+      if (destination !== batchDestination) continue
+      selected.push(event)
+      if (selected.length === MAX_EVENTS) break
+    }
+    if (batchDestination === undefined) break
+    try {
+      await sendBatch(configDir, apiUrl, credential, selected)
+      return
+    } catch (error) {
+      if (error instanceof WorklogTenantQuotaError) {
+        cooldowns.defer(selected[0].headers, error)
+        continue
+      }
+      if (!(error instanceof WorklogHttpError) || ![403, 404].includes(error.status)) throw error
+      // An inaccessible or missing destination must not block other destinations.
+      excluded.add(batchDestination)
+      denied = error
+    }
   }
-  if (!selected.length) return
-  const gzip = gzipSync(selected.map(entry => JSON.stringify(entry.record)).join('\n') + '\n')
+  return denied
+}
+
+async function submitBatch(apiUrl: string, token: string, events: QueuedEvent[], requestedBatchId?: string): Promise<string> {
+  const gzip = gzipSync(events.map(entry => JSON.stringify(entry.record)).join('\n') + '\n')
   if (gzip.byteLength > 5 * 1024 * 1024) throw new Error('Worklog batch exceeds 5 MiB')
+  const response = await request(apiUrl, token, '', {
+    headers: {
+      ...events[0].headers,
+      ...(requestedBatchId === undefined ? {} : { 'x-work-log-batch-id': requestedBatchId }),
+      'content-type': 'application/gzip',
+      'x-work-log-event-count': String(events.length),
+    },
+    body: Uint8Array.from(gzip),
+  })
+  if (!isPlainObject(response) || typeof response.batchId !== 'string' || !UUID.test(response.batchId) ||
+      (requestedBatchId !== undefined && response.batchId !== requestedBatchId)) {
+    throw new Error('Invalid accepted worklog batch response')
+  }
+  return response.batchId
+}
+
+function isRecoverableSubmissionFailure(reason: unknown): boolean {
+  return reason === 'upload_failed' || reason === 'enqueue_failed' || reason === 'reservation_expired' || reason === 'submission_closed'
+}
+
+function saveBatchReceipt(receiptPath: string, origin: string, tokenId: string, batchId: string, headers: DestinationHeaders, refs: EventRef[], extra: Record<string, unknown> = {}): void {
+  const destination = {
+    visibility: headers['x-work-log-visibility'],
+    subjectTenantCode: headers['x-work-log-subject-tenant-code'],
+    subjectProjectCode: headers['x-work-log-subject-project-code'],
+  }
+  const subjectTenantCode = destination.visibility === 'tenant' ? destination.subjectTenantCode : undefined
+  writeWorklogJson(receiptPath, { ...extra, batchId, origin, refs, subjectTenantCode, destination, tokenId })
+}
+
+async function sendBatch(configDir: string, apiUrl: string, credential: WorklogCredential, selected: QueuedEvent[]): Promise<void> {
+  const receiptPath = syncStatePath(configDir)
+  const batchId = uuidv7(credential.serverTime)
+  const headers = selected[0].headers
   const refs = selected.map(entry => entry.ref)
-  let response: unknown
+  saveBatchReceipt(receiptPath, apiUrl, credential.tokenId, batchId, headers, refs, { submitting: true })
   try {
-    response = await request(apiUrl, token, '', {
-      headers: {
-        ...selected[0].headers,
-        'content-type': 'application/gzip',
-        'x-work-log-event-count': String(selected.length),
-      },
-      body: Uint8Array.from(gzip),
-    })
+    await submitBatch(apiUrl, credential.token, selected, batchId)
   } catch (error) {
     if (error instanceof WorklogHttpError && [400, 410, 413, 422].includes(error.status)) {
-      writeWorklogJson(syncStatePath(configDir), { origin: apiUrl, rejected: true, refs })
+      writeWorklogJson(receiptPath, { origin: apiUrl, rejected: true, refs })
       finishEvents(configDir, refs, true)
-      fs.unlinkSync(syncStatePath(configDir))
+      fs.unlinkSync(receiptPath)
+    } else if (error instanceof WorklogClockSkewError || error instanceof WorklogRateLimitError ||
+        (error instanceof WorklogHttpError && [401, 403, 404].includes(error.status))) {
+      // The request was explicitly refused before creating a reservation.
+      fs.unlinkSync(receiptPath)
     }
     throw error
   }
-  if (!isPlainObject(response) || typeof response.batchId !== 'string' || !UUID.test(response.batchId)) {
-    throw new Error('Invalid accepted worklog batch response')
-  }
-  writeWorklogJson(syncStatePath(configDir), { batchId: response.batchId, origin: apiUrl, refs })
+  saveBatchReceipt(receiptPath, apiUrl, credential.tokenId, batchId, headers, refs)
 }
 
-async function syncToEndpoint(configDir: string, apiUrl: string, retryFailed: boolean): Promise<void> {
+async function syncToEndpoint(configDir: string, apiUrl: string, retryFailed: boolean, prune: (now: number) => void): Promise<void> {
+  requireWorklogOwner(configDir, apiUrl)
   const token = await loadWorklogCredential(apiUrl, configDir)
-  if (!(await acknowledge(configDir, apiUrl, token))) {
-    await syncWorklogTranscripts(apiUrl, token, [], configDir, { pollOnly: true })
+  const identity = await verifyWorklogIdentity(configDir, apiUrl, () => fetchWorklogIdentity(apiUrl, token))
+  if (!identity) return
+  const { userId, tokenId, serverTime } = identity
+  bindWorklogOwner(configDir, apiUrl, userId)
+  const captureClock = readCaptureClock()
+  const receivedAt = performance.now()
+  const receivedUptime = linuxUptimeMs()
+  const clock = observeServerClock(configDir, serverTime, captureClock)
+  let latestTime = serverTime
+  const now = () => {
+    let estimate = projectCaptureTime(clock, readCaptureClock())
+    if (estimate === undefined) {
+      const currentUptime = linuxUptimeMs()
+      const elapsed = receivedUptime !== undefined && currentUptime !== undefined
+        ? currentUptime - receivedUptime
+        : performance.now() - receivedAt
+      estimate = serverTime + Math.floor(elapsed)
+    }
+    latestTime = Math.max(latestTime, estimate)
+    return latestTime
+  }
+  prune(serverTime)
+  const credential = { token, tokenId, serverTime, clock, now }
+  await withWorklogRetry(apiUrl, now, () => synchronizeQueue(configDir, apiUrl, retryFailed, credential, now), configDir)
+}
+
+function linuxUptimeMs(): number | undefined {
+  if (process.platform !== 'linux') return undefined
+  try {
+    // libuv's Linux uptime includes suspend.
+    return uptime() * 1000
+  } catch {
+    return undefined
+  }
+}
+
+async function synchronizeQueue(configDir: string, apiUrl: string, retryFailed: boolean, credential: WorklogCredential, now: () => number): Promise<void> {
+  const { token, tokenId, serverTime } = credential
+  const cooldowns = tenantCooldowns(configDir, now)
+  const savedRefs = readDamagedReceiptRefs(configDir)
+  const held = savedRefs ?? new Set(eventFiles(configDir))
+  // If the hold list was damaged, any existing event might already have been sent.
+  // Recreate the hold before processing healthy receipts or allowing new sends.
+  if (!savedRefs) writeWorklogJson(damagedRefsPath(configDir), [...held])
+  const deferredRefs = new Set(held)
+  const acknowledgeOrIsolate = async (file: string, deferred = false, claimPoll?: () => boolean): Promise<boolean> => {
+    try {
+      return await acknowledge(configDir, apiUrl, credential, file, deferredRefs, cooldowns, deferred, claimPoll)
+    } catch (error) {
+      if (!(error instanceof InvalidWorklogReceipt)) throw error
+      const incoming = eventFiles(configDir)
+      const present = new Set(incoming)
+      for (const ref of held) if (!present.has(ref)) held.delete(ref)
+      // Opaque receipts may reference any event already queued. Hold that snapshot
+      // before moving the receipt so an interruption cannot allow automatic rerouting.
+      for (const ref of error.refs?.map(ref => ref.file) ?? incoming) {
+        if (present.has(ref)) held.add(ref)
+      }
+      writeWorklogJson(damagedRefsPath(configDir), [...held])
+      for (const ref of held) deferredRefs.add(ref)
+      fs.renameSync(file, path.join(deferredSyncDir(configDir), uuidv7(serverTime) + '.damaged'))
+      return true
+    }
+  }
+  const checkedAt = new Date(serverTime)
+  const parked = deferredSyncReceipts(configDir)
+    .map(file => {
+      const modifiedAt = fs.statSync(file).mtimeMs
+      // Normalize receipts touched while the device clock was ahead.
+      if (modifiedAt > serverTime) fs.utimesSync(file, checkedAt, checkedAt)
+      return { file, modifiedAt: Math.min(modifiedAt, serverTime) }
+    })
+    .sort((first, second) => first.modifiedAt - second.modifiedAt)
+  if (!(await acknowledgeOrIsolate(syncStatePath(configDir)))) {
+    await syncWorklogTranscripts(apiUrl, token, [], configDir, { pollOnly: true, tokenId, now })
     return
   }
-  await sendQueuedEvents(configDir, apiUrl, token)
-  const candidates = listTranscriptEvidence(configDir).map(({ sessionId, transcriptPath, evidence }) => ({
+  // Only a receipt that reaches a network request consumes the deferred poll for this run.
+  let polled = false
+  for (const { file } of parked) {
+    let attempted = false
+    try {
+      await acknowledgeOrIsolate(file, true, () => {
+        if (polled) return false
+        polled = true
+        attempted = true
+        return true
+      })
+    } finally {
+      // Receipt rewrites replace the inode and set mtime from the device clock.
+      if (attempted && fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) fs.utimesSync(file, checkedAt, checkedAt)
+    }
+  }
+  const denied = await sendQueuedEvents(configDir, apiUrl, credential, deferredRefs, cooldowns)
+  const candidates = listTranscriptEvidence(configDir, serverTime).map(({ sessionId, transcriptPath, evidence }) => ({
     tool: evidence.tool,
     sessionId,
-    prepare: () => prepareWorklogTranscript({ evidence, origin: apiUrl, sessionId, transcriptPath, now: Date.now() }),
+    prepare: () => prepareWorklogTranscript({ evidence, origin: apiUrl, sessionId, transcriptPath, now: serverTime }),
   }))
-  await syncWorklogTranscripts(apiUrl, token, candidates, configDir, { retryFailed })
+  await syncWorklogTranscripts(apiUrl, token, candidates, configDir, { retryFailed, tokenId, now })
+  if (denied) throw denied
 }
 
 async function sync(configDir: string, retryFailed: boolean): Promise<void> {
   const config = readSmallJsonFile(userConfigPath(configDir))
   if (config.status === 'missing') return
   if (config.status !== 'ok' || !isPlainObject(config.value)) throw new Error('Invalid worklog configuration')
-  pruneWorklogSpool(undefined, undefined, configDir)
-  const endpoint = readSmallJsonFile(endpointPath(configDir))
-  if (endpoint.status !== 'ok' || !isPlainObject(endpoint.value) || typeof endpoint.value.apiUrl !== 'string') {
-    throw new Error('Worklog endpoint is not configured; run worklog login')
+  let pruned = false
+  const prune = (now: number | null, confirmed = true) => {
+    pruned = true
+    pruneWorklogSpool(now, undefined, configDir, confirmed)
   }
-  const apiUrl = worklogApiOrigin(endpoint.value.apiUrl)
-  await withWorklogRetry(apiUrl, () => syncToEndpoint(configDir, apiUrl, retryFailed), configDir)
+  try {
+    const endpoint = readSmallJsonFile(endpointPath(configDir))
+    if (endpoint.status !== 'ok' || !isPlainObject(endpoint.value) || typeof endpoint.value.apiUrl !== 'string') {
+      throw new Error('Worklog endpoint is not configured; run worklog login')
+    }
+    const apiUrl = worklogApiOrigin(endpoint.value.apiUrl)
+    await syncToEndpoint(configDir, apiUrl, retryFailed, prune)
+  } finally {
+    if (!pruned) {
+      const clock = readServerClock(configDir)
+      prune(projectCaptureTime(clock, readCaptureClock()) ?? clock?.serverTime ?? null, false)
+    }
+  }
 }
 
 export async function runWorklogSync(options: { retryFailed?: boolean } = {}): Promise<void> {

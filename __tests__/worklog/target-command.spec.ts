@@ -91,7 +91,7 @@ describe('runWorklogTarget', () => {
       [{ session: 'bad id' }, 'Error: Invalid session ID'],
       [{ session: 's1', clear: true, tenant: 'x' }, 'Error: --clear cannot be combined'],
       [{ session: 's1', visibility: 'public' }, 'Error: --visibility must be one of internal, tenant'],
-      [{ session: 's1', visibility: 'tenant', tenant: 'example_corp' }, 'Error: Invalid destination: only visibility "internal" is available'],
+      [{ session: 's1', visibility: 'tenant' }, 'Error: Invalid destination: tenant visibility requires subjectTenantCode'],
       [{ session: 's1', project: 'EXAMPLE_01' }, 'Error: Invalid destination: subjectProjectCode requires subjectTenantCode'],
       [{ session: 's1', tenant: 'a\u001b[2J' }, 'Error: Invalid destination: subjectTenantCode must match'],
     ])('rejects %j', async (options, message) => {

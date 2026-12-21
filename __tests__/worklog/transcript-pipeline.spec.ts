@@ -5,7 +5,9 @@ import * as path from 'node:path'
 import { gunzipSync } from 'node:zlib'
 
 import { getConfigDir } from '../../src/config-manager'
+import * as worklogAccount from '../../src/worklog/account'
 import { CredentialStore } from '../../src/vault/credential-store'
+import * as batchIds from '../../src/worklog/uuidv7'
 import { runWorklogSync } from '../../src/worklog/sync-command'
 import { recordTranscriptEvent } from '../../src/worklog/transcript-evidence'
 import { readTranscriptSyncStatus } from '../../src/worklog/transcript-sync'
@@ -25,12 +27,20 @@ describe('worklog transcript pipeline', () => {
   let fetchMock: jest.SpiedFunction<typeof fetch>
   const previousClaudeHome = process.env.CLAUDE_CONFIG_DIR
 
+  function acceptBatch(id: string): Response {
+    jest.mocked(batchIds.uuidv7).mockReturnValueOnce(id)
+    return Response.json({ batchId: id }, { status: 202 })
+  }
+
   beforeEach(() => {
+    jest.spyOn(batchIds, 'uuidv7')
     configDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'worklog-transcript-pipeline-')))
     jest.mocked(getConfigDir).mockReturnValue(configDir)
     process.env.CLAUDE_CONFIG_DIR = configDir
     writeWorklogJson(userConfigPath(), { version: 1, rules: [] })
     writeWorklogJson(endpointPath(), { apiUrl: origin })
+    worklogAccount.bindWorklogOwner(configDir, origin, 'user-a')
+    jest.spyOn(worklogAccount, 'fetchWorklogIdentity').mockImplementation(async () => ({ userId: 'user-a', tokenId: 'token-a', serverTime: Date.now() }))
     jest.spyOn(CredentialStore.prototype, 'loadSecret').mockResolvedValue('synthetic-token')
     fetchMock = jest.spyOn(global, 'fetch').mockRejectedValue(new Error('Unexpected network request'))
   })
@@ -42,7 +52,7 @@ describe('worklog transcript pipeline', () => {
     fs.rmSync(configDir, { recursive: true, force: true })
   })
 
-  function recordSession(pending: boolean): void {
+  function recordSession(pending: boolean, wallClockOffset = 0): void {
     const projects = path.join(configDir, 'projects')
     fs.mkdirSync(projects)
     const transcriptPath = path.join(projects, `${sessionId}.jsonl`)
@@ -53,12 +63,13 @@ describe('worklog transcript pipeline', () => {
     ].map(row => JSON.stringify(row)).join('\n') + '\n', { mode: 0o600 })
     for (const [index, kind] of ['prompt', 'final'].entries()) {
       const eventId = `00000000-0000-7000-8000-33333333333${index}`
-      const occurredAt = began + index
+      const occurredAt = began + index + wallClockOffset
       recordTranscriptEvent('claude_code', sessionId, { eventId, kind: kind as 'prompt' | 'final', occurredAt, destination },
         transcriptPath, true, pending && kind === 'prompt', configDir)
       writeWorklogJson(path.join(spoolIncomingDir(), `${eventId}.json`), {
         v: 1, eventId, kind, occurredAt: new Date(occurredAt).toISOString(), destination,
         tool: 'claude_code', sessionId, text: 'Synthetic event',
+        ...(wallClockOffset ? { trustedCaptureTime: began + index } : {}),
       })
     }
   }
@@ -80,7 +91,7 @@ describe('worklog transcript pipeline', () => {
 
   it('uploads only after the event batch is ingested, then records the ready result', async () => {
     recordSession(false)
-    fetchMock.mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
+    fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
     await runWorklogSync()
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
@@ -103,9 +114,29 @@ describe('worklog transcript pipeline', () => {
     expect(readTranscriptSyncStatus()).toEqual({ waiting: 0, failed: 0, ready: 1 })
   })
 
+  it('uses the ingested event times for transcript eligibility after a clock correction', async () => {
+    const offset = 2 * 24 * 60 * 60_000
+    recordSession(false, offset)
+    fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+    await runWorklogSync()
+    const body = fetchMock.mock.calls[0][1]?.body
+    const events = gunzipSync(Buffer.from(body as Uint8Array)).toString().trim().split('\n')
+      .map(line => JSON.parse(line))
+    expect(events).toHaveLength(2)
+    expect(Date.parse(events[0].occurredAt)).toBeLessThan(Date.now())
+
+    fetchMock.mockResolvedValueOnce(Response.json({ batchId, eventCount: 2, status: 'ingested', skippedCount: 0 }))
+      .mockResolvedValueOnce(Response.json(uploadTicket()))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(Response.json({ uploadId, status: 'issued' }, { status: 202 }))
+    await runWorklogSync()
+    expect(fetchMock.mock.calls[2][0]).toContain('/transcripts/upload-urls')
+    expect(readTranscriptSyncStatus().waiting).toBe(1)
+  })
+
   it('polls an existing transcript while a later event batch is awaiting ingestion', async () => {
     recordSession(false)
-    fetchMock.mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
+    fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
     await runWorklogSync()
     const nextBatchId = '00000000-0000-7000-8000-444444444444'
     const nextEventId = '00000000-0000-7000-8000-555555555555'
@@ -114,7 +145,7 @@ describe('worklog transcript pipeline', () => {
       tool: 'claude_code', sessionId: 'other-session', text: 'Synthetic event',
     })
     fetchMock.mockResolvedValueOnce(Response.json({ batchId, eventCount: 2, status: 'ingested', skippedCount: 0 }))
-      .mockResolvedValueOnce(Response.json({ batchId: nextBatchId }, { status: 202 }))
+      .mockResolvedValueOnce(acceptBatch(nextBatchId))
       .mockResolvedValueOnce(Response.json(uploadTicket()))
       .mockResolvedValueOnce(new Response(null, { status: 204 }))
       .mockResolvedValueOnce(Response.json({ uploadId, status: 'issued' }, { status: 202 }))
@@ -129,7 +160,7 @@ describe('worklog transcript pipeline', () => {
 
   it('never uploads a transcript containing a rerouted event', async () => {
     recordSession(true)
-    fetchMock.mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
+    fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
       .mockResolvedValueOnce(Response.json({ batchId, eventCount: 2, status: 'ingested', skippedCount: 0 }))
     await runWorklogSync()
     await runWorklogSync()
@@ -145,7 +176,7 @@ describe('worklog transcript pipeline', () => {
     const marker = `transcript-gap-${gap}.json`
     fs.mkdirSync(path.join(spoolIncomingDir(), `${marker}.tmp`))
     fs.mkdirSync(path.join(configDir, 'worklog', `${marker}.tmp`))
-    fetchMock.mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
+    fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
       .mockResolvedValueOnce(Response.json({ batchId, eventCount: 2, status: 'ingested', skippedCount: 0 }))
     await runWorklogSync()
     await runWorklogSync()

@@ -9,6 +9,7 @@ import { resolveDestination } from './destination'
 import { getWorklogDevice } from './device'
 import { normalizeGitRemote } from './git-remote'
 import { isWorklogSessionId, parseWorklogHookInput, WorklogHookInput } from './hook-input'
+import { projectCaptureTime, readCaptureClock, readServerClock } from './clock'
 import { redactEventFields } from './redaction'
 import { readCodexFinalReply } from './transcript-file'
 import { markTranscriptEvidenceGap, recordTranscriptEvent } from './transcript-evidence'
@@ -112,7 +113,7 @@ function isResumed(configDir: string, hook: WorklogHookInput): boolean {
 
 /** Record a hook locally. This command never emits hook output or connects to the network. */
 export async function runWorklogHook(source: string, input: unknown, configDir = getConfigDir()): Promise<void> {
-  const occurredAt = new Date().toISOString()
+  const wallTime = Date.now()
   try {
     const config = readSmallJsonFile(userConfigPath(configDir))
     if (config.status === 'missing' || excludedVariables.some(name => process.env[name] !== undefined)) return
@@ -137,12 +138,16 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
     const target = resolveDestination({
       configDir, repoRoot, gitRemote, cwd: hook.cwd, sessionId: hook.sessionId, resumedElsewhere,
     })
+    const captureClock = readCaptureClock()
+    const trustedCaptureTime = projectCaptureTime(readServerClock(configDir), captureClock)
+    const occurredAt = new Date(trustedCaptureTime ?? wallTime).toISOString()
     const eventId = uuidv7()
     const reply = hook.tool === 'codex' && hook.kind === 'final' && hook.text === undefined && hook.transcriptPath
       ? readCodexFinalReply(hook.sessionId, hook.transcriptPath, hook.turnId) : undefined
     const eventText = hook.text ?? reply
     const event = redactEventFields({
       v: 1, eventId, tool: hook.tool, sessionId: hook.sessionId, turnId: hook.turnId,
+      captureClock, trustedCaptureTime,
       kind: hook.kind, state: hook.kind === 'prompt' ? 'working' : 'done', occurredAt,
       text: eventText ?? '', textMissing: eventText === undefined ? true : undefined,
       cwdLabel: path.basename(hook.cwd), gitRemote, gitBranch,
@@ -165,7 +170,7 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
     writeWorklogJson(path.join(spoolIncomingDir(configDir), `${eventId}.json`), { ...event, text })
   } catch {
     try {
-      appendJsonLine(hookErrorsPath(configDir), { occurredAt, reason: 'hook_failed' })
+      appendJsonLine(hookErrorsPath(configDir), { occurredAt: new Date(wallTime).toISOString(), reason: 'hook_failed' })
     } catch {
       // The hook may run even if its configuration directory is unavailable.
     }
