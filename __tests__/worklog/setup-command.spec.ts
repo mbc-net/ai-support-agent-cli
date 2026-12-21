@@ -4,6 +4,7 @@ import os = require('node:os')
 import * as path from 'node:path'
 import { Readable } from 'node:stream'
 
+import * as worklogAccount from '../../src/worklog/account'
 import { CredentialStore } from '../../src/vault/credential-store'
 import { getConfigDir } from '../../src/config-manager'
 import { acquireWorklogSyncLock } from '../../src/worklog/sync-lock'
@@ -146,6 +147,8 @@ describe('worklog launch agent lifecycle', () => {
       enteredStore()
       return pendingStore
     })
+    jest.spyOn(worklogAccount, 'fetchWorklogIdentity').mockImplementation(async () => ({ userId: 'user-a', tokenId: 'token-a', serverTime: Date.now() }))
+    const identity = jest.mocked(worklogAccount.fetchWorklogIdentity)
     const first = runWorklogLogin('https://first.example.test')
     try {
       await entered
@@ -154,7 +157,56 @@ describe('worklog launch agent lifecycle', () => {
       await first
       await expect(runWorklogLogin('https://second.example.test')).rejects.toThrow('separate configuration directory')
       expect(readSmallJsonFile(endpointPath())).toMatchObject({ value: { apiUrl: 'https://first.example.test' } })
+      identity.mockImplementationOnce(async () => ({ userId: 'user-b', tokenId: 'token-b', serverTime: Date.now() }))
+      await expect(runWorklogLogin('https://first.example.test')).rejects.toThrow('different worklog account')
       expect(save).toHaveBeenCalledTimes(1)
+      identity.mockImplementationOnce(async () => ({ userId: 'user-a', tokenId: 'rotated-token', serverTime: Date.now() }))
+      await runWorklogLogin('https://first.example.test')
+      expect(save).toHaveBeenCalledTimes(2)
+
+      configDir = path.join(folder, 'legacy-profile')
+      writeWorklogJson(endpointPath(), { apiUrl: 'https://first.example.test' })
+      writeWorklogJson(path.join(spoolIncomingDir(), 'legacy.json'), { text: 'legacy work' })
+      jest.spyOn(CredentialStore.prototype, 'loadSecret').mockResolvedValue('previous-profile-token')
+      await expect(runWorklogLogin('https://first.example.test')).rejects.toThrow('queue ownership is unconfirmed')
+      expect(save).toHaveBeenCalledTimes(2)
+
+      identity
+        .mockImplementationOnce(async () => ({ userId: 'user-b', tokenId: 'token-b', serverTime: Date.now() }))
+        .mockImplementationOnce(async () => ({ userId: 'user-a', tokenId: 'old-token', serverTime: Date.now() }))
+      await expect(runWorklogLogin('https://first.example.test', undefined, true)).rejects.toThrow('different worklog account')
+      expect(worklogAccount.readWorklogOwner(configDir, 'https://first.example.test')).toBeUndefined()
+      expect(save).toHaveBeenCalledTimes(2)
+
+      await runWorklogLogin('https://first.example.test', undefined, true)
+      expect(worklogAccount.readWorklogOwner(configDir, 'https://first.example.test')).toBe('user-a')
+      expect(save).toHaveBeenCalledTimes(3)
+
+      configDir = path.join(folder, 'expired-legacy-profile')
+      writeWorklogJson(endpointPath(), { apiUrl: 'https://first.example.test' })
+      writeWorklogJson(path.join(spoolIncomingDir(), 'legacy.json'), { text: 'legacy work' })
+      identity
+        .mockImplementationOnce(async () => ({ userId: 'user-a', tokenId: 'replacement-id', serverTime: Date.now() }))
+        .mockRejectedValueOnce(new worklogAccount.WorklogIdentityError(401))
+      await expect(runWorklogLogin('https://first.example.test', undefined, true)).rejects.toThrow('--legacy-owner')
+      expect(worklogAccount.readWorklogOwner(configDir, 'https://first.example.test')).toBeUndefined()
+
+      await expect(runWorklogLogin('https://first.example.test', undefined, true, 'user-b')).rejects.toThrow('must match')
+      identity
+        .mockImplementationOnce(async () => ({ userId: 'user-a', tokenId: 'replacement-id', serverTime: Date.now() }))
+        .mockRejectedValueOnce(new worklogAccount.WorklogIdentityError(401))
+      await runWorklogLogin('https://first.example.test', undefined, true, 'user-a')
+      expect(worklogAccount.readWorklogOwner(configDir, 'https://first.example.test')).toBe('user-a')
+      expect(save).toHaveBeenCalledTimes(4)
+
+      configDir = path.join(folder, 'missing-legacy-credential')
+      writeWorklogJson(endpointPath(), { apiUrl: 'https://first.example.test' })
+      writeWorklogJson(path.join(spoolIncomingDir(), 'legacy.json'), { text: 'legacy work' })
+      jest.mocked(CredentialStore.prototype.loadSecret).mockRejectedValue(new Error('not found'))
+      await expect(runWorklogLogin('https://first.example.test', undefined, true)).rejects.toThrow('credential unavailable')
+      await runWorklogLogin('https://first.example.test', undefined, true, 'user-a')
+      expect(worklogAccount.readWorklogOwner(configDir, 'https://first.example.test')).toBe('user-a')
+      expect(save).toHaveBeenCalledTimes(5)
     } finally {
       releaseStore()
       await first
