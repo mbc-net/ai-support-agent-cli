@@ -35,6 +35,34 @@ describe('decideDestination (rules 0-4)', () => {
     expect(decideDestination(none, ctx)).toEqual({ status: 'resolved', destination: { visibility: 'internal' }, source: 'default', resolvedResumedElsewhere: false })
   })
 
+  describe('unmatched: hold', () => {
+    const hold: DestinationSources = { ...none, userConfig: { status: 'ok', file: { ...rules(), unmatched: 'hold' } } }
+
+    it('holds the record when no rule matches', () => {
+      expect(decideDestination(hold, ctx)).toMatchObject({ status: 'pending', pendingReason: 'no_matching_rule', source: 'default' })
+    })
+
+    it('does not affect records decided by rules 1 to 3', () => {
+      expect(decideDestination({ ...hold, sessionTarget: { status: 'ok', entry: { visibility: 'internal' } } }, ctx))
+        .toMatchObject({ status: 'resolved', source: 'session' })
+      expect(decideDestination({
+        ...hold, userConfig: { status: 'ok', file: { ...rules({ match: { gitRemote: REMOTE }, visibility: 'internal' }), unmatched: 'hold' } },
+      }, ctx)).toMatchObject({ status: 'resolved', source: 'user' })
+      expect(decideDestination({
+        ...hold, repositoryConfig: { status: 'ok', path: '/r', sha256: 'h', trusted: true, file: rules({ visibility: 'internal' }) },
+      }, ctx)).toMatchObject({ status: 'resolved', source: 'repository' })
+    })
+
+    it('keeps the reason of a resumed session', () => {
+      expect(decideDestination(hold, { ...ctx, resumedElsewhere: true })).toMatchObject({ pendingReason: 'resumed_elsewhere' })
+    })
+
+    it('sends unclassified records when the setting is internal', () => {
+      expect(decideDestination({ ...none, userConfig: { status: 'ok', file: { ...rules(), unmatched: 'internal' } } }, ctx))
+        .toMatchObject({ status: 'resolved', source: 'default' })
+    })
+  })
+
   it('rule 1: the session target wins over the other rules', () => {
     const decision = decideDestination({
       ...none,
@@ -183,6 +211,12 @@ describe('loading the settings', () => {
     expect(loadUserConfig(configDir)).toEqual({ status: 'invalid', error: 'worklog.json: rules[0]: match is required' })
     writeFile(userConfigPath(configDir), JSON.stringify({ version: 1, rules: [{ match: { path: '/x' }, visibility: 'internal' }] }))
     expect(loadUserConfig(configDir)).toEqual({ status: 'ok', file: rules({ match: { path: '/x' }, visibility: 'internal' }) })
+  })
+
+  it('holds every record that depends on worklog.json when unmatched is invalid', () => {
+    writeFile(userConfigPath(configDir), JSON.stringify({ version: 1, unmatched: 'drop' }))
+    expect(resolveDestination({ sessionId: 's1', cwd: repoRoot, configDir, resumedElsewhere: false }))
+      .toMatchObject({ status: 'pending', pendingReason: 'invalid_user_config' })
   })
 
   it('loadRepositoryConfig: missing, invalid, untrusted, trusted', () => {

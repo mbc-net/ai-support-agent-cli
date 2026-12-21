@@ -25,7 +25,8 @@ import { readSmallJsonFile, repoConfigPath, userConfigPath } from './worklog-fil
  * 1. The session's entry in `session-targets.json`.
  * 2. The first matching rule of the user's `worklog.json`.
  * 3. The first matching rule of the repository's `.ai-support-agent/worklog.json`.
- * 4. Otherwise `internal` with no subject (unclassified).
+ * 4. Otherwise `internal` with no subject (unclassified), or pending
+ *    (`no_matching_rule`) when the user's `worklog.json` has `unmatched: hold`.
  *
  * When the rule that applies cannot be used, the result is pending and the
  * next rule is NOT tried: an untrusted repository config or a settings file that cannot be read
@@ -42,6 +43,7 @@ export const PENDING_REASONS = [
   'invalid_session_target',
   'invalid_user_config',
   'invalid_repository_config',
+  'no_matching_rule',
 ] as const
 export type PendingReason = (typeof PENDING_REASONS)[number]
 
@@ -138,6 +140,9 @@ export function decideDestination(sources: DestinationSources, context: Destinat
   }
 
   // Rule 4.
+  if (user.status === 'ok' && user.file.unmatched === 'hold') {
+    return { status: 'pending', pendingReason: 'no_matching_rule', source: 'default', detail: 'add a rule for this directory to worklog.json' }
+  }
   return { status: 'resolved', destination: { visibility: 'internal' }, source: 'default', resolvedResumedElsewhere: false }
 }
 
