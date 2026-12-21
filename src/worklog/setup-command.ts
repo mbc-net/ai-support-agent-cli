@@ -5,7 +5,7 @@ import * as path from 'path'
 
 import { escapeXml } from '../cli/service/escape-xml'
 import { getConfigDir } from '../config-manager'
-import { countDroppedArtifactLinks } from './artifact-transcript'
+import { clearArtifactStates, countDroppedArtifactLinks } from './artifact-transcript'
 import { atomicWriteFile } from '../utils'
 import { bindWorklogOwner, fetchWorklogIdentity, readWorklogOwner, requireWorklogOwner, WorklogIdentityError } from './account'
 import { loadWorklogCredential, saveWorklogCredential, WorklogCredentialUnavailableError } from './credentials'
@@ -231,6 +231,7 @@ export function runWorklogUninstall(): void {
       delete settings.hookSource
       writeWorklogJson(configPath, settings)
     }
+    clearArtifactStates(configDir)
 
     const owner = launchAgentOwner(file)
     if (isLaunchAgentOwner(owner, configDir)) {

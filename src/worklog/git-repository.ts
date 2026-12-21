@@ -33,6 +33,15 @@ export async function readWorklogGit(cwd: string, ...args: string[]): Promise<st
   return (await runGit(cwd, args)).output
 }
 
+/**
+ * False when anything about the repository of a folder may be missing from what
+ * was read, also because the folder or its repository is gone.
+ */
+export function isRepositoryCertain(cwd: string, { repoRoot, gitRemoteUnknown }: WorklogRepository): boolean {
+  if (gitRemoteUnknown || !fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return false
+  return repoRoot !== undefined || isOutsideGit(cwd)
+}
+
 /** True only when no parent directory has a `.git`. Does not use Git, which may have failed. */
 function isOutsideGit(cwd: string): boolean {
   try {

@@ -10,9 +10,11 @@ import {
   findRuleByRealPath,
   isNoRecord,
   MatchContext,
+  noRecordFoldersExist,
   validateRuleFile,
   WorklogDestination,
 } from './destination-config'
+import { isRepositoryCertain, readWorklogRepository } from './git-repository'
 import { lookupSessionTarget, readSessionTargets, SessionTargetLookup } from './session-targets'
 import { isTrusted, readTrust, sha256Hex, TrustReadResult } from './trust'
 import { readSmallJsonFile, repoConfigPath, userConfigPath } from './worklog-files'
@@ -247,4 +249,27 @@ export function loadDestinationSources(input: { sessionId: string; repoRoot?: st
  */
 export function resolveDestination(input: ResolveDestinationInput): DestinationDecision {
   return decideDestination(loadDestinationSources(input), input)
+}
+
+/**
+ * The destination that a record made earlier in another folder would have, or
+ * undefined when it is not certain: the folder, its repository or the folder of
+ * a rule may have changed since then, and the next rule would then apply.
+ */
+export async function resolveEarlierFolder(
+  input: { configDir: string; cwd: string; sessionId: string; resumedElsewhere: boolean },
+): Promise<DestinationDecision | undefined> {
+  const repository = await readWorklogRepository(input.cwd)
+  const sources = loadDestinationSources({ ...input, repoRoot: repository.repoRoot })
+  const decision = decideDestination(sources, { ...input, ...repository })
+  // A target of the session comes before all rules, whatever the folder is.
+  if (decision.source === 'session') return decision
+  // Checked last, so that a change during the decision counts too.
+  const { userConfig } = sources
+  try {
+    const certain = userConfig.status === 'ok' && noRecordFoldersExist(userConfig.file.rules) && isRepositoryCertain(input.cwd, repository)
+    return certain ? decision : undefined
+  } catch {
+    return undefined
+  }
 }

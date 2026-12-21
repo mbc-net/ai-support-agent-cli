@@ -5,7 +5,7 @@ import * as path from 'path'
 import { getConfigDir } from '../config-manager'
 import { artifactsEnabled, beginArtifactReply, collectArtifactLinks, type CollectedArtifactLinks, forgetArtifactState } from './artifact-transcript'
 import { limitCwdLabel, worklogCwdLabel } from './cwd-label'
-import { type DestinationDecision, resolveDestination } from './destination'
+import { type DestinationDecision, resolveDestination, resolveEarlierFolder } from './destination'
 import { getWorklogDevice } from './device'
 import { readWorklogGit, readWorklogRepository } from './git-repository'
 import { isWorklogSessionId, parseWorklogHookInput, WorklogHookInput } from './hook-input'
@@ -124,9 +124,9 @@ function wouldBeResumed(configDir: string, tool: WorklogTool, sessionId: string)
 }
 
 /** Links are an addition to a record: a failure must not lose the record itself. */
-function withoutFailing(configDir: string, action: () => void): void {
+async function withoutFailing(configDir: string, action: () => void | Promise<void>): Promise<void> {
   try {
-    action()
+    await action()
   } catch {
     try {
       appendJsonLine(hookErrorsPath(configDir), { occurredAt: new Date().toISOString(), reason: 'artifact_links_failed' })
@@ -168,18 +168,17 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
   let artifacts: CollectedArtifactLinks | undefined
   try {
     const config = readSmallJsonFile(userConfigPath(configDir))
-    if (config.status === 'missing' || excludedVariables.some(name => process.env[name] !== undefined)) return undefined
-    if (config.status !== 'ok' || !isPlainObject(config.value)) return undefined
-    const sources = config.value.hookSource
-    if (!isPlainObject(sources)) return undefined
+    const excluded = excludedVariables.some(name => process.env[name] !== undefined)
+    const sources = config.status === 'ok' && isPlainObject(config.value) ? config.value.hookSource : undefined
+    if (excluded || !isPlainObject(sources) || typeof sources.claude_code !== 'string') {
+      // Not recorded. Another source than this one is different: its hook records the same event.
+      if (isPlainObject(input) && isWorklogSessionId(input.session_id)) forgetArtifactState(configDir, input.session_id)
+    }
+    if (excluded || config.status !== 'ok' || !isPlainObject(config.value) || !isPlainObject(sources)) return undefined
     if (isPlainObject(input) && input.hook_event_name === 'SessionStart') {
       // Session starts do not identify the tool, so keep one marker for each tool that uses this source.
       const tools = TOOLS.filter(tool => sources[tool] === source)
       for (const tool of tools) recordSessionStart(configDir, tool, input)
-      if ((input.source === 'resume' || input.source === 'fork') && isWorklogSessionId(input.session_id)) {
-        // Meanwhile the conversation may have continued without being recorded.
-        withoutFailing(configDir, () => forgetArtifactState(configDir, input.session_id as string))
-      }
       return await sessionStartOutcome(configDir, tools, input)
     }
     const hook = parseWorklogHookInput(input)
@@ -202,17 +201,21 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
       event: hook.kind === 'prompt' ? 'UserPromptSubmit' : 'Stop', tool: hook.tool, sessionId: hook.sessionId, decision: target,
     }
     if (target.status === 'skipped') {
-      withoutFailing(configDir, () => forgetArtifactState(configDir, hook.sessionId))
+      await withoutFailing(configDir, () => forgetArtifactState(configDir, hook.sessionId))
       // Nothing about this record is stored. Its text is in the transcript, so that must not be sent either.
       markTranscriptEvidenceGap(hook.tool, hook.sessionId, configDir)
       addUnrecorded(configDir)
       return outcome
     }
     // An event must not change once it is in the spool: a sync may be sending it. So its links are read before.
-    withoutFailing(configDir, () => {
+    await withoutFailing(configDir, async () => {
       if (!useArtifacts) forgetArtifactState(configDir, hook.sessionId)
-      else if (hook.kind === 'prompt') beginArtifactReply(configDir, hook, target, wallTime)
-      else artifacts = collectArtifactLinks(configDir, hook, target)
+      else if (hook.kind === 'prompt') beginArtifactReply(configDir, hook, wallTime)
+      else {
+        artifacts = await collectArtifactLinks(configDir, hook, target, cwd => resolveEarlierFolder({
+          configDir, cwd, sessionId: hook.sessionId, resumedElsewhere,
+        }))
+      }
     })
     const captureClock = readCaptureClock()
     const trustedCaptureTime = projectCaptureTime(readServerClock(configDir), captureClock)
@@ -247,7 +250,7 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
     }
     const text = new TextDecoder().decode(Buffer.from(event.text).subarray(0, 32 * 1024), { stream: true })
     writeWorklogJson(path.join(spoolIncomingDir(configDir), `${eventId}.json`), { ...event, text, cwdLabel: limitCwdLabel(event.cwdLabel) })
-    withoutFailing(configDir, () => artifacts?.commit())
+    await withoutFailing(configDir, () => artifacts?.commit())
     return outcome
   } catch {
     try {
@@ -266,6 +269,6 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
     }
     return undefined
   } finally {
-    withoutFailing(configDir, () => artifacts?.release())
+    await withoutFailing(configDir, () => artifacts?.release())
   }
 }

@@ -306,6 +306,15 @@ export function findNoRecordRule(rules: DestinationRule[], context: MatchContext
   return unknown === undefined ? { status: 'none' } : { status: 'unknown', path: unknown }
 }
 
+/**
+ * True when the folder of every `record: false` rule exists. A rule for a link
+ * that is gone does not match the folder that the link led to.
+ */
+export function noRecordFoldersExist(rules: DestinationRule[], homeDir?: string): boolean {
+  return rules.every(rule => !isNoRecord(rule) || rule.match?.path === undefined ||
+    fs.statSync(expandHome(rule.match.path, homeDir), { throwIfNoEntry: false }) !== undefined)
+}
+
 /** The first matching rule that has a destination. */
 export function findMatchingRule(file: DestinationRuleFile, context: MatchContext): (DestinationSpec & { match?: RuleMatch }) | undefined {
   for (const rule of file.rules) {

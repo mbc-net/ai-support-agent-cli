@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -25,6 +26,7 @@ describe('links to pages that an AI tool made', () => {
   let transcript: string
   let project: string
   let ids = 0
+  let promptId = ''
   const previousClaudeDir = process.env.CLAUDE_CONFIG_DIR
 
   beforeEach(() => {
@@ -51,13 +53,18 @@ describe('links to pages that an AI tool made', () => {
   }
   const base = () => ({ session_id: sessionId, cwd: work, transcript_path: transcript })
   const start = (source = 'startup') => runWorklogHook('mbc', { ...base(), hook_event_name: 'SessionStart', source }, configDir)
-  const prompt = (extra: object = {}) => runWorklogHook('mbc', { ...base(), hook_event_name: 'UserPromptSubmit', prompt: 'go', ...extra }, configDir)
+  /** Claude Code gives every prompt an ID and writes it to the results of the tools that the prompt led to. */
+  const newPrompt = () => { promptId = `prompt-${++ids}` }
+  const prompt = (extra: object = {}) => {
+    newPrompt()
+    return runWorklogHook('mbc', { ...base(), hook_event_name: 'UserPromptSubmit', prompt: 'go', prompt_id: promptId, ...extra }, configDir)
+  }
   /** The event that the Stop hook stored. */
   async function stop(extra: object = {}): Promise<Record<string, any> | undefined> {
     const directory = spoolIncomingDir(configDir)
     const names = () => fs.existsSync(directory) ? fs.readdirSync(directory).filter(name => !name.startsWith('transcript-gap')) : []
     const before = new Set(names())
-    await runWorklogHook('mbc', { ...base(), hook_event_name: 'Stop', last_assistant_message: 'done', ...extra }, configDir)
+    await runWorklogHook('mbc', { ...base(), hook_event_name: 'Stop', last_assistant_message: 'done', prompt_id: promptId, ...extra }, configDir)
     const [added] = names().filter(name => !before.has(name))
     return added && JSON.parse(fs.readFileSync(path.join(directory, added), 'utf8'))
   }
@@ -66,7 +73,7 @@ describe('links to pages that an AI tool made', () => {
   type Row = Record<string, unknown>
   function append(rows: Row[], file = transcript, at = Date.now()) {
     fs.mkdirSync(path.dirname(file), { recursive: true })
-    fs.appendFileSync(file, rows.map(row => `${JSON.stringify({ timestamp: new Date(at).toISOString(), sessionId, ...row })}\n`).join(''))
+    fs.appendFileSync(file, rows.map(row => `${JSON.stringify({ timestamp: new Date(at).toISOString(), sessionId, cwd: work, ...(row.type === 'user' ? { promptId } : {}), ...row })}\n`).join(''))
   }
   function call(name: string, input: Row, content: unknown, toolUseResult?: unknown, block: Row = {}): [Row, Row] {
     const id = `toolu_${++ids}`
@@ -164,6 +171,13 @@ describe('links to pages that an AI tool made', () => {
       expect(event?.artifactLinks[2]).not.toHaveProperty('title')
     })
 
+    it('handles a very long title quickly and records the page', async () => {
+      const time = performance.now()
+      append([...publish('a1', `Plan ${'eyJaaaaaaaa-'.repeat(20_000)}`), ...publish('a2', 'eyJaaaaaaaa-'.repeat(20_000))])
+      expect((await stop())?.artifactLinks).toEqual(['a1', 'a2'].map(id => ({ provider: 'claude', kind: 'artifact', action: 'upsert', url: page(id) })))
+      expect(performance.now() - time).toBeLessThan(2000)
+    })
+
     it('merges the calls for one page', async () => {
       append([...publish('a1', 'First'), ...publish('a2'), ...publish('a1', 'Second'), ...docs('d1', { name: 'Doc' }), ...docs('d1'), ...remove('a2')])
       expect((await stop())?.artifactLinks).toEqual([
@@ -201,23 +215,277 @@ describe('links to pages that an AI tool made', () => {
   })
 
   describe('which part of the transcript is read', () => {
-    it('continues where the previous reply ended, also for a result that was written late', async () => {
+    it('continues after a reply only until the next prompt', async () => {
       await begin()
       const [use, result] = publish('late')
       append([...publish('a1'), use])
       expect((await stop())?.artifactLinks).toEqual([link('a1')])
       append([result])
+      expect((await stop())?.artifactLinks).toEqual([link('late')])
+      const [use2, result2] = publish('later')
+      append([use2])
+      await stop()
+      append([result2])
       await prompt()
       append(publish('a2'))
-      expect((await stop())?.artifactLinks).toEqual([link('late'), link('a2')])
+      expect((await stop())?.artifactLinks).toEqual([link('a2')])
+    })
+
+    // Nothing of a time without recording may be read, whether or not a hook ran in that time.
+    describe('after a time without recording', () => {
+      const unseen = () => {
+        newPrompt()
+        append(publish('hidden'))
+      }
+
+      it('leaves out replies whose prompt the hook did not see', async () => {
+        await begin()
+        await stop()
+        unseen()
+        await prompt()
+        append(publish('new'))
+        expect((await stop())?.artifactLinks).toEqual([link('new')])
+      })
+
+      it('leaves out a reply when only its end was seen', async () => {
+        await begin()
+        unseen()
+        expect(await stop()).not.toHaveProperty('artifactLinks')
+        await begin()
+        await stop()
+        unseen()
+        expect(await stop()).not.toHaveProperty('artifactLinks')
+      })
+
+      it('leaves out what an agent of an earlier prompt writes', async () => {
+        await begin()
+        const earlier = promptId
+        await stop()
+        await prompt()
+        append(publish('background').map(row => row.type === 'user' ? { ...row, promptId: earlier } : row), path.join(project, sessionId, 'subagents', 'agent-one.jsonl'))
+        append(publish('new'))
+        expect((await stop())?.artifactLinks).toEqual([link('new')])
+      })
+
+      it.each<[string, () => void]>([
+        ['is missing', () => fs.rmSync(userConfigPath(configDir))],
+        ['is damaged', () => fs.writeFileSync(userConfigPath(configDir), '{')],
+        ['has no hook source', () => configure({ hookSource: undefined })],
+        ['has no source for the tool', () => configure({ hookSource: { codex: 'mbc' } })],
+      ])('forgets the position when the configuration %s', async (_label, breakConfig) => {
+        await begin()
+        await stop()
+        breakConfig()
+        await prompt()
+        expect(fs.existsSync(stateFile())).toBe(false)
+      })
+
+      it('keeps the position when a second plugin calls the hook', async () => {
+        await begin()
+        append(publish('a1'))
+        await runWorklogHook('other', { ...base(), hook_event_name: 'Stop', prompt_id: promptId }, configDir)
+        expect((await stop())?.artifactLinks).toEqual([link('a1')])
+      })
+    })
+
+    // Observed: a message sent while Claude Code works calls the prompt hook again with the same ID.
+    it('keeps the pages made before a message that is added to the same prompt', async () => {
+      await begin()
+      const same = promptId
+      append(publish('a1'))
+      await prompt({ prompt_id: same })
+      promptId = same
+      append(publish('a2'))
+      expect((await stop())?.artifactLinks).toEqual([link('a1'), link('a2')])
+    })
+
+    it('needs the ID of the prompt in the hook and in the transcript', async () => {
+      await start()
+      await prompt({ prompt_id: undefined })
+      expect(fs.existsSync(stateFile())).toBe(false)
+      await prompt()
+      append(publish('a1').map(row => ({ ...row, promptId: undefined })))
       expect(await stop()).not.toHaveProperty('artifactLinks')
+      append(publish('a2'))
+      expect(await stop({ prompt_id: undefined })).not.toHaveProperty('artifactLinks')
+    })
+
+    describe('pages made in another folder', () => {
+      let other: string
+      beforeEach(() => {
+        other = path.join(root, 'other')
+        fs.mkdirSync(other)
+      })
+      const madeIn = (cwd: string | undefined, id: string) => publish(id).map(row => ({ ...row, cwd }))
+      const rule = (extra: object) => ({ rules: [{ match: { path: other }, ...extra }] })
+
+      it('records them when that folder has the same destination', async () => {
+        await begin()
+        append([...madeIn(other, 'o1'), ...madeIn(work, 'w1')])
+        expect((await stop())?.artifactLinks).toEqual([link('o1'), link('w1')])
+      })
+
+      it.each([['is not recorded', { record: false }], ['has another destination', { visibility: 'internal', subjectTenantCode: 'example', subjectProjectCode: 'TWO' }]])('leaves them out when that folder %s', async (_label, extra) => {
+        configure(rule(extra))
+        await begin()
+        append([...madeIn(other, 'hidden'), ...madeIn(undefined, 'unknown'), ...madeIn(work, 'w1')])
+        expect((await stop())?.artifactLinks).toEqual([link('w1')])
+        expect(fs.readFileSync(stateFile(), 'utf8')).not.toContain(other)
+      })
+
+      it('leaves them out when the folder changes between the call and the result', async () => {
+        configure(rule({ record: false }))
+        await begin()
+        const [use, result] = publish('hidden')
+        append([{ ...use, cwd: other }])
+        await stop()
+        expect(fs.readFileSync(stateFile(), 'utf8')).not.toContain(other)
+        append([result])
+        expect(await stop()).not.toHaveProperty('artifactLinks')
+      })
+
+      it('leaves them out of a held reply, whose destination is decided later from its own folder', async () => {
+        configure({ default: undefined })
+        await start()
+        await prompt({ cwd: other })
+        append([...madeIn(other, 'o1'), ...madeIn(work, 'w1')])
+        expect(await stop()).toMatchObject({ pendingReason: 'no_matching_rule', routingContext: { cwd: work }, artifactLinks: [link('w1')] })
+      })
+
+      it('leaves an interrupted reply of another folder out of the next held reply', async () => {
+        configure({ default: undefined })
+        await start()
+        await prompt({ cwd: other })
+        append(madeIn(other, 'o1'))
+        await prompt()
+        append(madeIn(work, 'w1'))
+        expect((await stop())?.artifactLinks).toEqual([link('w1')])
+      })
+
+      it('checks a limited number of folders', async () => {
+        await begin()
+        append(Array.from({ length: 8 }, (_value, index) => {
+          fs.mkdirSync(path.join(other, `${index}`))
+          return madeIn(path.join(other, `${index}`), `o${index}`)
+        }).flat())
+        expect((await stop())?.artifactLinks).toHaveLength(5)
+      })
+
+      // The destination is decided at the end of the reply, when the folder may have changed.
+      describe('whose destination is not certain any more', () => {
+        const previousEnv = process.env
+        const remote = 'https://git.example.com/example/other.git'
+        beforeEach(() => {
+          // The Git settings of the machine must not matter.
+          process.env = { ...previousEnv, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull }
+          execFileSync('git', ['init', '-q', other])
+          execFileSync('git', ['-C', other, 'remote', 'add', 'origin', remote])
+        })
+        afterEach(() => { process.env = previousEnv })
+        const useGit = (script: string) => {
+          fs.writeFileSync(path.join(root, 'git'), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
+          process.env.PATH = `${root}${path.delimiter}${previousEnv.PATH}`
+        }
+        const linksAfter = async (cwd: string, change: () => void) => {
+          await begin()
+          append([...madeIn(cwd, 'o1'), ...madeIn(work, 'w1')])
+          change()
+          return (await stop())?.artifactLinks
+        }
+        const byRemote = { rules: [{ match: { gitRemote: remote }, ...destination('TWO') }] }
+
+        it('records them while the repository can be read', async () => {
+          expect(await linksAfter(other, () => undefined)).toEqual([link('o1'), link('w1')])
+        })
+
+        it.each<[string, () => void]>([
+          ['the folder is gone', () => fs.rmSync(other, { recursive: true })],
+          ['the folder is a file now', () => { fs.rmSync(other, { recursive: true }); fs.writeFileSync(other, '') }],
+          ['the settings of the repository are damaged', () => fs.writeFileSync(path.join(other, '.git', 'config'), '[')],
+          ['git fails', () => useGit('exit 128')],
+          ['git takes too long', () => useGit('exec sleep 5')],
+          ['git does not report the root', () => useGit(`case "$*" in *rev-parse*) exit 128;; esac\necho ${remote.replace('other', 'moved')}`)],
+          ['the worklog.json of the repository cannot be read', () => {
+            fs.mkdirSync(path.join(other, '.ai-support-agent'))
+            fs.writeFileSync(path.join(other, '.ai-support-agent', 'worklog.json'), '{')
+          }],
+        ])('leaves them out when %s', async (_label, change) => {
+          configure(byRemote)
+          expect(await linksAfter(other, change)).toEqual([link('w1')])
+        })
+
+        it('leaves them out when a link to or from a folder that is not recorded is gone', async () => {
+          const alias = path.join(root, 'alias')
+          fs.symlinkSync(other, alias)
+          configure({ rules: [{ match: { path: other }, record: false }] })
+          expect(await linksAfter(alias, () => fs.rmSync(alias))).toEqual([link('w1')])
+          fs.symlinkSync(other, alias)
+          configure({ rules: [{ match: { path: alias }, record: false }] })
+          expect(await linksAfter(other, () => fs.rmSync(alias))).toEqual([link('w1')])
+        })
+
+        it('records them when the conversation has its own destination, which comes before every folder', async () => {
+          configure({ rules: [{ match: { path: other }, record: false }] })
+          await begin()
+          await runWorklogTarget({ session: sessionId, visibility: 'internal', tenant: 'example', project: 'TWO' }, { cwd: work, configDir, out: () => undefined, confirm: async () => true })
+          // What a record made in that folder gets.
+          expect(await stop({ cwd: other })).toMatchObject({ destination: destination('TWO') })
+          append(madeIn(other, 'o1'))
+          expect(await stop()).toMatchObject({ destination: destination('TWO'), artifactLinks: [link('o1')] })
+          append(madeIn(other, 'o2'))
+          fs.rmSync(other, { recursive: true })
+          expect(await stop()).toMatchObject({ artifactLinks: [link('o2')] })
+        })
+
+        it('files the pages of the folder of the reply only where the reply itself goes', async () => {
+          configure(byRemote)
+          await start()
+          await prompt({ cwd: other })
+          append([...madeIn(other, 'o1'), ...madeIn(work, 'w1')])
+          fs.rmSync(other, { recursive: true })
+          expect(await stop({ cwd: other })).toMatchObject({ text: 'done', destination: destination('ONE'), artifactLinks: [link('o1'), link('w1')] })
+          // Without a default, both wait for a decision.
+          configure({ ...byRemote, default: undefined })
+          await prompt({ cwd: other })
+          append([...madeIn(other, 'o2'), ...madeIn(work, 'w2')])
+          expect(await stop({ cwd: other })).toMatchObject({ pendingReason: 'no_matching_rule', artifactLinks: [link('o2')] })
+        })
+
+        it('has no links when the prompt of the reply was not recorded, also when its folder is gone', async () => {
+          configure({ rules: [{ match: { path: other }, record: false }] })
+          await start()
+          const alias = path.join(root, 'alias')
+          fs.symlinkSync(other, alias)
+          await prompt({ cwd: alias })
+          append(madeIn(alias, 'hidden'))
+          fs.rmSync(alias)
+          expect(await stop({ cwd: alias })).not.toHaveProperty('artifactLinks')
+        })
+      })
+    })
+
+    it('stores no address, title or folder of a page while its result is missing', async () => {
+      await begin()
+      const rows = [publish('a1', 'Secret plan'), docs('d1', { name: 'Secret document' }), docs('d2')]
+      append(rows.map(([use]) => use))
+      await stop()
+      const state = fs.readFileSync(stateFile(), 'utf8')
+      expect(Object.keys(JSON.parse(state).open)).toHaveLength(3)
+      for (const value of ['Secret', 'Input title', 'https:', 'claude.ai/', root, path.basename(work) + '"']) expect(state).not.toContain(value)
+      append(rows.map(([, result]) => result))
+      expect((await stop())?.artifactLinks).toEqual([
+        link('a1', { title: 'Secret plan' }),
+        { provider: 'claude', kind: 'doc', action: 'upsert', url: page('d1') },
+        { provider: 'claude', kind: 'doc', action: 'upsert', url: page('d2') },
+      ])
+      expect(fs.readFileSync(stateFile(), 'utf8')).not.toMatch(/Secret|https:/)
     })
 
     it('waits for the end of an incomplete line', async () => {
       await begin()
       const [use, result] = publish('a1')
       append([use])
-      const line = `${JSON.stringify({ timestamp: new Date().toISOString(), ...result })}\n`
+      const line = `${JSON.stringify({ timestamp: new Date().toISOString(), cwd: work, promptId, ...result })}\n`
       fs.appendFileSync(transcript, line.slice(0, 100))
       expect(await stop()).not.toHaveProperty('artifactLinks')
       fs.appendFileSync(transcript, line.slice(100))
@@ -285,17 +553,12 @@ describe('links to pages that an AI tool made', () => {
 
     it('files the pages of a reply with that reply when the destination changes meanwhile', async () => {
       await begin()
-      const [use, result] = publish('earlier')
-      append([use])
-      await stop()
-      await new Promise(resolve => setTimeout(resolve, 5))
-      await prompt()
-      append([result, ...publish('now')])
+      append(publish('now'))
       configure({ default: destination('TWO') })
       expect(await stop()).toMatchObject({ destination: destination('TWO'), artifactLinks: [link('now')] })
     })
 
-    it('continues with the next reply when there is too much to read', async () => {
+    it('continues at the next end of the reply when there is too much to read', async () => {
       await begin()
       const filler = { type: 'attachment', text: 'x'.repeat(1024 * 1024) }
       append([...publish('a1'), ...Array.from({ length: 40 }, () => filler), ...publish('a2')])
