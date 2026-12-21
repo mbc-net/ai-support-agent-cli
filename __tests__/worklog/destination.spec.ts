@@ -30,16 +30,16 @@ const none: DestinationSources = {
 }
 const ctx = { cwd: '/work/example-app', gitRemote: REMOTE, resumedElsewhere: false }
 
-describe('decideDestination (rules 0-4)', () => {
-  it('rule 4: unclassified internal when nothing applies', () => {
-    expect(decideDestination(none, ctx)).toEqual({ status: 'resolved', destination: { visibility: 'internal' }, source: 'default', resolvedResumedElsewhere: false })
+describe('decideDestination', () => {
+  it('holds the record when nothing applies', () => {
+    expect(decideDestination(none, ctx)).toMatchObject({ status: 'pending', pendingReason: 'no_matching_rule', source: 'unmatched' })
   })
 
   describe('unmatched: hold', () => {
     const hold: DestinationSources = { ...none, userConfig: { status: 'ok', file: { ...rules(), unmatched: 'hold' } } }
 
     it('holds the record when no rule matches', () => {
-      expect(decideDestination(hold, ctx)).toMatchObject({ status: 'pending', pendingReason: 'no_matching_rule', source: 'default' })
+      expect(decideDestination(hold, ctx)).toMatchObject({ status: 'pending', pendingReason: 'no_matching_rule', source: 'unmatched' })
     })
 
     it('does not affect records decided by rules 1 to 3', () => {
@@ -59,7 +59,7 @@ describe('decideDestination (rules 0-4)', () => {
 
     it('sends unclassified records when the setting is internal', () => {
       expect(decideDestination({ ...none, userConfig: { status: 'ok', file: { ...rules(), unmatched: 'internal' } } }, ctx))
-        .toMatchObject({ status: 'resolved', source: 'default' })
+        .toMatchObject({ status: 'resolved', source: 'unmatched' })
     })
   })
 
@@ -171,11 +171,11 @@ describe('decideDestination (rules 0-4)', () => {
     }, ctx)).toMatchObject({ status: 'resolved', destination: { visibility: 'tenant', subjectTenantCode: 't' }, source: 'repository' })
   })
 
-  it('rule 3: an untrusted repository config whose rules do not match falls to rule 4', () => {
+  it('rule 3: an untrusted repository config whose rules do not match falls through', () => {
     expect(decideDestination({
       ...none,
       repositoryConfig: { status: 'ok', path: '/r', sha256: 'h', trusted: false, file: rules({ match: { path: '/elsewhere' }, visibility: 'internal' }) },
-    }, ctx)).toMatchObject({ status: 'resolved', source: 'default' })
+    }, ctx)).toMatchObject({ status: 'pending', source: 'unmatched' })
   })
 
   it('rule 3: an unreadable repository config is pending', () => {
@@ -275,7 +275,7 @@ describe('loading the settings', () => {
   })
 
   it('loadDestinationSources defaults to the CLI config directory', () => {
-    const sources = loadDestinationSources({ sessionId: 's' })
+    const sources = loadDestinationSources({ sessionId: 's', cwd: configDir })
     expect(sources.repositoryConfig).toEqual({ status: 'missing' })
   })
 })

@@ -7,13 +7,18 @@ import { getConfigDir } from '../../src/config-manager'
 import * as worklogAccount from '../../src/worklog/account'
 import * as worklogClock from '../../src/worklog/clock'
 import { CredentialStore } from '../../src/vault/credential-store'
+import { readFolderId } from '../../src/worklog/git-repository'
 import { runWorklogStatus } from '../../src/worklog/setup-command'
 import { setSessionTarget } from '../../src/worklog/session-targets'
+import * as unsentRecords from '../../src/worklog/unsent-records'
+import * as projects from '../../src/worklog/projects'
 import { TransientWorklogError } from '../../src/worklog/sync-retry'
-import { listTranscriptEvidence, recordTranscriptEvent } from '../../src/worklog/transcript-evidence'
+import * as evidence from '../../src/worklog/transcript-evidence'
+import { hasTranscriptEvidenceGap, listTranscriptEvidence, recordTranscriptEvent } from '../../src/worklog/transcript-evidence'
 import { getWorklogTranscriptEligibility } from '../../src/worklog/transcript-eligibility'
 import * as transcriptSync from '../../src/worklog/transcript-sync'
 import { recordTrust, sha256Hex } from '../../src/worklog/trust'
+import { countUnrecorded } from '../../src/worklog/unrecorded'
 import * as batchIds from '../../src/worklog/uuidv7'
 import { runWorklogSync, worklogApiOrigin } from '../../src/worklog/sync-command'
 import {
@@ -39,6 +44,7 @@ describe('worklog sync', () => {
 
   beforeEach(() => {
     jest.spyOn(batchIds, 'uuidv7')
+    jest.spyOn(projects, 'refreshWorklogProjects').mockResolvedValue(undefined)
     // Retry-boundary tests advance server time explicitly between sync runs.
     jest.spyOn(worklogClock, 'readCaptureClock').mockReturnValue({ bootId: 'test', elapsedMs: 1000 })
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worklog-sync-'))
@@ -57,6 +63,179 @@ describe('worklog sync', () => {
   afterEach(() => {
     jest.restoreAllMocks()
     fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  describe('link and projects', () => {
+    const link = { webUrl: 'https://app.example.test', operatorTenantCode: 'operator' }
+    const linkFile = () => path.join(dir, 'worklog', 'link.json')
+    const identity = (extra: object = {}) => jest.mocked(worklogAccount.fetchWorklogIdentity)
+      .mockResolvedValue({ userId: 'user-a', tokenId: 'token-a', serverTime: Date.now(), ...extra })
+
+    beforeEach(() => fs.unlinkSync(eventPath))
+
+    it('follows the identity response and keeps the link when the request fails', async () => {
+      identity({ link })
+      await runWorklogSync()
+      expect(JSON.parse(fs.readFileSync(linkFile(), 'utf8'))).toEqual(link)
+      expect(projects.refreshWorklogProjects).toHaveBeenCalledWith(fs.realpathSync(dir), endpoint, 'synthetic-token', expect.any(Number))
+      jest.mocked(worklogAccount.fetchWorklogIdentity).mockRejectedValue(new Error('offline'))
+      await expect(runWorklogSync()).rejects.toThrow('offline')
+      expect(fs.existsSync(linkFile())).toBe(true)
+      identity()
+      await runWorklogSync()
+      expect(fs.existsSync(linkFile())).toBe(false)
+    })
+
+    it('finishes when the API has no projects endpoint', async () => {
+      jest.mocked(projects.refreshWorklogProjects).mockRestore()
+      identity()
+      fetchMock.mockResolvedValue(new Response('', { status: 404 }))
+      await runWorklogSync()
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(fs.existsSync(path.join(dir, 'worklog', 'projects.json'))).toBe(false)
+    })
+  })
+
+  describe('held records that are not recorded any more', () => {
+    const cwd = '/work/private'
+    const held = (pendingReason: string, extra: object = {}) => ({
+      v: 1, eventId, occurredAt, text: 'synthetic', tool: 'claude_code', sessionId: 'synthetic-session', pendingReason,
+      routingContext: { cwd, resumedElsewhere: pendingReason === 'resumed_elsewhere' }, ...extra,
+    })
+    const noRecord = { version: 1, rules: [{ match: { path: cwd }, record: false }], unmatched: 'internal' }
+    const hasGap = (sessionId = 'synthetic-session') => hasTranscriptEvidenceGap('claude_code', sessionId, dir)
+
+    it.each(['invalid_user_config', 'invalid_repository_config', 'invalid_session_target'])(
+      'deletes a record held as %s once its folder is not recorded', async (reason) => {
+        const otherId = '00000000-0000-7000-8000-0000000000aa'
+        const otherPath = path.join(path.dirname(eventPath), `${otherId}.json`)
+        writeWorklogJson(eventPath, held(reason))
+        writeWorklogJson(otherPath, held('resumed_elsewhere', { eventId: otherId, sessionId: 'other', routingContext: { cwd: '/other', resumedElsewhere: true } }))
+        recordTranscriptEvent('claude_code', 'synthetic-session', { eventId, kind: 'prompt', occurredAt: Date.now() }, `${cwd}/t.jsonl`, true, true, dir)
+        writeWorklogJson(userConfigPath(), noRecord)
+        const out = jest.spyOn(process.stdout, 'write').mockReturnValue(true)
+        await runWorklogSync()
+        expect(fetchMock).not.toHaveBeenCalled()
+        expect(fs.existsSync(eventPath)).toBe(false)
+        expect(out.mock.calls).toEqual([['Deleted 1 held record that the current settings do not record.\n']])
+        expect(hasGap()).toBe(true)
+        expect(fs.readdirSync(path.join(dir, 'worklog', 'transcript-evidence'))).toEqual([])
+        expect(fs.existsSync(otherPath)).toBe(true)
+        expect(hasGap('other')).toBe(false)
+        expect(countUnrecorded(dir)).toBe(1)
+      })
+
+    it.each([
+      ['no_matching_rule', noRecord], ['resumed_elsewhere', noRecord], ['repository_untrusted', noRecord], ['visibility_tenant', noRecord],
+      ['no_matching_rule', { version: 1, rules: [], unmatched: 'skip' }], ['resumed_elsewhere', { version: 1, rules: [], unmatched: 'skip' }],
+    ])('neither deletes nor sends a record held as %s', async (reason, settings) => {
+      const out = jest.spyOn(process.stdout, 'write').mockReturnValue(true)
+      writeWorklogJson(eventPath, held(reason))
+      const before = fs.readFileSync(eventPath, 'utf8')
+      writeWorklogJson(userConfigPath(), settings)
+      await runWorklogSync()
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(fs.readFileSync(eventPath, 'utf8')).toBe(before)
+      expect(out).not.toHaveBeenCalled()
+    })
+
+    it('deletes a record held for damaged settings that unmatched: skip does not record', async () => {
+      writeWorklogJson(eventPath, held('invalid_user_config', { routingContext: { cwd: dir, resumedElsewhere: false, cwdId: readFolderId(dir) } }))
+      writeWorklogJson(userConfigPath(), { version: 1, rules: [], unmatched: 'skip' })
+      await runWorklogSync()
+      expect(fs.existsSync(eventPath)).toBe(false)
+      expect(hasGap()).toBe(true)
+    })
+
+    it.each([
+      ['could not be read', { gitRemoteUnknown: true }, true],
+      ['may not have been read (held by an earlier version)', {}, true],
+      ['is known to be missing', { gitRemoteUnknown: false }, false],
+    ])('decides a held record whose Git remote %s', async (_label, state, kept) => {
+      const gitRemote = 'https://git.example.com/example/app.git'
+      writeWorklogJson(eventPath, held('invalid_user_config', { routingContext: { cwd, resumedElsewhere: false, ...state } }))
+      writeWorklogJson(userConfigPath(), { version: 1, rules: [{ match: { gitRemote }, visibility: 'internal' }], unmatched: 'skip' })
+      await runWorklogSync()
+      expect(fs.existsSync(eventPath)).toBe(kept)
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('reads a repository again that git could not read, and keeps a record whose folder is gone from the default', async () => {
+      const gitRemote = 'https://git.example.com/example/app.git'
+      const { execFileSync } = jest.requireActual<typeof import('node:child_process')>('node:child_process')
+      const repository = path.join(dir, 'app')
+      execFileSync('git', ['init', '-q', repository])
+      execFileSync('git', ['-C', repository, 'remote', 'add', 'origin', gitRemote])
+      const goneId = '00000000-0000-7000-8000-0000000000bb'
+      const gonePath = path.join(path.dirname(eventPath), `${goneId}.json`)
+      const context = (folder: string) => ({ routingContext: { cwd: folder, resumedElsewhere: false, gitRemoteUnknown: true, unverified: true, ...(readFolderId(folder) ? { cwdId: readFolderId(folder) } : { folderMissing: true }) } })
+      writeWorklogJson(eventPath, held('no_matching_rule', context(repository)))
+      writeWorklogJson(gonePath, held('no_matching_rule', { eventId: goneId, ...context(path.join(dir, 'gone')) }))
+      const to = (project: string) => ({ visibility: 'internal', subjectTenantCode: 'example', subjectProjectCode: project })
+      writeWorklogJson(userConfigPath(), { version: 1, rules: [{ match: { gitRemote }, ...to('APP') }], default: to('DEFAULT') })
+      fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+      await runWorklogSync()
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const request = fetchMock.mock.calls[0][1]
+      expect(new Headers(request?.headers).get('x-work-log-subject-project-code')).toBe('APP')
+      expect(gunzipSync(request?.body as Buffer).toString()).not.toMatch(/routingContext|unverified|cwdId|repoRootId/)
+      expect(fs.existsSync(gonePath)).toBe(true)
+    })
+
+    it('sends the other records when the held ones cannot be examined', async () => {
+      const error = jest.spyOn(process.stderr, 'write').mockReturnValue(true)
+      jest.spyOn(unsentRecords, 'filesBeingSent').mockImplementation(() => { throw new Error('unreadable') })
+      fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+      await runWorklogSync()
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(error).toHaveBeenCalledWith('Held records could not be checked: unreadable\n')
+    })
+
+    it('deletes them without a connection, but not while the settings are damaged', async () => {
+      jest.mocked(worklogAccount.fetchWorklogIdentity).mockRejectedValue(new Error('offline'))
+      writeWorklogJson(eventPath, held('invalid_user_config'))
+      writeWorklogJson(userConfigPath(), { ...noRecord, unmatched: 'broken' })
+      await expect(runWorklogSync()).rejects.toThrow('offline')
+      expect(fs.existsSync(eventPath)).toBe(true)
+      writeWorklogJson(userConfigPath(), noRecord)
+      await expect(runWorklogSync()).rejects.toThrow('offline')
+      expect(fs.existsSync(eventPath)).toBe(false)
+    })
+
+    it('keeps the record when the transcript cannot be excluded', async () => {
+      const error = jest.spyOn(process.stderr, 'write').mockReturnValue(true)
+      writeWorklogJson(eventPath, held('invalid_user_config'))
+      writeWorklogJson(userConfigPath(), noRecord)
+      jest.spyOn(evidence, 'markTranscriptEvidenceGap').mockImplementation(() => { throw new Error('disk full') })
+      await runWorklogSync()
+      expect(error).toHaveBeenCalledWith('1 held record that the current settings do not record could not be deleted: disk full\n')
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(fs.existsSync(eventPath)).toBe(true)
+    })
+
+    it('does not touch a record of a batch that is being sent, nor any record when a receipt is damaged', async () => {
+      writeWorklogJson(eventPath, held('invalid_user_config'))
+      writeWorklogJson(userConfigPath(), noRecord)
+      jest.mocked(worklogAccount.fetchWorklogIdentity).mockRejectedValue(new Error('offline'))
+      writeWorklogJson(syncStatePath(), { refs: [{ file: path.basename(eventPath), hash: 'a'.repeat(64) }] })
+      await expect(runWorklogSync()).rejects.toThrow('offline')
+      fs.writeFileSync(syncStatePath(), '{')
+      await expect(runWorklogSync()).rejects.toThrow('offline')
+      expect(fs.existsSync(eventPath)).toBe(true)
+    })
+
+    it('leaves the records of a session to the user, except those captured while its target could not be read', async () => {
+      setSessionTarget('synthetic-session', { record: false }, { configDir: dir })
+      for (const reason of ['resumed_elsewhere', 'no_matching_rule']) {
+        writeWorklogJson(eventPath, held(reason))
+        await runWorklogSync()
+        expect(fs.existsSync(eventPath)).toBe(true)
+      }
+      writeWorklogJson(eventPath, held('invalid_session_target'))
+      await runWorklogSync()
+      expect(fs.existsSync(eventPath)).toBe(false)
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
   })
 
   it('stops before sending another account’s queued work', async () => {
@@ -890,8 +1069,25 @@ describe('worklog sync', () => {
       })
     })
 
-    it('are sent unclassified once the setting is removed', async () => {
+    it('are sent to the default once it is set', async () => {
+      const fallback = { visibility: 'internal', subjectTenantCode: 'tenant-1', subjectProjectCode: 'project-1' }
+      writeWorklogJson(userConfigPath(), { version: 1, rules: [], default: fallback })
+      fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+      await runWorklogSync()
+      expect(fetchMock.mock.calls[0][1]?.headers).toMatchObject({
+        'x-work-log-visibility': 'internal', 'x-work-log-subject-tenant-code': 'tenant-1', 'x-work-log-subject-project-code': 'project-1',
+      })
+    })
+
+    it('stay held when the setting is removed', async () => {
       writeWorklogJson(userConfigPath(), { version: 1, rules: [] })
+      await runWorklogSync()
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(fs.existsSync(eventPath)).toBe(true)
+    })
+
+    it('are sent unclassified once the setting is internal', async () => {
+      writeWorklogJson(userConfigPath(), { version: 1, rules: [], unmatched: 'internal' })
       fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
       await runWorklogSync()
       const headers = fetchMock.mock.calls[0][1]?.headers
