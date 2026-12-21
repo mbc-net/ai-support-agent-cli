@@ -3,8 +3,9 @@ import * as fs from 'fs'
 import * as path from 'path'
 
 import { getConfigDir } from '../config-manager'
+import { artifactsEnabled, beginArtifactReply, collectArtifactLinks, type CollectedArtifactLinks, forgetArtifactState } from './artifact-transcript'
 import { limitCwdLabel, worklogCwdLabel } from './cwd-label'
-import { decideDestination, type DestinationDecision, loadDestinationSources, type ResolveDestinationInput } from './destination'
+import { decideDestination, type DestinationDecision, loadDestinationSources, type ResolveDestinationInput, resolveEarlierFolder } from './destination'
 import { getWorklogDevice } from './device'
 import { readWorklogFolder, readWorklogGit } from './git-repository'
 import { isWorklogSessionId, parseWorklogHookInput, WorklogHookInput } from './hook-input'
@@ -122,6 +123,19 @@ function wouldBeResumed(configDir: string, tool: WorklogTool, sessionId: string)
   return marker.status !== 'ok' || !isPlainObject(marker.value) || marker.value.fresh !== true
 }
 
+/** Links are an addition to a record: a failure must not lose the record itself. */
+async function withoutFailing(configDir: string, action: () => void | Promise<void>): Promise<void> {
+  try {
+    await action()
+  } catch {
+    try {
+      appendJsonLine(hookErrorsPath(configDir), { occurredAt: new Date().toISOString(), reason: 'artifact_links_failed' })
+    } catch {
+      // Nothing else can be reported.
+    }
+  }
+}
+
 /**
  * Decide a record, and remember for the session that a repository has settings:
  * they still count when the folder is gone at the next event. The marker is
@@ -169,12 +183,16 @@ async function sessionStartOutcome(
 export async function runWorklogHook(source: string, input: unknown, configDir = getConfigDir()): Promise<WorklogHookOutcome | undefined> {
   const wallTime = Date.now()
   let undecided: WorklogHookInput | undefined
+  let artifacts: CollectedArtifactLinks | undefined
   try {
     const config = readSmallJsonFile(userConfigPath(configDir))
-    if (config.status === 'missing' || excludedVariables.some(name => process.env[name] !== undefined)) return undefined
-    if (config.status !== 'ok' || !isPlainObject(config.value)) return undefined
-    const sources = config.value.hookSource
-    if (!isPlainObject(sources)) return undefined
+    const excluded = excludedVariables.some(name => process.env[name] !== undefined)
+    const sources = config.status === 'ok' && isPlainObject(config.value) ? config.value.hookSource : undefined
+    if (excluded || !isPlainObject(sources) || typeof sources.claude_code !== 'string') {
+      // Not recorded. Another source than this one is different: its hook records the same event.
+      if (isPlainObject(input) && isWorklogSessionId(input.session_id)) forgetArtifactState(configDir, input.session_id)
+    }
+    if (excluded || config.status !== 'ok' || !isPlainObject(config.value) || !isPlainObject(sources)) return undefined
     if (isPlainObject(input) && input.hook_event_name === 'SessionStart') {
       // Session starts do not identify the tool, so keep one marker for each tool that uses this source.
       const tools = TOOLS.filter(tool => sources[tool] === source)
@@ -184,6 +202,8 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
     const hook = parseWorklogHookInput(input)
     if (!hook || sources[hook.tool] !== source) return undefined
     undecided = hook
+
+    const useArtifacts = artifactsEnabled(config.value)
 
     const [{ repoRoot, gitRemote, gitRemoteUnknown, cwdId, repoRootId }, gitBranch, gitCommit] = await Promise.all([
       readWorklogFolder(hook.cwd),
@@ -200,11 +220,22 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
       event: hook.kind === 'prompt' ? 'UserPromptSubmit' : 'Stop', tool: hook.tool, sessionId: hook.sessionId, decision: target,
     }
     if (target.status === 'skipped') {
+      await withoutFailing(configDir, () => forgetArtifactState(configDir, hook.sessionId))
       // Nothing about this record is stored. Its text is in the transcript, so that must not be sent either.
       markTranscriptEvidenceGap(hook.tool, hook.sessionId, configDir)
       addUnrecorded(configDir)
       return outcome
     }
+    // An event must not change once it is in the spool: a sync may be sending it. So its links are read before.
+    await withoutFailing(configDir, async () => {
+      if (!useArtifacts) forgetArtifactState(configDir, hook.sessionId)
+      else if (hook.kind === 'prompt') beginArtifactReply(configDir, hook, wallTime)
+      else {
+        artifacts = await collectArtifactLinks(configDir, hook, target, (cwd, since) => resolveEarlierFolder({
+          configDir, cwd, since, sessionId: hook.sessionId, resumedElsewhere,
+        }))
+      }
+    })
     const captureClock = readCaptureClock()
     const trustedCaptureTime = projectCaptureTime(readServerClock(configDir), captureClock)
     const occurredAt = new Date(trustedCaptureTime ?? wallTime).toISOString()
@@ -220,6 +251,7 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
       cwdLabel: worklogCwdLabel(hook.cwd), gitRemote, gitBranch,
       gitCommit: gitCommit && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(gitCommit) ? gitCommit : undefined,
       ...getWorklogDevice(configDir),
+      ...(artifacts?.links.length ? { artifactLinks: artifacts.links } : {}),
       ...(target.status === 'resolved' ? { destination: target.destination } : {
         pendingReason: target.pendingReason,
         routingContext: {
@@ -241,11 +273,15 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
     }
     const text = new TextDecoder().decode(Buffer.from(event.text).subarray(0, 32 * 1024), { stream: true })
     writeWorklogJson(path.join(spoolIncomingDir(configDir), `${eventId}.json`), { ...event, text, cwdLabel: limitCwdLabel(event.cwdLabel) })
+    await withoutFailing(configDir, () => artifacts?.commit())
     return outcome
   } catch {
     try {
       // The lost record may be one that must not be sent, and the transcript has its text.
-      if (undecided) markTranscriptEvidenceGap(undecided.tool, undecided.sessionId, configDir)
+      if (undecided) {
+        markTranscriptEvidenceGap(undecided.tool, undecided.sessionId, configDir)
+        forgetArtifactState(configDir, undecided.sessionId)
+      }
     } catch {
       // A transcript with a prompt that has no record is not sent either.
     }
@@ -255,5 +291,7 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
       // The hook may run even if its configuration directory is unavailable.
     }
     return undefined
+  } finally {
+    await withoutFailing(configDir, () => artifacts?.release())
   }
 }

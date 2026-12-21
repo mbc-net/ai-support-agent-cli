@@ -4,6 +4,7 @@ import * as path from 'path'
 import { getConfigDir } from '../config-manager'
 
 import {
+  areNoRecordFoldersUnchanged,
   DestinationRuleFile,
   DestinationSpec,
   findMatchingRule,
@@ -15,6 +16,7 @@ import {
   validateRuleFile,
   WorklogDestination,
 } from './destination-config'
+import { isMadeAfter, isRepositoryCertain, isSameFolder, readWorklogFolder } from './git-repository'
 import { lookupSessionTarget, readSessionTargets, SessionTargetLookup } from './session-targets'
 import { isTrusted, readTrust, sha256Hex, TrustReadResult } from './trust'
 import { readSmallJsonFile, repoConfigPath, userConfigPath } from './worklog-files'
@@ -324,4 +326,28 @@ export function loadDestinationSources(
  */
 export function resolveDestination(input: ResolveDestinationInput): DestinationDecision {
   return decideDestination(loadDestinationSources(input), input)
+}
+
+/**
+ * The destination that a record made earlier in another folder would have, or
+ * undefined when it is not certain: the folder, its repository or the folder of
+ * a rule may have changed `since` then, and the next rule would then apply.
+ */
+export async function resolveEarlierFolder(
+  input: { configDir: string; cwd: string; sessionId: string; resumedElsewhere: boolean; since: number },
+): Promise<DestinationDecision | undefined> {
+  const repository = await readWorklogFolder(input.cwd)
+  const sources = loadDestinationSources({ ...input, repoRoot: repository.repoRoot })
+  const decision = decideDestination(sources, { ...input, ...repository })
+  // A target of the session comes before all rules, whatever the folder is.
+  if (decision.source === 'session') return decision
+  // Checked last, so that a change during the decision counts too.
+  const { userConfig } = sources
+  try {
+    const certain = userConfig.status === 'ok' && areNoRecordFoldersUnchanged(userConfig.file.rules, input.since) &&
+      isRepositoryCertain(input.cwd, repository) && isSameFolder(input.cwd, repository.cwdId) && !isMadeAfter(input.cwd, input.since)
+    return certain ? decision : undefined
+  } catch {
+    return undefined
+  }
 }

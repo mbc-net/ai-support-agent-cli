@@ -2,6 +2,7 @@ import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 
+import { isMadeAfter } from './git-repository'
 import { normalizeGitRemote } from './git-remote'
 import { isPlainObject } from './worklog-files'
 
@@ -307,6 +308,19 @@ export function findNoRecordRule(rules: DestinationRule[], context: MatchContext
     }
   }
   return unknown === undefined ? { status: 'none' } : { status: 'unknown', path: unknown }
+}
+
+/**
+ * True when the folder of every `record: false` rule exists and is not newer
+ * than a time. A rule for a link that is gone, or leads elsewhere now, does not
+ * match the folder that the link led to.
+ */
+export function areNoRecordFoldersUnchanged(rules: DestinationRule[], since: number): boolean {
+  return rules.every(rule => {
+    if (!isNoRecord(rule) || rule.match?.path === undefined) return true
+    const folder = expandHome(rule.match.path)
+    return fs.statSync(folder, { throwIfNoEntry: false }) !== undefined && !isMadeAfter(folder, since)
+  })
 }
 
 export type RuleSearch =

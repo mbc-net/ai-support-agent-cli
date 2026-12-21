@@ -8,7 +8,7 @@ import * as worklogAccount from '../../src/worklog/account'
 import { CredentialStore } from '../../src/vault/credential-store'
 import { getConfigDir } from '../../src/config-manager'
 import { acquireWorklogSyncLock } from '../../src/worklog/sync-lock'
-import { endpointPath, readSmallJsonFile, schedulePath, spoolIncomingDir, syncStatePath, userConfigPath, writeWorklogJson } from '../../src/worklog/worklog-files'
+import { endpointPath, readSmallJsonFile, schedulePath, spoolIncomingDir, syncStatePath, userConfigPath, worklogDir, writeWorklogJson } from '../../src/worklog/worklog-files'
 import { buildWorklogLaunchAgent, runWorklogInstall, runWorklogLogin, runWorklogStatus, runWorklogUninstall } from '../../src/worklog/setup-command'
 import { addUnrecorded } from '../../src/worklog/unrecorded'
 import { worklogApiOrigin } from '../../src/worklog/sync-command'
@@ -118,6 +118,13 @@ describe('worklog launch agent lifecycle', () => {
     expect(JSON.parse(fs.readFileSync(userConfigPath(), 'utf8'))).toEqual(settings)
   })
 
+  it('forgets the reading positions of transcripts when uninstalling', () => {
+    const state = path.join(worklogDir(), 'artifacts', 'state', 'claude_code-session.json')
+    writeWorklogJson(state, {})
+    runWorklogUninstall()
+    expect(fs.existsSync(path.join(worklogDir(), 'artifacts'))).toBe(false)
+  })
+
   it('keeps the unmatched setting when installing and uninstalling', () => {
     writeWorklogJson(userConfigPath(), { version: 1, rules: [], unmatched: 'hold' })
     runWorklogInstall('test-hook')
@@ -136,7 +143,7 @@ describe('worklog launch agent lifecycle', () => {
     writeWorklogJson(userConfigPath(), { version: 1, default: { visibility: 'internal', subjectTenantCode: 'example', subjectProjectCode: 'EXAMPLE' } })
     addUnrecorded(configDir)
     addUnrecorded(configDir)
-    expect(status()).toMatchObject({ defaultConfigured: true, unmatched: 'default', unrecorded: 2 })
+    expect(status()).toMatchObject({ defaultConfigured: true, unmatched: 'default', unrecorded: 2, artifactLinksDropped: 0 })
     writeWorklogJson(userConfigPath(), { version: 1, unmatched: 'skip' })
     expect(status()).toMatchObject({ defaultConfigured: false, unmatched: 'skip' })
     writeWorklogJson(userConfigPath(), { version: 1, unmatched: 'broken' })

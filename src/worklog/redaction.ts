@@ -161,6 +161,31 @@ export function sanitizeDeviceLabel(label: string, table: CompiledRedactionTable
   return Array.from(redactText(cleaned, table)).slice(0, table.deviceLabelMaxCodePoints).join('')
 }
 
+const MAX_LINK_TITLE_CODE_POINTS = 200
+
+// Some rules take quadratic time, and a title can be megabytes long.
+const MAX_LINK_TITLE_INPUT_CODE_POINTS = 4096
+
+function hasMoreCodePoints(value: string, limit: number): boolean {
+  // A code point has at most two units.
+  if (value.length > 2 * limit) return true
+  let count = 0
+  for (const _character of value) if (++count > limit) return true
+  return false
+}
+
+/**
+ * Title of a link to a page: like `deviceLabel`, with its own length. Empty when
+ * the input is too long: cutting it before the redaction could leave a part of a
+ * secret that no rule recognizes any more.
+ */
+export function redactLinkTitle(title: string, table: CompiledRedactionTable = REDACTION_TABLE): string {
+  table.deviceLabelRemove.lastIndex = 0
+  const cleaned = title.replace(table.deviceLabelRemove, '')
+  if (hasMoreCodePoints(cleaned, MAX_LINK_TITLE_INPUT_CODE_POINTS)) return ''
+  return Array.from(redactText(cleaned, table)).slice(0, MAX_LINK_TITLE_CODE_POINTS).join('').trim()
+}
+
 /** `gitRemote`: normalize (credentials, query, fragment removed), then redact. */
 export function redactGitRemote(value: string, table: CompiledRedactionTable = REDACTION_TABLE): string | undefined {
   const normalized = normalizeGitRemote(value)
