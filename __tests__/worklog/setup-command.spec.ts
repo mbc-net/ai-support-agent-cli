@@ -162,6 +162,10 @@ describe('worklog launch agent lifecycle', () => {
       unmatchedDirectoriesOmitted: 0,
     })
 
+    expect(status()).toMatchObject({ unverifiedDirectories: [], unverifiedDirectoriesOmitted: 0 })
+    writeWorklogJson(path.join(spoolIncomingDir(), '00000000-0000-7000-8000-999999999999.json'), { pendingReason: 'no_matching_rule', routingContext: { cwd: '/work/gone', unverified: true } })
+    expect(status()).toMatchObject({ pending: 7, unverifiedDirectories: ['/work/gone'], unmatchedDirectories: ['/work/?[31m?', '/work/a', '/work/b'] })
+
     for (let i = 0; i < 20; i++) hold('no_matching_rule', `/work/more-${i}`)
     const limited = status()
     expect(limited.unmatchedDirectories).toHaveLength(20)

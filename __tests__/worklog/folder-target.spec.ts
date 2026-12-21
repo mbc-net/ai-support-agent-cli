@@ -112,9 +112,12 @@ describe('worklog target --folder and --no-record', () => {
   })
 
   it('changes a folder that is not recorded itself, and keeps inner ones out', async () => {
-    configure([{ match: { path: '/work/app/inner' }, record: false }, { match: { path: '/work/app' }, record: false }, { match: { path: '/work' }, ...spec('WIDE') }])
-    expect(await run({ folder: '/work/app', ...target })).toBe(0)
-    expect([project('/work/app'), project('/work/app/inner'), project('/work')]).toEqual(['NEW', 'skipped', 'WIDE'])
+    // The folders exist: with a record: false rule, records of a folder that is gone are held.
+    const [app, inner] = [path.join(dir, 'app'), path.join(dir, 'app', 'inner')]
+    fs.mkdirSync(inner, { recursive: true })
+    configure([{ match: { path: inner }, record: false }, { match: { path: app }, record: false }, { match: { path: dir }, ...spec('WIDE') }])
+    expect(await run({ folder: app, ...target })).toBe(0)
+    expect([project(app), project(inner), project(dir), project(path.join(dir, 'gone'))]).toEqual(['NEW', 'skipped', 'WIDE', 'pending'])
   })
 
   it('targets the current folder without a path, whatever its name is', async () => {

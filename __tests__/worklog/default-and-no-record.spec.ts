@@ -103,6 +103,37 @@ describe('unmatched: skip', () => {
       expect(decideDestination(skip([byBoth, inside]), unknown)).toEqual({ status: 'skipped', source: 'unmatched' })
       expect(decideDestination(skip([byRemote]), { ...unknown, gitRemoteUnknown: false, gitRemote: 'https://git.example.com/other.git' })).toEqual({ status: 'skipped', source: 'unmatched' })
     })
+
+    const held = { status: 'pending', pendingReason: 'no_matching_rule', unverified: true, detail: expect.stringContaining('worklog target --session') }
+
+    it.each([{ default: fallback }, { unmatched: 'internal' }, { unmatched: 'hold' }, { unmatched: 'skip' }, {}] as const)('holds what may match a rule before %j applies', (rest) => {
+      const settings = (rules: DestinationRuleFile['rules']) => user({ rules, ...rest })
+      expect(decideDestination(settings([byRemote]), unknown)).toMatchObject(held)
+      expect(decideDestination(settings([byBoth]), { ...unknown, cwd: '/work/example-app' })).toMatchObject(held)
+      // The first match counts, and an earlier rule may be one.
+      expect(decideDestination(settings([byRemote, inside]), { ...unknown, cwd: '/work' })).toMatchObject(held)
+      expect(decideDestination({ ...settings([byRemote]), repositoryConfig: repository(true) }, unknown)).toMatchObject(held)
+    })
+
+    it('uses a rule or a session target that applies whatever the remote is', () => {
+      const settings = user({ rules: [inside, byRemote], default: fallback })
+      expect(decideDestination(settings, { ...unknown, cwd: '/work' })).toMatchObject({ status: 'resolved', source: 'user' })
+      expect(decideDestination({ ...settings, sessionTarget: { status: 'ok', entry: { visibility: 'internal' } } }, unknown)).toMatchObject({ source: 'session' })
+    })
+
+    it('uses the default when no rule needs the remote', () => {
+      for (const rules of [[], [inside], [byBoth]]) {
+        expect(decideDestination(user({ rules, default: fallback }), unknown)).toMatchObject({ status: 'resolved', source: 'default' })
+      }
+      expect(decideDestination(user({ rules: [byRemote], default: fallback }), { ...unknown, gitRemoteUnknown: false })).toMatchObject({ source: 'default' })
+    })
+
+    it('holds what a rule of the repository may match', () => {
+      const sources = user({ default: fallback })
+      const file = { version: 1 as const, rules: [byRemote] }
+      expect(decideDestination({ ...sources, repositoryConfig: { ...repository(true), file } }, unknown)).toMatchObject(held)
+      expect(decideDestination({ ...sources, repositoryConfig: { status: 'unknown' } }, { ...unknown, gitRemoteUnknown: false })).toMatchObject(held)
+    })
   })
 
   it('cannot be combined with default', () => {
@@ -225,7 +256,10 @@ describe('record: false', () => {
         writeWorklogJson(userConfigPath(dir), { version: 1, default: destination, rules: [{ match: { path: link }, record: false }] })
         fs.rmSync(real, { recursive: true })
         expect(decide(path.join(real, 'app'))).toEqual({ status: 'skipped', source: 'user' })
+        fs.mkdirSync(path.join(dir, 'elsewhere'))
         expect(decide(path.join(dir, 'elsewhere'))).toMatchObject({ status: 'resolved' })
+        // A folder that is gone may have been a link to the one that is not recorded.
+        expect(decide(path.join(dir, 'gone'))).toMatchObject({ status: 'pending', unverified: true })
       })
 
       it('holds the record when the folder cannot be compared', () => {

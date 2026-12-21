@@ -236,6 +236,8 @@ export interface MatchContext {
   gitRemote?: string
   /** Git could not read the remote, so a `gitRemote` rule may match without being found. */
   gitRemoteUnknown?: boolean
+  /** The directory of a held record may be another one now, so its real path says nothing. */
+  onlyAsWritten?: boolean
   homeDir?: string
 }
 
@@ -273,12 +275,13 @@ function resolveRealPath(directory: string, links = 0): string {
  * path: an AI tool may report either for a linked folder. Throws when a real
  * path is needed and cannot be read.
  */
-function isInFolder(directory: string, folder: string, homeDir?: string): boolean {
+function isInFolder({ cwd: directory, homeDir, onlyAsWritten }: MatchContext, folder: string): boolean {
   const cwd = path.resolve(directory)
   const base = path.resolve(expandHome(folder, homeDir))
   if (isSameOrInside(cwd, base)) return true
   const realBase = resolveRealPath(base)
   if (isSameOrInside(cwd, realBase)) return true
+  if (onlyAsWritten) return false
   const realCwd = resolveRealPath(cwd)
   return isSameOrInside(realCwd, realBase) || isSameOrInside(realCwd, base)
 }
@@ -298,7 +301,7 @@ export function findNoRecordRule(rules: DestinationRule[], context: MatchContext
   let unknown: string | undefined
   for (const folder of folders) {
     try {
-      if (isInFolder(context.cwd, folder, context.homeDir)) return { status: 'match', path: folder }
+      if (isInFolder(context, folder)) return { status: 'match', path: folder }
     } catch {
       unknown ??= folder
     }
@@ -306,27 +309,32 @@ export function findNoRecordRule(rules: DestinationRule[], context: MatchContext
   return unknown === undefined ? { status: 'none' } : { status: 'unknown', path: unknown }
 }
 
-/** The first matching rule that has a destination. */
-export function findMatchingRule(file: DestinationRuleFile, context: MatchContext): (DestinationSpec & { match?: RuleMatch }) | undefined {
-  for (const rule of file.rules) {
-    if (!isNoRecord(rule) && ruleMatches(rule, context)) return rule
-  }
-  return undefined
-}
-
-export type RealPathRuleMatch =
+export type RuleSearch =
   | { status: 'none' }
   | { status: 'match'; rule: DestinationSpec }
-  /** A rule that could be the first match cannot be compared. */
+  /** A rule that could be the first match cannot be compared. Without a path, the Git remote is not known. */
   | { status: 'unknown'; path?: string }
 
 /**
- * Like findMatchingRule, but also compares real paths and tells apart "no rule
- * matches" and "not known". Used before a record is thrown away because no rule
- * matches it. Rules after one that cannot be compared are not tried: that one
- * might have been the right destination.
+ * The first matching rule that has a destination. Rules after one that needs a
+ * Git remote that is not known are not tried: that one might be the match.
  */
-export function findRuleByRealPath(file: DestinationRuleFile, context: MatchContext): RealPathRuleMatch {
+export function findMatchingRule(file: DestinationRuleFile, context: MatchContext): RuleSearch {
+  for (const rule of file.rules) {
+    if (isNoRecord(rule)) continue
+    if (ruleMatches(rule, context)) return { status: 'match', rule }
+    const needsRemote = context.gitRemoteUnknown === true && rule.match?.gitRemote !== undefined
+    if (needsRemote && ruleMatches({ ...rule, match: { path: rule.match?.path } }, context)) return { status: 'unknown' }
+  }
+  return { status: 'none' }
+}
+
+/**
+ * Like findMatchingRule, but also compares real paths. Used before a record is
+ * thrown away because no rule matches it. Rules after one that cannot be
+ * compared are not tried: that one might have been the right destination.
+ */
+export function findRuleByRealPath(file: DestinationRuleFile, context: MatchContext): RuleSearch {
   for (const rule of file.rules) {
     if (isNoRecord(rule)) continue
     const folder = rule.match?.path
@@ -334,7 +342,7 @@ export function findRuleByRealPath(file: DestinationRuleFile, context: MatchCont
     const remoteUnknown = remote !== undefined && context.gitRemoteUnknown === true
     if (remote !== undefined && !remoteUnknown && remote !== normalizeGitRemote(context.gitRemote)) continue
     try {
-      if (folder !== undefined && !isInFolder(context.cwd, folder, context.homeDir)) continue
+      if (folder !== undefined && !isInFolder(context, folder)) continue
     } catch {
       return { status: 'unknown', path: folder }
     }
