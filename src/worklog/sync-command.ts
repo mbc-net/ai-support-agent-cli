@@ -6,7 +6,7 @@ import { gzipSync } from 'node:zlib'
 
 import { getConfigDir } from '../config-manager'
 import { bindWorklogOwner, fetchWorklogIdentity, requireWorklogOwner, verifyWorklogIdentity } from './account'
-import { observeServerClock, projectCaptureTime, readCaptureClock, readServerClock, type ServerClock } from './clock'
+import { observeServerClock, parseCaptureClock, projectCaptureTime, readCaptureClock, readServerClock, type ServerClock } from './clock'
 import { loadWorklogCredential } from './credentials'
 import { PENDING_REASONS, resolveDestination } from './destination'
 import { validateDestinationSpec, worklogDestinationHeaders } from './destination-config'
