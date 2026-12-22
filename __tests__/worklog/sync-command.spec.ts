@@ -168,6 +168,64 @@ describe('worklog sync', () => {
       expect(sent(1)).toEqual(sent(0))
       expect('artifactLinks' in sent(1)).toBe(withLinks)
     })
+
+    describe('to files that Git tracks', () => {
+      const file = { provider: 'git', kind: 'file', action: 'upsert', title: 'docs/plan.md', url: 'https://gitlab.com/example/repo/-/blob/main/docs/plan.md' }
+
+      it.each<[string[] | undefined, object[] | undefined]>([
+        [['artifact-links', 'artifact-git-links'], [link, file]],
+        [['artifact-links'], [link]],
+        [['artifact-git-links'], [file]],
+        [undefined, undefined],
+      ])('sends those of the providers that the server accepts (features: %p)', async (values, expected) => {
+        queue({ artifactLinks: [link, file, { ...file, url: 'https://gitlab.com/example/repo/-/blob/main/%2e%2e/x.md' }] })
+        features(values)
+        fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+        await runWorklogSync()
+        expect(sent().artifactLinks).toEqual(expected)
+      })
+
+      it.each<[string, string[], string[]]>([
+        ['both', ['artifact-links', 'artifact-git-links'], []],
+        ['files only', ['artifact-git-links'], ['artifact-links', 'artifact-git-links']],
+        ['pages only', ['artifact-links'], ['artifact-links', 'artifact-git-links']],
+      ])('repeats a batch without an answer with the links of the same providers (%s)', async (_label, before, after) => {
+        queue({ artifactLinks: [link, file] })
+        features(before)
+        jest.mocked(batchIds.uuidv7).mockReturnValueOnce(batchId)
+        fetchMock.mockRejectedValueOnce(new TypeError('connection lost'))
+        await runWorklogSync().catch(() => undefined)
+        fs.rmSync(path.join(dir, 'worklog', 'sync-retry.json'), { force: true })
+        features(after)
+        fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 })).mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
+        await runWorklogSync()
+        expect(sent(1)).toEqual(sent(0))
+      })
+
+      it('keeps the form of earlier versions for a batch with page links only', async () => {
+        queue()
+        features(['artifact-links', 'artifact-git-links'])
+        jest.mocked(batchIds.uuidv7).mockReturnValueOnce(batchId)
+        fetchMock.mockRejectedValueOnce(new TypeError('connection lost'))
+        await runWorklogSync().catch(() => undefined)
+        expect(JSON.parse(fs.readFileSync(syncStatePath(), 'utf8')).refs[0]).toMatchObject({ links: true })
+      })
+
+      it('sends no links for a reference whose providers are damaged', async () => {
+        queue({ artifactLinks: [link, file] })
+        features(['artifact-links', 'artifact-git-links'])
+        jest.mocked(batchIds.uuidv7).mockReturnValueOnce(batchId)
+        fetchMock.mockRejectedValueOnce(new TypeError('connection lost'))
+        await runWorklogSync().catch(() => undefined)
+        const state = JSON.parse(fs.readFileSync(syncStatePath(), 'utf8'))
+        expect(state.refs[0].links).toEqual(['claude', 'git'])
+        writeWorklogJson(syncStatePath(), { ...state, refs: [{ ...state.refs[0], links: 'git' }] })
+        fs.rmSync(path.join(dir, 'worklog', 'sync-retry.json'), { force: true })
+        fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 })).mockResolvedValueOnce(Response.json({ batchId }, { status: 202 }))
+        await runWorklogSync()
+        expect(sent(1)).not.toHaveProperty('artifactLinks')
+      })
+    })
   })
 
   describe('held records that are not recorded any more', () => {

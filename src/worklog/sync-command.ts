@@ -5,7 +5,7 @@ import * as path from 'node:path'
 import { gzipSync } from 'node:zlib'
 
 import { getConfigDir } from '../config-manager'
-import { wireArtifactLinks } from './artifact-links'
+import { ARTIFACT_LINK_PROVIDERS, type ArtifactLinkProvider, wireArtifactLinks } from './artifact-links'
 import { pruneArtifactState } from './artifact-transcript'
 import { bindWorklogOwner, fetchWorklogIdentity, requireWorklogOwner, verifyWorklogIdentity } from './account'
 import { observeServerClock, parseCaptureClock, projectCaptureTime, readCaptureClock, readServerClock, type ServerClock } from './clock'
@@ -37,10 +37,38 @@ const API_EVENT_FIELDS = new Set([
   'gitRemote', 'gitBranch', 'cwdLabel', 'gitCommit', 'gitDirty', 'deviceId', 'deviceLabel', 'redactedCount',
 ])
 
-/** `links`: the event was sent with its links. A repeated batch must have the same content. */
-type EventRef = { file: string; hash: string; occurredAt?: string; links?: true }
+/**
+ * `links`: the providers of the links that the event was sent with. A repeated
+ * batch must have the same content, also when the features of the server have
+ * changed meanwhile. `true` stands for `claude` only, which is how earlier
+ * versions wrote it.
+ */
+type EventRef = { file: string; hash: string; occurredAt?: string; links?: true | ArtifactLinkProvider[] }
 type DestinationHeaders = Record<string, string>
-type WorklogCredential = { token: string; tokenId: string; serverTime: number; clock: ServerClock; now: () => number; acceptsLinks: boolean }
+type WorklogCredential = {
+  token: string; tokenId: string; serverTime: number; clock: ServerClock; now: () => number
+  /** The providers of links that the server accepts. */
+  linkProviders: ReadonlySet<ArtifactLinkProvider>
+}
+
+/** Which features of the server let which links through. */
+const LINK_FEATURES: Record<ArtifactLinkProvider, string> = { claude: 'artifact-links', git: 'artifact-git-links' }
+
+function acceptedLinkProviders(features: readonly string[] | undefined): Set<ArtifactLinkProvider> {
+  return new Set(ARTIFACT_LINK_PROVIDERS.filter(provider => features?.includes(LINK_FEATURES[provider]) === true))
+}
+
+/** The providers that a stored reference says the event was sent with. */
+function sentLinkProviders(links: EventRef['links']): Set<ArtifactLinkProvider> {
+  if (links === true) return new Set(['claude'])
+  return new Set(Array.isArray(links) ? ARTIFACT_LINK_PROVIDERS.filter(provider => links.includes(provider)) : [])
+}
+
+function linkRef(providers: ReadonlySet<ArtifactLinkProvider>): Pick<EventRef, 'links'> {
+  if (!providers.size) return {}
+  // Earlier versions read `true` back, so a batch with page links only stays the same for them.
+  return { links: providers.size === 1 && providers.has('claude') ? true : ARTIFACT_LINK_PROVIDERS.filter(provider => providers.has(provider)) }
+}
 type QueuedEvent = { ref: EventRef; record: Record<string, unknown>; headers: DestinationHeaders }
 
 class WorklogHttpError extends Error {
@@ -114,8 +142,8 @@ function pendingDestination(configDir: string, event: Record<string, unknown>): 
   return decision?.status === 'resolved' ? decision.destination : undefined
 }
 
-function readEvent(configDir: string, file: string, { clock, acceptsLinks }: WorklogCredential): QueuedEvent | undefined {
-  return parseEvent(configDir, file, clock, readSmallJsonFile(path.join(spoolIncomingDir(configDir), file)), acceptsLinks)
+function readEvent(configDir: string, file: string, { clock, linkProviders }: WorklogCredential): QueuedEvent | undefined {
+  return parseEvent(configDir, file, clock, readSmallJsonFile(path.join(spoolIncomingDir(configDir), file)), linkProviders)
 }
 
 function capturedEventTime(event: Record<string, unknown>, clock: ServerClock): number | undefined {
@@ -134,7 +162,7 @@ function isFutureEvent(occurredAt: unknown, now: number): boolean {
 
 function parseEvent(
   configDir: string, file: string, clock: ServerClock,
-  result: ReturnType<typeof readSmallJsonFile>, sendLinks: boolean, originalHeaders?: DestinationHeaders, wireTime?: string,
+  result: ReturnType<typeof readSmallJsonFile>, linkProviders: ReadonlySet<ArtifactLinkProvider>, originalHeaders?: DestinationHeaders, wireTime?: string,
 ): QueuedEvent | undefined {
   if (result.status !== 'ok' || !isPlainObject(result.value)) return undefined
   const hash = createHash('sha256').update(result.raw).digest('hex')
@@ -151,9 +179,9 @@ function parseEvent(
   // Only wire-format fields leave the computer, including when a spool record has local routing data.
   const record = Object.fromEntries(Object.entries(event).filter(([key]) => API_EVENT_FIELDS.has(key)))
   record.occurredAt = occurredAt
-  const links = sendLinks && event.kind === 'final' ? wireArtifactLinks(event.artifactLinks) : []
+  const links = event.kind === 'final' ? wireArtifactLinks(event.artifactLinks, linkProviders) : []
   if (links.length) record.artifactLinks = links
-  return { ref: { file, hash, occurredAt, ...(links.length ? { links: true as const } : {}) }, record, headers }
+  return { ref: { file, hash, occurredAt, ...linkRef(new Set(links.map(link => link.provider))) }, record, headers }
 }
 
 function readRetryEvents(configDir: string, refs: EventRef[], headers: DestinationHeaders, clock: ServerClock): { events: QueuedEvent[]; damaged: string[]; waitingForTime: boolean } {
@@ -175,7 +203,7 @@ function readRetryEvents(configDir: string, refs: EventRef[], headers: Destinati
       continue
     }
     if (typeof occurredAt !== 'string' || !withinWorklogSendAge(occurredAt, clock.serverTime)) continue
-    const event = parseEvent(configDir, ref.file, clock, result, ref.links === true, headers, occurredAt)
+    const event = parseEvent(configDir, ref.file, clock, result, sentLinkProviders(ref.links), headers, occurredAt)
     if (event) events.push(event)
     else damaged.push(ref.file)
   }
@@ -653,7 +681,7 @@ async function syncToEndpoint(configDir: string, apiUrl: string, retryFailed: bo
   }
   prune(serverTime)
   await refreshWorklogProjects(configDir, apiUrl, token, serverTime)
-  const credential = { token, tokenId, serverTime, clock, now, acceptsLinks: identity.features?.includes('artifact-links') === true }
+  const credential = { token, tokenId, serverTime, clock, now, linkProviders: acceptedLinkProviders(identity.features) }
   await withWorklogRetry(apiUrl, now, () => synchronizeQueue(configDir, apiUrl, retryFailed, credential, now), configDir)
 }
 
