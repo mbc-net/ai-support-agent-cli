@@ -6,6 +6,7 @@ import {
   ARTIFACT_TOOL_RULES, type ArtifactLink, findArtifactRule, MAX_EVENT_ARTIFACT_LINKS, mergeArtifactLinks, readArtifactLink,
 } from './artifact-links'
 import type { DestinationDecision } from './destination'
+import { hasDocumentExtension, MAX_WRITTEN_FILES, mayNameDocument } from './artifact-git-link'
 import { isMadeAfter } from './git-repository'
 import type { WorklogHookInput } from './hook-input'
 import { isValidSessionId } from './session-targets'
@@ -34,6 +35,21 @@ const MAX_STATE_BYTES = 1024 * 1024
 const STALE_LOCK_MS = 10_000
 const RETENTION_MS = 30 * 24 * 60 * 60_000
 const AGENT_FILE = /^agent-[A-Za-z0-9_-]{1,128}\.jsonl$/
+/** Tools of Claude Code that write a file named by `input.file_path`. */
+const WRITE_TOOLS = ['Write', 'Edit', 'MultiEdit']
+const MAX_OPEN_WRITES = 200
+/**
+ * Lines that only write tools or their results name are parsed under limits of
+ * their own, so that they cannot use up the time of the pages. A write result
+ * repeats the file, so it can be large: a larger line is not parsed, and its
+ * file gets no link.
+ */
+const MAX_WRITE_LINE_BYTES = 256 * 1024
+const WRITE_TIME_LIMIT_MS = 300
+const MAX_WRITE_PARSE_BYTES = 8 * 1024 * 1024
+const TOOL_USE_ID = /^[A-Za-z0-9_-]{1,128}$/
+/** Documents written beyond MAX_WRITTEN_FILES are counted up to this many distinct paths. */
+const MAX_COUNTED_BEYOND = 10_000
 const NEWLINE = 0x0a
 
 type Hook = Pick<WorklogHookInput, 'tool' | 'sessionId' | 'transcriptPath' | 'cwd' | 'promptId'>
@@ -72,6 +88,15 @@ type DecideFolder = (cwd: string, since: number) => Promise<DestinationDecision 
 
 export interface CollectedArtifactLinks {
   links: ArtifactLink[]
+  /**
+   * Documents (by their extension) that a write tool of the reply wrote
+   * successfully, in the order of their first write. At most MAX_WRITTEN_FILES.
+   */
+  writtenFiles: string[]
+  /** Other documents that were written successfully after the first MAX_WRITTEN_FILES. */
+  writtenBeyondLimit: number
+  /** Add links of another provider into the room that is left. Those beyond the limit are counted as dropped. */
+  addLinks(links: readonly ArtifactLink[]): void
   /** Store the new position. Call it after the event is stored: links may then repeat, but are not lost. */
   commit(): void
   /** Must always be called. */
@@ -245,15 +270,25 @@ export async function collectArtifactLinks(
     const reader = new TranscriptReader(state)
     reader.readAll(transcript)
     const links = mergeArtifactLinks(await selectLinks(reader.found, hook.cwd, decision, decide))
-    const dropped = Math.max(0, links.length - MAX_EVENT_ARTIFACT_LINKS)
-    return {
+    let dropped = Math.max(0, links.length - MAX_EVENT_ARTIFACT_LINKS)
+    const collected: CollectedArtifactLinks = {
       links: links.slice(0, MAX_EVENT_ARTIFACT_LINKS),
+      writtenFiles: [...reader.written],
+      writtenBeyondLimit: reader.writtenBeyond.size,
+      addLinks(extra) {
+        const known = new Set(collected.links.map(link => link.url))
+        const added = mergeArtifactLinks(extra).filter(link => !known.has(link.url))
+        const room = Math.max(0, MAX_EVENT_ARTIFACT_LINKS - collected.links.length)
+        collected.links = [...collected.links, ...added.slice(0, room)]
+        dropped += Math.max(0, added.length - room)
+      },
       commit() {
         writeWorklogJson(file, state)
         if (dropped) addDropped(configDir, dropped)
       },
       release,
     }
+    return collected
   } catch (error) {
     release()
     throw error
@@ -285,11 +320,21 @@ function agentFiles(transcript: string): { key: string; file: string; stat: fs.S
 
 class TranscriptReader {
   readonly found: FoundLink[] = []
+  /** Paths written by the reply. Kept apart from the pages: write tools are called often, and their results can be large. */
+  readonly written = new Set<string>()
+  /** Documents written after `written` was full. Only counted. */
+  readonly writtenBeyond = new Set<string>()
+  /** Write calls that have no result yet, by their ID. Not stored: the paths may name folders that are not recorded. */
+  private readonly writes = new Map<string, string>()
   /** Titles in the input of open calls. Not stored: the folder may be one that is not recorded. */
   private readonly titles = new Map<string, string>()
   private readonly deadline = performance.now() + TIME_LIMIT_MS
   private remaining = MAX_READ_BYTES
-  private readonly names = [...new Set(ARTIFACT_TOOL_RULES.map(rule => JSON.stringify(rule.name)))]
+  /** Time and bytes left for parsing lines that matter for written files only. */
+  private writeTime = WRITE_TIME_LIMIT_MS
+  private writeBytes = MAX_WRITE_PARSE_BYTES
+  private readonly pageNames = [...new Set(ARTIFACT_TOOL_RULES.map(rule => rule.name))].map(name => JSON.stringify(name))
+  private readonly writeNames = WRITE_TOOLS.map(name => JSON.stringify(name))
 
   constructor(private readonly state: ArtifactState) {}
 
@@ -352,14 +397,66 @@ class TranscriptReader {
       if (performance.now() > this.deadline) return start
       const end = bytes.indexOf(NEWLINE, start)
       const line = bytes.subarray(start, end)
-      if (this.mayMatter(line)) this.readLine(line)
+      if (this.mattersForPages(line)) this.readLine(line)
+      else {
+        // Searched once for each line: each open write is one more search.
+        const namesOpen = this.namesOpenWrite(line)
+        if (namesOpen || this.writeNames.some(name => line.includes(name))) this.readWriteLine(line, namesOpen)
+      }
       start = end + 1
     }
     return last + 1
   }
 
   private mayMatter(bytes: Buffer): boolean {
-    return this.names.some(name => bytes.includes(name)) || Object.keys(this.state.open).some(id => bytes.includes(id))
+    return this.mattersForPages(bytes) || this.mattersForWrites(bytes)
+  }
+
+  private mattersForPages(bytes: Buffer): boolean {
+    return this.pageNames.some(name => bytes.includes(name)) || Object.keys(this.state.open).some(id => bytes.includes(id))
+  }
+
+  private mattersForWrites(bytes: Buffer): boolean {
+    return this.writeNames.some(name => bytes.includes(name)) || this.namesOpenWrite(bytes)
+  }
+
+  private namesOpenWrite(bytes: Buffer): boolean {
+    return [...this.writes.keys()].some(id => bytes.includes(id))
+  }
+
+  /**
+   * Parse a line that matters for written files only, within the limits of those
+   * lines. A line that names no open write and no document is not parsed and
+   * uses none of the limits: calls that write other files can be large too.
+   */
+  private readWriteLine(line: Buffer, namesOpen: boolean): void {
+    if (this.writesEnded()) return
+    if (line.length > MAX_WRITE_LINE_BYTES) {
+      // The result of a write that it names is never read: the write would stay open and be searched for in each later line.
+      if (namesOpen) for (const id of this.writes.keys()) if (line.includes(id)) this.writes.delete(id)
+      return
+    }
+    if (!namesOpen && !mayNameDocument(line)) return
+    // A line that does not fit uses up the bytes, so that no later write line is parsed either.
+    if (line.length > this.writeBytes) {
+      this.endWrites()
+      return
+    }
+    const started = performance.now()
+    this.readLine(line)
+    this.writeTime -= performance.now() - started
+    this.writeBytes -= line.length
+    if (this.writesEnded()) this.endWrites()
+  }
+
+  private writesEnded(): boolean {
+    return this.writeTime <= 0 || this.writeBytes <= 0
+  }
+
+  /** No write line is parsed any more: the open writes can never be closed, and are no longer searched for. */
+  private endWrites(): void {
+    this.writeBytes = 0
+    this.writes.clear()
   }
 
   private readLine(line: Buffer): void {
@@ -380,12 +477,39 @@ class TranscriptReader {
     } else if (row.promptId === this.state.promptId) {
       // `toolUseResult` does not say which result it belongs to.
       for (const block of results) this.closeCall(block, row.cwd, at, results.length === 1 ? row.toolUseResult : undefined)
+      for (const block of results) this.closeWrite(block)
     }
   }
 
+  /**
+   * Remember a call of a write tool to a document. True when the call is one of
+   * a write tool, also when it cannot be used. Writes of other files are not
+   * remembered, so that their results, which can be large, are never parsed.
+   */
+  private openWrite(block: Record<string, unknown>): boolean {
+    if (!WRITE_TOOLS.includes(block.name as string)) return false
+    const file = isPlainObject(block.input) ? block.input.file_path : undefined
+    if (typeof block.id !== 'string' || !TOOL_USE_ID.test(block.id) || typeof file !== 'string' || !path.isAbsolute(file) || file.includes('\0') ||
+        !hasDocumentExtension(file) || this.writesEnded()) return true
+    this.writes.set(block.id, file)
+    if (this.writes.size > MAX_OPEN_WRITES) this.writes.delete(this.writes.keys().next().value as string)
+    return true
+  }
+
+  private closeWrite(block: Record<string, unknown>): void {
+    const id = block.tool_use_id
+    const file = typeof id === 'string' ? this.writes.get(id) : undefined
+    if (file === undefined) return
+    this.writes.delete(id as string)
+    if (block.is_error === true || this.written.has(file)) return
+    if (this.written.size < MAX_WRITTEN_FILES) this.written.add(file)
+    else if (this.writtenBeyond.size < MAX_COUNTED_BEYOND) this.writtenBeyond.add(file)
+  }
+
   private openCall(block: Record<string, unknown>, cwd: string): void {
+    if (this.openWrite(block)) return
     const found = findArtifactRule(block.name, block.input)
-    if (!found || typeof block.id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(block.id)) return
+    if (!found || typeof block.id !== 'string' || !TOOL_USE_ID.test(block.id)) return
     const { open } = this.state
     open[block.id] = { rule: found.rule.id, folder: folderHash(cwd) }
     if (found.title !== undefined) this.titles.set(block.id, found.title)

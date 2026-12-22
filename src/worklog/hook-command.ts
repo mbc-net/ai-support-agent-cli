@@ -3,6 +3,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 
 import { getConfigDir } from '../config-manager'
+import { addSkippedGitLinks, collectGitLinks, type GitLinks } from './artifact-git-link'
 import { artifactsEnabled, beginArtifactReply, collectArtifactLinks, type CollectedArtifactLinks, forgetArtifactState } from './artifact-transcript'
 import { limitCwdLabel, worklogCwdLabel } from './cwd-label'
 import { decideDestination, type DestinationDecision, loadDestinationSources, type ResolveDestinationInput, resolveEarlierFolder } from './destination'
@@ -21,6 +22,8 @@ import {
 } from './worklog-files'
 
 const CODEX_START_WINDOW_MS = 30_000
+/** Links to files that Git tracks are made only until this long after the hook started (§5.3). */
+const GIT_LINK_DEADLINE_MS = 2000
 const excludedVariables = [
   'AI_SUPPORT_WORKLOG_DISABLED', 'AI_SUPPORT_CONVERSATION_ID', 'AI_SUPPORT_TENANT_CODE',
   'AI_SUPPORT_TASK_ID', 'AI_SUPPORT_E2E_EXECUTION_ID',
@@ -184,6 +187,7 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
   const wallTime = Date.now()
   let undecided: WorklogHookInput | undefined
   let artifacts: CollectedArtifactLinks | undefined
+  let gitLinks: GitLinks | undefined
   try {
     const config = readSmallJsonFile(userConfigPath(configDir))
     const excluded = excludedVariables.some(name => process.env[name] !== undefined)
@@ -236,6 +240,15 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
         }))
       }
     })
+    // After the Git calls of the event and the transcript, and only until the deadline.
+    await withoutFailing(configDir, async () => {
+      if (!artifacts?.writtenFiles.length) return
+      gitLinks = await collectGitLinks(artifacts.writtenFiles, {
+        configDir, sessionId: hook.sessionId, resumedElsewhere, decision: target, deadline: wallTime + GIT_LINK_DEADLINE_MS,
+        writtenBeyondLimit: artifacts.writtenBeyondLimit,
+      })
+      artifacts.addLinks(gitLinks.links)
+    })
     const captureClock = readCaptureClock()
     const trustedCaptureTime = projectCaptureTime(readServerClock(configDir), captureClock)
     const occurredAt = new Date(trustedCaptureTime ?? wallTime).toISOString()
@@ -273,7 +286,10 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
     }
     const text = new TextDecoder().decode(Buffer.from(event.text).subarray(0, 32 * 1024), { stream: true })
     writeWorklogJson(path.join(spoolIncomingDir(configDir), `${eventId}.json`), { ...event, text, cwdLabel: limitCwdLabel(event.cwdLabel) })
-    await withoutFailing(configDir, () => artifacts?.commit())
+    await withoutFailing(configDir, () => {
+      artifacts?.commit()
+      if (gitLinks) addSkippedGitLinks(configDir, gitLinks)
+    })
     return outcome
   } catch {
     try {

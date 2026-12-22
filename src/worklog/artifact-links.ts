@@ -10,13 +10,13 @@ import { isPlainObject } from './worklog-files'
  * in real transcripts are listed. Addresses are taken from results and never
  * from an input or a text, which may name pages that were only read.
  */
-export interface ArtifactLink {
-  provider: 'claude'
-  kind: 'artifact' | 'doc'
-  action: 'upsert' | 'remove'
-  title?: string
-  url: string
-}
+export type ArtifactLink =
+  | { provider: 'claude'; kind: 'artifact' | 'doc'; action: 'upsert' | 'remove'; title?: string; url: string }
+  /** A file that Git tracks, on the default branch of `origin` (§5.9). Its title is the path in the repository. */
+  | { provider: 'git'; kind: 'file'; action: 'upsert'; title?: string; url: string }
+
+export type ArtifactLinkProvider = ArtifactLink['provider']
+export const ARTIFACT_LINK_PROVIDERS: readonly ArtifactLinkProvider[] = ['claude', 'git']
 
 export interface ArtifactToolRule {
   id: string
@@ -39,6 +39,7 @@ export interface ArtifactToolRule {
 }
 
 export const MAX_EVENT_ARTIFACT_LINKS = 10
+export const MAX_GIT_LINK_URL_LENGTH = 2048
 export const ARTIFACT_TOOL_RULES = toolTable.tools as unknown as readonly ArtifactToolRule[]
 const URL_PATTERN = new RegExp(toolTable.urlPattern)
 
@@ -108,21 +109,86 @@ export function mergeArtifactLinks(links: readonly ArtifactLink[]): ArtifactLink
     // A deletion names neither the title nor the kind of the page.
     const known = previous && link.action === 'remove' ? { kind: previous.kind } : {}
     const title = link.title ?? previous?.title
-    merged.set(link.url, { ...link, ...known, ...(title === undefined ? {} : { title }) })
+    merged.set(link.url, { ...link, ...known, ...(title === undefined ? {} : { title }) } as ArtifactLink)
   }
   return [...merged.values()]
 }
 
-/** The links of a stored event in the form that is sent. Anything else is dropped. */
-export function wireArtifactLinks(value: unknown): ArtifactLink[] {
+const GIT_NAME_SEGMENT = /^[A-Za-z0-9_.-]+$/
+const GIT_REST_SEGMENT = /^[A-Za-z0-9._~!$&'()*+,;=:@%-]+$/
+/**
+ * Control characters (Cc), format characters (Cf) and the other characters
+ * that are ignored by default when shown. Cf holds the bidirectional controls
+ * and invisible ones such as U+200B, U+2060, U+FEFF and U+00AD. The others are
+ * invisible as well, such as U+034F, the variation selectors U+FE00-U+FE0F and
+ * U+180B-U+180D, and the Hangul fillers U+115F, U+1160, U+3164 and U+FFA0. Any
+ * of them could split a secret to slip past the redaction (§19).
+ */
+const CONTROL_OR_FORMAT = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/u
+
+/** Whether a value of a Git link has a control, format or invisible character. */
+export function hasControlOrFormatCharacter(value: string): boolean {
+  return CONTROL_OR_FORMAT.test(value)
+}
+
+/** A namespace or repository name of a Git link. */
+export function isGitNameSegment(segment: string): boolean {
+  return GIT_NAME_SEGMENT.test(segment) && !['.', '..', '-'].includes(segment)
+}
+
+function isRestSegment(segment: string): boolean {
+  if (!GIT_REST_SEGMENT.test(segment) || segment === '.' || segment === '..') return false
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(segment)
+  } catch {
+    return false
+  }
+  // Cc and Cf: those the titles lose (Cc and the bidirectional controls), and the invisible ones (§19).
+  // A `%` left after decoding (`%252D` is `%2D`) could hide a secret from the redaction, so the server rejects it too.
+  return decoded !== '.' && decoded !== '..' && !/[/\\%]/.test(decoded) && !hasControlOrFormatCharacter(decoded)
+}
+
+/** The most parts of a Git link (names, repository and the rest), as the server counts them (GIT_MAX_SEGMENTS). */
+const MAX_GIT_LINK_SEGMENTS = 64
+
+/**
+ * Whether an address is one that a Git link may have (§19): a file on a branch
+ * of a repository on gitlab.com or github.com, with nothing else in it.
+ */
+export function isGitLinkUrl(url: string): boolean {
+  if (url.length > MAX_GIT_LINK_URL_LENGTH) return false
+  const match = /^https:\/\/(gitlab\.com|github\.com)(\/[^?#]*)$/.exec(url)
+  if (!match) return false
+  const [, host, pathPart] = match
+  const segments = pathPart.slice(1).split('/')
+  // GitHub has two names before `blob`. GitLab ends the namespace with `-`, which no name may be.
+  const names = host === 'github.com' ? segments.slice(0, 2) : segments.slice(0, Math.max(0, segments.indexOf('-')))
+  const separator = host === 'github.com' ? ['blob'] : ['-', 'blob']
+  const rest = segments.slice(names.length + separator.length)
+  return names.length >= 2 && separator.every((part, index) => segments[names.length + index] === part) &&
+    names.length + rest.length <= MAX_GIT_LINK_SEGMENTS &&
+    names.every(isGitNameSegment) && rest.length >= 2 && rest.every(isRestSegment)
+}
+
+function isSendableLink(entry: Record<string, unknown>): boolean {
+  const { provider, kind, action, title, url } = entry
+  if (typeof url !== 'string' || (title !== undefined && typeof title !== 'string')) return false
+  if (provider === 'claude') return (kind === 'artifact' || kind === 'doc') && (action === 'upsert' || action === 'remove') && URL_PATTERN.test(url)
+  return provider === 'git' && kind === 'file' && action === 'upsert' && isGitLinkUrl(url)
+}
+
+/**
+ * The links of a stored event in the form that is sent, of the providers that
+ * the server accepts. Anything else is dropped.
+ */
+export function wireArtifactLinks(value: unknown, providers: ReadonlySet<ArtifactLinkProvider> = new Set(['claude'])): ArtifactLink[] {
   if (!Array.isArray(value)) return []
   const links: ArtifactLink[] = []
   for (const entry of value as unknown[]) {
-    if (!isPlainObject(entry)) continue
+    if (!isPlainObject(entry) || !isSendableLink(entry) || !providers.has(entry.provider as ArtifactLinkProvider)) continue
     const { provider, kind, action, title, url } = entry
-    if (provider !== 'claude' || (kind !== 'artifact' && kind !== 'doc') || (action !== 'upsert' && action !== 'remove') ||
-        typeof url !== 'string' || !URL_PATTERN.test(url) || (title !== undefined && typeof title !== 'string')) continue
-    links.push({ provider, kind, action, ...(title === undefined ? {} : { title }), url })
+    links.push({ provider, kind, action, ...(title === undefined ? {} : { title }), url } as ArtifactLink)
   }
   return links.slice(0, MAX_EVENT_ARTIFACT_LINKS)
 }
