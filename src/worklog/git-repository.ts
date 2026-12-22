@@ -16,21 +16,54 @@ export interface WorklogRepository {
   gitRemoteUnknown: boolean
 }
 
-async function runGit(cwd: string, args: string[]): Promise<{ output?: string; exitCode?: unknown }> {
+export interface GitResult {
+  /** The output as Git wrote it. Not trimmed: `-z` output ends with a NUL that belongs to the last entry. */
+  stdout?: string
+  /** A number when Git ran to its end. Anything else when it did not start or was stopped (also on a timeout). */
+  exitCode?: unknown
+}
+
+/**
+ * Variables that make Git use another repository, index or object store than
+ * the one of the folder (§5.9). A hook may inherit them from a Git command that
+ * runs the AI tool, so they are not passed on.
+ */
+const REPOSITORY_VARIABLES = [
+  'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE',
+]
+
+function gitEnvironment(): NodeJS.ProcessEnv {
+  const env = { ...process.env }
+  for (const name of REPOSITORY_VARIABLES) delete env[name]
+  return env
+}
+
+/** The longest that one call of Git may take. */
+export const GIT_TIMEOUT_MS = 400
+
+/**
+ * Run Git for the work log: at most `timeout` ms (400 by default) and 16 KiB of
+ * output, for the repository of `cwd`.
+ */
+export async function runGit(cwd: string, args: string[], timeout: number = GIT_TIMEOUT_MS): Promise<GitResult> {
   try {
     const { stdout } = await execFileAsync(
       'git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', ...args],
-      { cwd, env: process.env, encoding: 'utf8', timeout: 400, maxBuffer: 16 * 1024 },
+      { cwd, env: gitEnvironment(), encoding: 'utf8', timeout, maxBuffer: 16 * 1024 },
     )
-    return { output: stdout.trim() || undefined, exitCode: 0 }
+    return { stdout, exitCode: 0 }
   } catch (error) {
     // Not a number when Git did not start or was stopped.
     return { exitCode: (error as { code?: unknown }).code }
   }
 }
 
+function trimmed(result: GitResult): string | undefined {
+  return result.stdout?.trim() || undefined
+}
+
 export async function readWorklogGit(cwd: string, ...args: string[]): Promise<string | undefined> {
-  return (await runGit(cwd, args)).output
+  return trimmed(await runGit(cwd, args))
 }
 
 /**
@@ -57,15 +90,16 @@ function isOutsideGit(cwd: string): boolean {
   }
 }
 
-export async function readWorklogRepository(cwd: string): Promise<WorklogRepository> {
+export async function readWorklogRepository(cwd: string, timeout: number = GIT_TIMEOUT_MS): Promise<WorklogRepository> {
   const [root, remote] = await Promise.all([
-    runGit(cwd, ['rev-parse', '--show-toplevel']),
-    runGit(cwd, ['config', '--get', 'remote.origin.url']),
+    runGit(cwd, ['rev-parse', '--show-toplevel'], timeout),
+    runGit(cwd, ['config', '--get', 'remote.origin.url'], timeout),
   ])
   // Exit code 1 means that the value is not set. Git also returns it for a
   // repository that it refuses to use, but then it does not report the root.
-  const known = remote.exitCode === 0 || (remote.exitCode === 1 && root.output !== undefined) || isOutsideGit(cwd)
-  return { repoRoot: root.output, gitRemote: normalizeGitRemote(remote.output), gitRemoteUnknown: !known }
+  const repoRoot = trimmed(root)
+  const known = remote.exitCode === 0 || (remote.exitCode === 1 && repoRoot !== undefined) || isOutsideGit(cwd)
+  return { repoRoot, gitRemote: normalizeGitRemote(trimmed(remote)), gitRemoteUnknown: !known }
 }
 
 /** A repository together with proof of which directories were read. */

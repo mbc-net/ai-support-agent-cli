@@ -3,7 +3,7 @@ import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 
-import { readWorklogRepository } from '../../src/worklog/git-repository'
+import { readWorklogGit, readWorklogRepository } from '../../src/worklog/git-repository'
 
 const remote = 'https://git.example.com/example/app.git'
 
@@ -60,5 +60,24 @@ describe('readWorklogRepository', () => {
     process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = '1'
     expect(await readWorklogRepository(repo)).toMatchObject({ gitRemote: undefined, gitRemoteUnknown: true })
     expect(await readWorklogRepository(path.join(dir, 'gone'))).toMatchObject({ gitRemoteUnknown: true })
+  })
+
+  it('does not pass on the variables that point Git at another repository', async () => {
+    const redirecting = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE']
+    for (const name of redirecting) process.env[name] = path.join(dir, 'elsewhere')
+    process.env.GIT_CEILING_DIRECTORIES = dir
+    const names = [...redirecting, 'GIT_CEILING_DIRECTORIES', 'GIT_CONFIG_NOSYSTEM']
+    useGit(`printf '%s;' ${names.map(name => `"${name}=\${${name}-unset}"`).join(' ')}`)
+    expect(await readWorklogGit(plain, 'status')).toBe(
+      `${redirecting.map(name => `${name}=unset;`).join('')}GIT_CEILING_DIRECTORIES=${dir};GIT_CONFIG_NOSYSTEM=1;`,
+    )
+    expect(process.env.GIT_DIR).toBe(path.join(dir, 'elsewhere'))
+  })
+
+  it('finds the repository of the folder even when GIT_DIR names another one', async () => {
+    execFileSync('git', ['init', '-q', path.join(dir, 'other')])
+    process.env.GIT_DIR = path.join(dir, 'other', '.git')
+    expect(await readWorklogRepository(plain)).toEqual({ repoRoot: undefined, gitRemote: undefined, gitRemoteUnknown: false })
+    expect(await readWorklogRepository(path.join(repo, 'sub'))).toMatchObject({ repoRoot: repo })
   })
 })

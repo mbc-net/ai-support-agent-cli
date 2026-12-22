@@ -194,6 +194,18 @@ describe('redactEventFields', () => {
       expect(redactLinkTitle(`${words(4096)}\u0000\u0007`)).toBe('word '.repeat(40).trim())
     })
 
+    it.each(['\u200b', '\u2060', '\ufeff', '\u00ad', '\u034f', '\ufe0f', '\u180b', '\u3164'])(
+      'removes the invisible character %j before the redaction, so that it cannot split a secret',
+      (character) => {
+        const title = redactLinkTitle(`Plan sk-ant-${'A'.repeat(12)}${character}${'B'.repeat(12)}`)
+        expect(title).toBe('Plan [REDACTED:api_key]')
+      },
+    )
+
+    it('removes invisible characters from a title without a secret', () => {
+      expect(redactLinkTitle('Pl\u200ban\ufe0f')).toBe('Plan')
+    })
+
     it('shows nothing of a token that is longer than the limit', () => {
       const jwt = (length: number) => `eyJ${'a'.repeat(20)}.eyJ${'b'.repeat(length)}.${'c'.repeat(40)}`
       expect(redactLinkTitle(jwt(5000))).toBe('')

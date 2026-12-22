@@ -151,13 +151,21 @@ export function redactLines(lines: readonly string[], table: CompiledRedactionTa
 }
 
 /**
+ * Remove the characters that `deviceLabel` and link titles lose: control and
+ * bidirectional control characters (the `removePattern` of the rule table).
+ */
+export function removeControlCharacters(value: string, table: CompiledRedactionTable = REDACTION_TABLE): string {
+  table.deviceLabelRemove.lastIndex = 0
+  return value.replace(table.deviceLabelRemove, '')
+}
+
+/**
  * `deviceLabel`: remove control and bidirectional control characters, then
  * redact, then truncate to 64 code points (the server does the same, so a
  * control character cannot split a secret to slip past the rules).
  */
 export function sanitizeDeviceLabel(label: string, table: CompiledRedactionTable = REDACTION_TABLE): string {
-  table.deviceLabelRemove.lastIndex = 0
-  const cleaned = label.replace(table.deviceLabelRemove, '')
+  const cleaned = removeControlCharacters(label, table)
   return Array.from(redactText(cleaned, table)).slice(0, table.deviceLabelMaxCodePoints).join('')
 }
 
@@ -175,13 +183,20 @@ function hasMoreCodePoints(value: string, limit: number): boolean {
 }
 
 /**
- * Title of a link to a page: like `deviceLabel`, with its own length. Empty when
- * the input is too long: cutting it before the redaction could leave a part of a
- * secret that no rule recognizes any more.
+ * Format characters (Cf) and the other characters that are ignored by default
+ * when shown, such as U+200B, U+FEFF, U+034F or the variation selectors. They
+ * are invisible, and one could split a secret to slip past the rules.
+ */
+const INVISIBLE_CHARACTERS = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu
+
+/**
+ * Title of a link to a page: like `deviceLabel`, also without the invisible
+ * characters (Cf and Default_Ignorable_Code_Point), with its own length. Empty
+ * when the input is too long: cutting it before the redaction could leave a
+ * part of a secret that no rule recognizes any more.
  */
 export function redactLinkTitle(title: string, table: CompiledRedactionTable = REDACTION_TABLE): string {
-  table.deviceLabelRemove.lastIndex = 0
-  const cleaned = title.replace(table.deviceLabelRemove, '')
+  const cleaned = removeControlCharacters(title, table).replace(INVISIBLE_CHARACTERS, '')
   if (hasMoreCodePoints(cleaned, MAX_LINK_TITLE_INPUT_CODE_POINTS)) return ''
   return Array.from(redactText(cleaned, table)).slice(0, MAX_LINK_TITLE_CODE_POINTS).join('').trim()
 }
