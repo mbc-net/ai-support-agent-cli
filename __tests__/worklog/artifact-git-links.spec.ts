@@ -623,6 +623,11 @@ describe('links to files that Git tracks', () => {
       fs.renameSync(path.join(work, gitName), path.join(work, nfd))
       const nfdOnly = fs.realpathSync.native(path.join(work, nfd)).endsWith(nfd) && gitName !== nfd && fs.existsSync(path.join(work, gitName))
       const links = await linksFor(nfd)
+      if (gitName === nfd) {
+        // Git keeps the name as written (Linux, or core.precomposeunicode off): the path is the name of Git.
+        expect(links).toEqual([{ ...gitlabLink(gitName), url: `https://gitlab.com/example/repo/-/blob/main/docs/${encodeURIComponent(gitName.slice(5))}` }])
+        return
+      }
       if (!nfdOnly) {
         // A file system that tells the forms apart: the name of Git is another file now.
         expect(links).toBeUndefined()
