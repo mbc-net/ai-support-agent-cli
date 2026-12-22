@@ -5,6 +5,7 @@ import * as path from 'path'
 
 import { escapeXml } from '../cli/service/escape-xml'
 import { getConfigDir } from '../config-manager'
+import { countSkippedGitLinks } from './artifact-git-link'
 import { clearArtifactStates, countDroppedArtifactLinks } from './artifact-transcript'
 import { atomicWriteFile } from '../utils'
 import { bindWorklogOwner, fetchWorklogIdentity, readWorklogOwner, requireWorklogOwner, WorklogIdentityError } from './account'
@@ -297,6 +298,7 @@ export function runWorklogStatus(): void {
   const config = readSmallJsonFile(userConfigPath(configDir))
   const user = loadUserConfig(configDir)
   const hookSource = config.status === 'ok' && isPlainObject(config.value) ? config.value.hookSource : undefined
+  const gitLinksSkipped = countSkippedGitLinks(configDir)
   process.stdout.write(`${JSON.stringify({
     configured: config.status === 'ok',
     hookEnabled: isPlainObject(hookSource) && ['claude_code', 'codex'].some(tool => typeof hookSource[tool] === 'string'),
@@ -320,6 +322,9 @@ export function runWorklogStatus(): void {
     unrecorded: countUnrecorded(configDir),
     // Links to pages beyond the limit of one reply.
     artifactLinksDropped: countDroppedArtifactLinks(configDir),
+    // Documents without a link: Git tracks them but `origin/HEAD` is not set or `origin` is on another host, or a limit left them out.
+    gitLinksSkipped,
+    ...(gitLinksSkipped.noDefaultBranch ? { gitLinksHint: 'run git remote set-head origin --auto in the repository to set its default branch' } : {}),
     rejected: countJsonFiles(spoolRejectedDir(configDir)),
     retentionDrops: readWorklogRetention(configDir),
     transcripts: readTranscriptSyncStatus(configDir),
