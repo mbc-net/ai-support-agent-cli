@@ -22,7 +22,7 @@ const UNSAFE_SEGMENT = /[\p{C}/\\:]|^\.|^(?:node_modules|credentials?|secrets?)(
 const API_PATH = '/api/my/work-logs/artifacts'
 const MAX_REPLAY_AGE = 24 * 60 * 60 * 1000
 const NON_RETRYABLE = new Set([400, 409, 410, 413])
-const STATUSES = new Set(['reserved', 'accepted', 'ready', 'rejected'])
+const STATUSES = new Set(['reserved', 'accepted', 'ready', 'unchanged', 'rejected'])
 const CONFIRMATIONS = new Set(['pending', 'confirmed', 'discarded', 'expired', 'superseded'])
 const REJECTION_REASONS = new Set([
   'artifact_hidden', 'content_mismatch', 'conversation_deleted', 'destination_mismatch',
@@ -310,7 +310,7 @@ export async function runWorklogArtifactAdd(options: WorklogArtifactAddOptions, 
           .catch((error: Error) => { throw new Error(`${error.message}. Version: ${versionId}`) })
         if (status === 'reserved')
           throw new Error(`The previous artifact version is still reserved. Wait for the server to resolve it before retrying. Version: ${versionId}`)
-        if (status === 'accepted' || status === 'ready') {
+        if (status === 'accepted' || status === 'ready' || status === 'unchanged') {
           previous = { ...previous, state: 'accepted', createdAt: now, retryAt: undefined }
           save(receiptKey, previous)
           if (!unchanged)

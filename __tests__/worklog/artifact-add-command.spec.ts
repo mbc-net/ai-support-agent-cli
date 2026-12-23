@@ -191,7 +191,7 @@ describe('worklog artifact add', () => {
     expect(recoveredRequest.body).toEqual(oldRequest.body)
   })
 
-  it.each([{ status: 'accepted' }, { status: 'ready', confirmation: 'pending' }])(
+  it.each([{ status: 'accepted' }, { status: 'ready', confirmation: 'pending' }, { status: 'unchanged' }])(
     'deduplicates an old unresolved receipt when status is $status', async state => {
       fs.writeFileSync(path.join(cwd, 'report.md'), 'unchanged')
       fetchMock.mockRejectedValue(new Error('lost response'))
