@@ -221,7 +221,7 @@ describe('worklog artifact add', () => {
 
   it.each([
     { response: { status: 'rejected', reason: 'unauthorized' }, http: 200, message: /refused/ },
-    { response: {}, http: 404, message: /HTTP 404/ },
+    { response: {}, http: 403, message: /HTTP 403/ },
   ])('does not allocate a new version if aged recovery cannot prove stale status', async ({ response, http, message }) => {
     fs.writeFileSync(path.join(cwd, 'report.md'), 'unchanged')
     fetchMock.mockRejectedValue(new Error('lost response'))
@@ -232,6 +232,32 @@ describe('worklog artifact add', () => {
     fetchMock.mockResolvedValueOnce(Response.json(response, { status: http }))
     await expect(run()).rejects.toThrow(message)
     expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(newId).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('replays an old missing version only with the original request (%s)', async unchanged => {
+    const file = path.join(cwd, 'report.md')
+    fs.writeFileSync(file, 'original')
+    fetchMock.mockImplementation(async () => Response.json({ reason: 'queue_unavailable' }, { status: 503 }))
+    await expect(run()).rejects.toThrow(versionId)
+    const originalRequest = fetchMock.mock.calls[0][1]
+    fetchMock.mockClear()
+    newId.mockClear()
+    jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 25 * 60 * 60 * 1000)
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockResolvedValueOnce(Response.json({ versionId }, { status: 202 }))
+    if (unchanged) {
+      await run()
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(fetchMock.mock.calls[1][1]).toEqual(originalRequest)
+      await run()
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    } else {
+      fs.writeFileSync(file, 'edited')
+      await expect(run()).rejects.toThrow(/changed/)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    }
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'GET' })
     expect(newId).not.toHaveBeenCalled()
   })
 

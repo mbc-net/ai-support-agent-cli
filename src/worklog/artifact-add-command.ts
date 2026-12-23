@@ -241,6 +241,7 @@ async function readArtifactStatus(origin: string, token: string, destination: Wo
     headers: { authorization: `Bearer ${token}`, ...worklogDestinationHeaders(destination) },
     redirect: 'error', signal: AbortSignal.timeout(15_000),
   }).catch(() => { throw new Error('Worklog artifact status request failed') })
+  if (response.status === 404) return { status: 'missing', detail: undefined }
   if (response.status !== 200) throw new Error(`Worklog artifact status returned HTTP ${response.status}`)
   const result: unknown = await response.json().catch(() => undefined)
   if (!isPlainObject(result) || typeof result.status !== 'string' || !STATUSES.has(result.status) ||
@@ -262,6 +263,7 @@ export async function runWorklogArtifactStatus(
   const destination = parseDestination(options)
   const { origin, token } = await loadArtifactAccount(configDir)
   const { status, detail } = await readArtifactStatus(origin, token, destination, options.versionId)
+  if (status === 'missing') throw new Error('Worklog artifact status returned HTTP 404')
   out(`Artifact status: ${status}${detail ? ` (${detail})` : ''}`)
 }
 
@@ -318,13 +320,15 @@ export async function runWorklogArtifactAdd(options: WorklogArtifactAddOptions, 
         } else if (detail === 'stale' || detail === 'storage_unavailable') {
           previous = { ...previous, state: 'retry-new', createdAt: now, retryAt: undefined }
           save(receiptKey, previous)
-        } else {
+        } else if (status !== 'missing') {
           save(receiptKey, { ...previous, state: 'refused', createdAt: now, retryAt: undefined })
           throw new Error(`The previous version was refused${detail ? ` (${detail})` : ''}. Version: ${versionId}`)
         }
-      } else if (!unchanged) {
-        throw new Error(`The selected artifact changed while its previous submission was unresolved. Version: ${previous.versionId}`)
+        // An owner-scoped 404 leaves the original receipt in flight. A prior
+        // admission attempt may have failed before it reserved this version.
       }
+      if (previous.state === 'submitting' && !unchanged)
+        throw new Error(`The selected artifact changed while its previous submission was unresolved. Version: ${previous.versionId}`)
     }
     if (previous?.state === 'refused' && unchanged)
       throw new Error(`The previous version was refused. Version: ${previous.versionId}`)
