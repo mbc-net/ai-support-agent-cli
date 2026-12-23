@@ -196,7 +196,7 @@ describe('worklog hook notices', () => {
       enableLink()
       await start()
       expect(await prompt()).toBeUndefined()
-      expect(await stop()).toBe(`AI作業履歴: https://app.example.test/operator/work-logs/open#tool=claude_code&session=${sessionId}&visibility=internal&tenant=customer&project=APP_01`)
+      expect(await stop()).toBe(`[AI作業履歴を開く](https://app.example.test/operator/work-logs/open#tool=claude_code&session=${sessionId}&visibility=internal&tenant=customer&project=APP_01)`)
       expect(spooled()).toHaveLength(2)
     })
 
@@ -205,10 +205,10 @@ describe('worklog hook notices', () => {
       enableLink()
       await start()
       await prompt()
-      expect(await stop()).toBe(`AI作業履歴: https://app.example.test/customer/work-logs/open#tool=claude_code&session=${sessionId}&visibility=tenant&tenant=customer`)
+      expect(await stop()).toBe(`[AI作業履歴を開く](https://app.example.test/customer/work-logs/open#tool=claude_code&session=${sessionId}&visibility=tenant&tenant=customer)`)
       setSessionTarget('codex-session', { visibility: 'internal' }, { configDir })
       expect(await stop({ session_id: 'codex-session', turn_id: 'turn-1' }))
-        .toBe('AI作業履歴: https://app.example.test/operator/work-logs/open#tool=codex&session=codex-session&visibility=internal')
+        .toBe('[AI作業履歴を開く](https://app.example.test/operator/work-logs/open#tool=codex&session=codex-session&visibility=internal)')
     })
 
     it('shows the reason of a held record', async () => {

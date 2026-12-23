@@ -190,6 +190,19 @@ export function recordTranscriptEvent(
   writeEvidence(sessionDirectory(root, tool, sessionId), `${event.eventId}.event.json`, record)
 }
 
+/** Read only the exact local event for an explicitly selected worklog artifact. */
+export function hasTranscriptEventForSession(configDir: string, sessionId: string, eventId: string): boolean {
+  if (!isValidSessionId(sessionId) || !UUID_V7.test(eventId)) return false
+  const root = journalRoot(configDir)
+  if (!root) return false
+  return (['claude_code', 'codex'] as const).some(tool => {
+    const directory = sessionDirectory(root, tool, sessionId)
+    if (!secureDirectory(directory)) return false
+    const event = readSmallJsonFile(path.join(directory, `${eventId}.event.json`))
+    return event.status === 'ok' && !!parseJournalEvent(event.value, eventId)
+  })
+}
+
 export function acknowledgeTranscriptEvent(
   tool: Tool, sessionId: string, eventId: string, receipt: {
     origin: string; batchId: string; status: 'ingested' | 'rejected'; skippedCount: number; occurredAt?: number

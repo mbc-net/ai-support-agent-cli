@@ -297,7 +297,7 @@
   "worklog.notice.unmatchedNotRecorded": "AI work log: not recorded because this folder is outside the registered folders",
   "worklog.notice.sessionNotRecorded": "AI work log: this conversation is not recorded",
   "worklog.notice.sessionCommand": "To change this conversation: ai-support-agent worklog target --session {{sessionId}} --tenant <tenant> --project <project> (or --no-record)",
-  "worklog.notice.link": "AI work log: {{url}}",
+  "worklog.notice.link": "[Open AI work log]({{url}})",
   "worklog.notice.pending.resumedElsewhere": "AI work log: on hold (conversation resumed from another device). To set the destination: ai-support-agent worklog target --session {{sessionId}} --visibility internal (add --tenant and --project for a project)",
   "worklog.notice.pending.noMatchingRule": "AI work log: on hold (unregistered folder). Register it in worklog.json",
   "worklog.notice.pending.unverified": "AI work log: on hold (cannot check which rule applies: the folder is gone or Git could not read it). It is sent when the folder can be read again or when you choose a destination",
