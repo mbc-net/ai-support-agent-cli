@@ -2,6 +2,7 @@ import { Command } from 'commander'
 import { Readable } from 'node:stream'
 
 import { registerWorklogCommands } from '../../src/cli/worklog-commands'
+import * as artifact from '../../src/worklog/artifact-add-command'
 import * as hook from '../../src/worklog/hook-command'
 import * as notice from '../../src/worklog/hook-notice'
 import * as projects from '../../src/worklog/projects'
@@ -22,6 +23,25 @@ describe('worklog commands', () => {
     Object.defineProperty(process, 'stdin', stdin)
     jest.restoreAllMocks()
     process.exitCode = undefined
+  })
+
+  it('routes explicit artifact file, event, destination and acknowledgement to the add command', async () => {
+    const add = jest.spyOn(artifact, 'runWorklogArtifactAdd').mockResolvedValue()
+    await run(['artifact', 'add', '--file', 'report.pdf', '--event-id', 'existing-event',
+      '--tenant', 'tenant-a', '--project', 'project-a', '--unchecked', '--yes'])
+    expect(add).toHaveBeenCalledWith({
+      file: 'report.pdf', eventId: 'existing-event', tenant: 'tenant-a', project: 'project-a',
+      unchecked: true, yes: true,
+    }, expect.objectContaining({ cwd: process.cwd() }))
+  })
+
+  it('routes a version and exact destination to artifact status', async () => {
+    const status = jest.spyOn(artifact, 'runWorklogArtifactStatus').mockResolvedValue()
+    await run(['artifact', 'status', '--version-id', 'version-a', '--tenant', 'tenant-a',
+      '--project', 'project-a', '--visibility', 'tenant'])
+    expect(status).toHaveBeenCalledWith({
+      versionId: 'version-a', tenant: 'tenant-a', project: 'project-a', visibility: 'tenant',
+    }, expect.objectContaining({ out: expect.any(Function) }))
   })
 
   it('writes the notice as one line that has only systemMessage', async () => {

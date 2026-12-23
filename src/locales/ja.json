@@ -297,7 +297,7 @@
   "worklog.notice.unmatchedNotRecorded": "AI作業履歴: 登録したフォルダーの外のため、記録しません",
   "worklog.notice.sessionNotRecorded": "AI作業履歴: この会話は記録しません",
   "worklog.notice.sessionCommand": "この会話の変更: ai-support-agent worklog target --session {{sessionId}} --tenant <テナント> --project <プロジェクト>（記録しない場合は --no-record）",
-  "worklog.notice.link": "AI作業履歴: {{url}}",
+  "worklog.notice.link": "[AI作業履歴を開く]({{url}})",
   "worklog.notice.pending.resumedElsewhere": "AI作業履歴: 保留中（別の端末から再開した会話）。宛先の指定: ai-support-agent worklog target --session {{sessionId}} --visibility internal（案件なら --tenant・--project を付けてください）",
   "worklog.notice.pending.noMatchingRule": "AI作業履歴: 保留中（未登録のフォルダー）。worklog.json に登録してください",
   "worklog.notice.pending.unverified": "AI作業履歴: 保留中（どの規則に当たるか確認できません。フォルダーが無いか、Git で読めない状態です）。フォルダーを読めるようになるか、宛先を指定すると送ります",
