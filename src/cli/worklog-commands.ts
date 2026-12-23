@@ -2,6 +2,7 @@ import { Command } from 'commander'
 import { createInterface } from 'node:readline/promises'
 
 import { getConfigDir } from '../config-manager'
+import { runWorklogArtifactAdd, runWorklogArtifactStatus, type WorklogArtifactAddOptions } from '../worklog/artifact-add-command'
 import { readWorklogRepository } from '../worklog/git-repository'
 import { runWorklogHook } from '../worklog/hook-command'
 import { worklogHookNotice } from '../worklog/hook-notice'
@@ -75,6 +76,29 @@ export function registerWorklogCommands(program: Command): void {
     .action((options: { json?: boolean }) => reportFailure(() => runWorklogProjects(options, {
       configDir: getConfigDir(), cwd: process.cwd(), out: line => process.stdout.write(`${line}\n`),
     }))())
+  const artifact = worklog.command('artifact').description('Submit a selected file for work log confirmation')
+  artifact.command('add')
+    .requiredOption('--file <path>', 'Select a file in the current workspace')
+    .requiredOption('--event-id <id>', 'Attach to this existing work log event')
+    .requiredOption('--tenant <code>', 'Select the destination tenant')
+    .requiredOption('--project <code>', 'Select the destination project')
+    .option('--visibility <visibility>', 'Match the existing event visibility (internal or tenant)')
+    .option('--unchecked', 'Acknowledge that the PDF contents are unchecked')
+    .option('--yes', 'Confirm the selected file and destination')
+    .action((options: WorklogArtifactAddOptions) => reportFailure(() => runWorklogArtifactAdd(options, {
+      configDir: getConfigDir(), cwd: process.cwd(), confirm: confirmRepository,
+      out: line => process.stdout.write(`${line}\n`),
+    }))())
+  artifact.command('status')
+    .requiredOption('--version-id <id>', 'Look up this artifact version')
+    .requiredOption('--tenant <code>', 'Select the original destination tenant')
+    .requiredOption('--project <code>', 'Select the original destination project')
+    .option('--visibility <visibility>', 'Match the existing event visibility (internal or tenant)')
+    .action((options: Parameters<typeof runWorklogArtifactStatus>[0]) => reportFailure(
+      () => runWorklogArtifactStatus(options, {
+        configDir: getConfigDir(), out: line => process.stdout.write(`${line}\n`),
+      }),
+    )())
   worklog.command('target').option('--session <id>').option('--folder <path>', 'Set the rule of a folder (absolute path or ~/...)')
     .option('--current-folder', 'Set the rule of the working directory')
     .option('--clear').option('--visibility <visibility>')

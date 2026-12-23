@@ -130,6 +130,7 @@ export function requireWorklogOwner(configDir: string, origin: string, claimLega
   const directories = [
     spoolIncomingDir(configDir), spoolPendingDir(configDir), spoolBatchesDir(configDir),
     path.join(root, 'sync-deferred'), path.join(root, 'transcript-evidence'), path.join(root, 'transcript-state'),
+    path.join(root, 'artifact-add-receipts'),
   ]
   if (fs.lstatSync(syncStatePath(configDir), { throwIfNoEntry: false }) ||
       directories.some(directory => {
