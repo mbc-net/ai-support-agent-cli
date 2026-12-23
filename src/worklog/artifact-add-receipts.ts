@@ -9,7 +9,7 @@ import { ensureWorklogDir, isPlainObject, readSmallJsonFile, worklogDir, writeWo
 const MAX_RECEIPTS = 500
 const MAX_AGE = 29 * 24 * 60 * 60 * 1000
 const FINGERPRINT = /^[a-f0-9]{64}$/
-const RECEIPT_STATES = ['submitting', 'accepted', 'refused', 'storage-failed'] as const
+const RECEIPT_STATES = ['submitting', 'accepted', 'refused', 'storage-failed', 'retry-new'] as const
 
 export interface ArtifactReceipt {
   artifactId: string

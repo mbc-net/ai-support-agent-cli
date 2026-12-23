@@ -12,6 +12,7 @@ import { endpointPath, spoolIncomingDir, userConfigPath, writeWorklogJson } from
 const options = { file: 'report.md', eventId: '01938af9-fd34-77aa-8033-123456789abc',
   tenant: '00000004', project: 'JCCI_MAIL', yes: true }
 const versionId = '01938af9-fd34-77aa-8033-123456789abe'
+const recoveredVersionId = '01938af9-fd34-77aa-8033-123456789abf'
 
 describe('worklog artifact add', () => {
   let cwd: string
@@ -21,6 +22,7 @@ describe('worklog artifact add', () => {
   let out: jest.Mock
   let features: string[]
   let sleep: jest.Mock
+  let newId: jest.Mock
   let run: (patch?: Partial<typeof options & { unchecked: boolean; visibility: string }>) => Promise<void>
 
   beforeEach(() => {
@@ -40,8 +42,9 @@ describe('worklog artifact add', () => {
     )
     out = jest.fn()
     sleep = jest.fn().mockResolvedValue(undefined)
+    newId = jest.fn().mockReturnValue(versionId)
     run = patch => runWorklogArtifactAdd({ ...options, ...patch }, {
-      configDir, cwd, out, confirm: async () => true, newId: () => versionId, sleep,
+      configDir, cwd, out, confirm: async () => true, newId, sleep,
     })
   })
 
@@ -165,6 +168,71 @@ describe('worklog artifact add', () => {
     fs.writeFileSync(path.join(cwd, 'report.md'), 'second')
     await expect(run()).rejects.toThrow(/changed/)
     expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it.each(['stale', 'storage_unavailable'])('reconciles old unresolved versions rejected with %s before allocating a fresh ID', async reason => {
+    fs.writeFileSync(path.join(cwd, 'report.md'), 'unchanged')
+    fetchMock.mockRejectedValue(new Error('lost response'))
+    await expect(run()).rejects.toThrow(versionId)
+    const oldRequest = fetchMock.mock.calls[0][1]
+    fetchMock.mockClear()
+    jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 25 * 60 * 60 * 1000)
+    newId.mockReturnValue(recoveredVersionId)
+    fetchMock.mockResolvedValueOnce(Response.json({ status: 'rejected', reason }))
+      .mockResolvedValueOnce(Response.json({ versionId: recoveredVersionId }, { status: 202 }))
+    await run()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(fetchMock.mock.calls[0][0]).toMatch(new RegExp(`/artifacts/${versionId}$`))
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'GET' })
+    const recoveredRequest = fetchMock.mock.calls[1][1]
+    const recoveredHeaders = new Headers(recoveredRequest.headers)
+    expect(recoveredHeaders.get('x-work-log-artifact-version-id')).toBe(recoveredVersionId)
+    expect(recoveredHeaders.get('x-work-log-artifact-meta')).toBe(new Headers(oldRequest.headers).get('x-work-log-artifact-meta'))
+    expect(recoveredRequest.body).toEqual(oldRequest.body)
+  })
+
+  it.each([{ status: 'accepted' }, { status: 'ready', confirmation: 'pending' }])(
+    'deduplicates an old unresolved receipt when status is $status', async state => {
+      fs.writeFileSync(path.join(cwd, 'report.md'), 'unchanged')
+      fetchMock.mockRejectedValue(new Error('lost response'))
+      await expect(run()).rejects.toThrow(versionId)
+      fetchMock.mockClear()
+      jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 25 * 60 * 60 * 1000)
+      fetchMock.mockResolvedValueOnce(Response.json(state))
+      await run()
+      await run()
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'GET' })
+      expect(out).toHaveBeenCalledWith(expect.stringContaining(versionId))
+    },
+  )
+
+  it('does not post again while an old version is still reserved', async () => {
+    fs.writeFileSync(path.join(cwd, 'report.md'), 'unchanged')
+    fetchMock.mockRejectedValue(new Error('lost response'))
+    await expect(run()).rejects.toThrow(versionId)
+    fetchMock.mockClear()
+    jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 25 * 60 * 60 * 1000)
+    fetchMock.mockResolvedValueOnce(Response.json({ status: 'reserved' }))
+    await expect(run()).rejects.toThrow(/still reserved/)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'GET' })
+  })
+
+  it.each([
+    { response: { status: 'rejected', reason: 'unauthorized' }, http: 200, message: /refused/ },
+    { response: {}, http: 404, message: /HTTP 404/ },
+  ])('does not allocate a new version if aged recovery cannot prove stale status', async ({ response, http, message }) => {
+    fs.writeFileSync(path.join(cwd, 'report.md'), 'unchanged')
+    fetchMock.mockRejectedValue(new Error('lost response'))
+    await expect(run()).rejects.toThrow(versionId)
+    fetchMock.mockClear()
+    newId.mockClear()
+    jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 25 * 60 * 60 * 1000)
+    fetchMock.mockResolvedValueOnce(Response.json(response, { status: http }))
+    await expect(run()).rejects.toThrow(message)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(newId).not.toHaveBeenCalled()
   })
 
   it('honors a rate limit after the original command exits', async () => {

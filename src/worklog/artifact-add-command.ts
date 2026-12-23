@@ -235,14 +235,8 @@ async function loadArtifactAccount(configDir: string) {
   return { origin, token, owner }
 }
 
-export async function runWorklogArtifactStatus(
-  options: WorklogArtifactDestinationOptions & { versionId: string },
-  { configDir, out }: Pick<Dependencies, 'configDir' | 'out'>,
-): Promise<void> {
-  if (!UUID_V7_PATTERN.test(options.versionId)) throw new Error('A worklog artifact version UUIDv7 is required')
-  const destination = parseDestination(options)
-  const { origin, token } = await loadArtifactAccount(configDir)
-  const response = await fetch(`${origin}${API_PATH}/${options.versionId}`, {
+async function readArtifactStatus(origin: string, token: string, destination: WorklogDestination, versionId: string) {
+  const response = await fetch(`${origin}${API_PATH}/${versionId}`, {
     method: 'GET',
     headers: { authorization: `Bearer ${token}`, ...worklogDestinationHeaders(destination) },
     redirect: 'error', signal: AbortSignal.timeout(15_000),
@@ -257,7 +251,18 @@ export async function runWorklogArtifactStatus(
   const detail = result.status === 'ready' ? result.confirmation :
     result.status === 'rejected' && typeof result.reason === 'string' && REJECTION_REASONS.has(result.reason)
       ? result.reason : undefined
-  out(`Artifact status: ${result.status}${detail ? ` (${detail})` : ''}`)
+  return { status: result.status, detail }
+}
+
+export async function runWorklogArtifactStatus(
+  options: WorklogArtifactDestinationOptions & { versionId: string },
+  { configDir, out }: Pick<Dependencies, 'configDir' | 'out'>,
+): Promise<void> {
+  if (!UUID_V7_PATTERN.test(options.versionId)) throw new Error('A worklog artifact version UUIDv7 is required')
+  const destination = parseDestination(options)
+  const { origin, token } = await loadArtifactAccount(configDir)
+  const { status, detail } = await readArtifactStatus(origin, token, destination, options.versionId)
+  out(`Artifact status: ${status}${detail ? ` (${detail})` : ''}`)
 }
 
 export async function runWorklogArtifactAdd(options: WorklogArtifactAddOptions, deps: Dependencies): Promise<void> {
@@ -291,16 +296,38 @@ export async function runWorklogArtifactAdd(options: WorklogArtifactAddOptions, 
     name, displayPath, fileType, artifactFingerprint(content),
   ]))
   await withArtifactReceipts(configDir, async (lookup, save) => {
-    const previous = lookup(receiptKey)
+    let previous = lookup(receiptKey)
     const unchanged = previous?.requestHash === requestHash
-    if (previous?.state === 'submitting' && !unchanged)
-      throw new Error(`The selected artifact changed while its previous submission was unresolved. Version: ${previous.versionId}`)
+    if (previous?.state === 'submitting') {
+      const now = Date.now()
+      if (previous.retryAt && previous.retryAt > now)
+        throw new Error(`Worklog artifact retry is deferred for ${Math.ceil((previous.retryAt - now) / 1000)} seconds`)
+      if (now - previous.createdAt >= MAX_REPLAY_AGE) {
+        const { versionId } = previous
+        const { status, detail } = await readArtifactStatus(origin, token, destination, versionId)
+          .catch((error: Error) => { throw new Error(`${error.message}. Version: ${versionId}`) })
+        if (status === 'reserved')
+          throw new Error(`The previous artifact version is still reserved. Wait for the server to resolve it before retrying. Version: ${versionId}`)
+        if (status === 'accepted' || status === 'ready') {
+          previous = { ...previous, state: 'accepted', createdAt: now, retryAt: undefined }
+          save(receiptKey, previous)
+          if (!unchanged)
+            throw new Error(`The previous version is already ${status}. Run the command again to submit the changed file. Version: ${versionId}`)
+          out(`Existing artifact status: ${status}${detail ? ` (${detail})` : ''}. Version: ${versionId}`)
+          return
+        } else if (detail === 'stale' || detail === 'storage_unavailable') {
+          previous = { ...previous, state: 'retry-new', createdAt: now, retryAt: undefined }
+          save(receiptKey, previous)
+        } else {
+          save(receiptKey, { ...previous, state: 'refused', createdAt: now, retryAt: undefined })
+          throw new Error(`The previous version was refused${detail ? ` (${detail})` : ''}. Version: ${versionId}`)
+        }
+      } else if (!unchanged) {
+        throw new Error(`The selected artifact changed while its previous submission was unresolved. Version: ${previous.versionId}`)
+      }
+    }
     if (previous?.state === 'refused' && unchanged)
       throw new Error(`The previous version was refused. Version: ${previous.versionId}`)
-    if (previous?.state === 'submitting' && previous.retryAt && previous.retryAt > Date.now())
-      throw new Error(`Worklog artifact retry is deferred for ${Math.ceil((previous.retryAt - Date.now()) / 1000)} seconds`)
-    if (previous?.state === 'submitting' && Date.now() - previous.createdAt >= MAX_REPLAY_AGE)
-      throw new Error(`The unfinished submission is too old to retry. Check its status. Version: ${previous.versionId}`)
 
     const receipt: ArtifactReceipt = previous?.state === 'submitting' || (previous?.state === 'accepted' && unchanged)
       ? previous
