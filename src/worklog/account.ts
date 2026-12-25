@@ -2,7 +2,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 
 import { parseWorklogLink, type WorklogLink } from './conversation-link'
-import { projectCaptureTime, readCaptureClock, readServerClock } from './clock'
+import { projectCaptureTime, readCaptureClock, readServerClock, type CaptureClock } from './clock'
 import { retryAfterMs, TransientWorklogError } from './sync-retry'
 import { isPlainObject, readSmallJsonFile, spoolBatchesDir, spoolIncomingDir, spoolPendingDir, syncStatePath, worklogDir, writeWorklogJson } from './worklog-files'
 
@@ -49,34 +49,51 @@ export async function fetchWorklogIdentity(origin: string, token: string): Promi
   return { userId: identity.userId, tokenId: identity.tokenId, serverTime: identity.serverTime, ...(link ? { link } : {}), ...(features.length ? { features } : {}) }
 }
 
+function identityRetryPath(configDir: string): string {
+  return path.join(worklogDir(configDir), 'identity-retry.json')
+}
+
+function identityRetryWait(
+  value: unknown, origin: string, capture: CaptureClock | undefined, now: number,
+): { remainingMs: number; rebase?: boolean } | undefined {
+  if (!isPlainObject(value) || value.origin !== origin) return { remainingMs: 0 }
+  const { bootId, source, retryElapsedAt, retryAt, delay } = value
+  const hasElapsedDeadline = typeof retryElapsedAt === 'number' && Number.isSafeInteger(retryElapsedAt) && retryElapsedAt > 0
+  if (!capture && hasElapsedDeadline) return undefined
+  const comparable = capture !== undefined && bootId === capture.bootId && source === capture.source
+  if (capture && !comparable && typeof delay === 'number' && Number.isSafeInteger(delay) && delay > 0) {
+    return { remainingMs: delay, rebase: true }
+  }
+  const remainingMs = comparable && hasElapsedDeadline ? retryElapsedAt - capture.elapsedMs
+    : typeof retryAt === 'number' && Number.isFinite(retryAt) ? retryAt - now : 0
+  return { remainingMs: Math.max(0, remainingMs) }
+}
+
+export function readWorklogIdentityRetry(configDir: string, origin: string, capture: CaptureClock | undefined) {
+  const saved = readSmallJsonFile(identityRetryPath(configDir))
+  return identityRetryWait(saved.status === 'ok' ? saved.value : undefined, origin, capture, Date.now())
+}
+
 export async function verifyWorklogIdentity(
   configDir: string, origin: string, fetchIdentity: () => ReturnType<typeof fetchWorklogIdentity>,
 ): Promise<Awaited<ReturnType<typeof fetchWorklogIdentity>> | undefined> {
-  const file = path.join(worklogDir(configDir), 'identity-retry.json')
+  const file = identityRetryPath(configDir)
   const retry = readSmallJsonFile(file)
   const capture = readCaptureClock()
   const now = Date.now()
-  if (retry.status === 'ok' && isPlainObject(retry.value) && retry.value.origin === origin) {
-    const { bootId, source, retryElapsedAt, retryAt, delay } = retry.value
-    const hasElapsedDeadline = typeof retryElapsedAt === 'number' && Number.isSafeInteger(retryElapsedAt) && retryElapsedAt > 0
-    // A temporary sampling failure cannot establish that a saved elapsed deadline passed.
-    if (!capture && hasElapsedDeadline) {
-      throw new Error('Worklog sync is paused: the system clock for the saved identity retry is unavailable. ' +
-        'Restore access to the system boot ID and elapsed time, then run worklog sync again with the same configuration.')
-    }
-    const comparable = capture !== undefined && bootId === capture.bootId && source === capture.source
-    // Incompatible elapsed clocks cannot prove that the server's wait elapsed.
-    if (capture && !comparable && typeof delay === 'number' && Number.isSafeInteger(delay) && delay > 0) {
-      writeWorklogJson(file, {
-        origin, delay, bootId: capture.bootId, source: capture.source,
-        retryElapsedAt: capture.elapsedMs + delay, retryAt: now + delay,
-      })
-      return undefined
-    }
-    const waiting = comparable && hasElapsedDeadline
-      ? capture.elapsedMs < retryElapsedAt : typeof retryAt === 'number' && now < retryAt
-    if (waiting) return undefined
+  const wait = identityRetryWait(retry.status === 'ok' ? retry.value : undefined, origin, capture, now)
+  if (!wait) {
+    throw new Error('Worklog sync is paused: the system clock for the saved identity retry is unavailable. ' +
+      'Restore access to the system boot ID and elapsed time, then run worklog sync again with the same configuration.')
   }
+  if (wait.rebase && capture) {
+    const delay = wait.remainingMs
+    writeWorklogJson(file, {
+      origin, delay, bootId: capture.bootId, source: capture.source,
+      retryElapsedAt: capture.elapsedMs + delay, retryAt: now + delay,
+    })
+  }
+  if (wait.remainingMs > 0) return undefined
   try {
     const identity = await fetchIdentity()
     if (retry.status !== 'missing') fs.rmSync(file, { force: true })

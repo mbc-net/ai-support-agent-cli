@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 
@@ -7,7 +8,7 @@ import { acquireWorklogSyncLock } from './sync-lock'
 import { forgetTranscriptEvidence } from './transcript-evidence'
 import {
   deferredSyncDir, deferredSyncReceipts, ensureWorklogDir, isPlainObject, readSmallJsonFile, spoolIncomingDir, spoolPendingDir, spoolRejectedDir,
-  syncLockPath, syncStatePath, worklogDir,
+  syncLockPath, syncStatePath, worklogDir, writeWorklogJson,
 } from './worklog-files'
 
 // A damaged receipt no longer proves which routing decision was sent to the server.
@@ -17,14 +18,153 @@ export function damagedRefsPath(configDir: string): string {
   return path.join(deferredSyncDir(configDir), 'damaged-event-refs.json')
 }
 
-export function readDamagedReceiptRefs(configDir: string): Set<string> | undefined {
-  const result = readSmallJsonFile(damagedRefsPath(configDir), MAX_DAMAGED_REFS_BYTES)
-  if (result.status === 'missing') return new Set()
-  if (result.status !== 'ok' || !Array.isArray(result.value) ||
-      !result.value.every((entry): entry is string => typeof entry === 'string' && WORKLOG_EVENT_FILE.test(entry))) {
+function damagedWorklogEntries(configDir: string) {
+  const directory = deferredSyncDir(configDir)
+  return fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()
+    ? fs.readdirSync(directory, { withFileTypes: true }) : []
+}
+
+function isDamagedArchiveName(name: unknown): name is string {
+  return typeof name === 'string' && /^[a-f0-9-]{36}\.(damaged|refs-damaged)$/.test(name)
+}
+
+function damagedReceiptArchives(configDir: string): string[] {
+  return damagedWorklogEntries(configDir).filter(entry =>
+    isDamagedArchiveName(entry.name) && (entry.isFile() || entry.name.endsWith('.refs-damaged')))
+    .map(entry => entry.name)
+}
+
+function damagedArchiveDigest(archives: string[]): string {
+  return createHash('sha256').update(JSON.stringify([...archives].sort())).digest('hex')
+}
+
+function archiveHistoryDir(configDir: string): string {
+  return path.join(deferredSyncDir(configDir), 'archive-history')
+}
+
+interface ArchiveHistory {
+  names: Set<string>
+  bucketed: Set<string>
+  buckets: Map<string, Set<string>>
+  legacyFiles: string[]
+}
+
+function readArchiveHistory(configDir: string): ArchiveHistory | undefined {
+  const directory = archiveHistoryDir(configDir)
+  const history: ArchiveHistory = { names: new Set(), bucketed: new Set(), buckets: new Map(), legacyFiles: [] }
+  try {
+    const stat = fs.lstatSync(directory, { throwIfNoEntry: false })
+    if (!stat) return history
+    if (!stat.isDirectory()) return undefined
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const bucket = /^bucket-([a-f0-9]{2})\.json$/.exec(entry.name)?.[1]
+      if (!bucket && !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue
+      const filename = path.join(directory, entry.name)
+      const result = readSmallJsonFile(filename, 2 * 1024 * 1024)
+      // A damaged or unreadable record is not proof that its archives are absent.
+      if (result.status !== 'ok') return undefined
+      const value = result.value
+      const names = bucket && isPlainObject(value) ? value.archives : value
+      if (!Array.isArray(names) || !names.every(isDamagedArchiveName)) return undefined
+      const digest = damagedArchiveDigest(names)
+      if (bucket) {
+        if (!isPlainObject(value) || value.digest !== digest) return undefined
+        history.buckets.set(bucket, new Set(names))
+        for (const name of names) history.bucketed.add(name)
+      } else {
+        if (entry.name !== digest + '.json') return undefined
+        history.legacyFiles.push(filename)
+      }
+      for (const name of names) history.names.add(name)
+    }
+    return history
+  } catch {
     return undefined
   }
-  return new Set(result.value)
+}
+
+export function rememberDamagedArchives(configDir: string, history: ArchiveHistory, archives: Iterable<string>): void {
+  for (const archive of archives) history.names.add(archive)
+  const changed = new Set<string>()
+  for (const archive of history.names) {
+    if (history.bucketed.has(archive)) continue
+    const bucket = createHash('sha256').update(archive).digest('hex').slice(0, 2)
+    const entries = history.buckets.get(bucket) ?? new Set<string>()
+    entries.add(archive)
+    history.buckets.set(bucket, entries)
+    changed.add(bucket)
+  }
+  for (const bucket of changed) {
+    const entries = [...history.buckets.get(bucket)!].sort()
+    writeWorklogJson(path.join(archiveHistoryDir(configDir), `bucket-${bucket}.json`), {
+      archives: entries, digest: damagedArchiveDigest(entries),
+    })
+    for (const entry of entries) history.bucketed.add(entry)
+  }
+  // Old chunks remain authoritative until all corresponding buckets are durable.
+  for (const file of history.legacyFiles) fs.rmSync(file, { force: true })
+  history.legacyFiles.length = 0
+}
+
+export function writeDamagedReceiptRefs(configDir: string, refs: ReadonlySet<string>, history: ArchiveHistory, pendingArchive?: string): void {
+  writeWorklogJson(damagedRefsPath(configDir), {
+    refs: [...refs], archiveDigest: damagedArchiveDigest([...history.names]), pendingArchive,
+  })
+}
+
+export function countDamagedWorklogReceipts(configDir: string): number {
+  return damagedWorklogEntries(configDir).filter(entry => entry.isFile() && /^[a-f0-9-]{36}\.damaged$/.test(entry.name)).length
+}
+
+function readDamagedReceiptIndex(configDir: string, archives: string[]): {
+  refs?: Set<string>; historyIncomplete?: boolean; pendingArchive?: string
+} {
+  const result = readSmallJsonFile(damagedRefsPath(configDir), MAX_DAMAGED_REFS_BYTES)
+  if (result.status === 'missing') return { refs: archives.length ? undefined : new Set() }
+  if (result.status !== 'ok') return {}
+  const value = result.value
+  let pendingArchive: string | undefined
+  if (isPlainObject(value)) {
+    if (typeof value.archiveDigest === 'string') {
+      pendingArchive = isDamagedArchiveName(value.pendingArchive) ? value.pendingArchive : undefined
+      if (value.archiveDigest !== damagedArchiveDigest(archives)) {
+        // Only a recorded, interrupted append may change a fingerprint without
+        // proving that part of the history is missing.
+        if (!pendingArchive || value.archiveDigest !== damagedArchiveDigest(archives.filter(name => name !== pendingArchive))) {
+          return { historyIncomplete: true }
+        }
+      }
+    } else {
+      if (!Array.isArray(value.archives) || !value.archives.every(isDamagedArchiveName)) return {}
+      const savedArchives = new Set(value.archives)
+      const observed = new Set(archives)
+      if ([...savedArchives].some(archive => !observed.has(archive))) return { historyIncomplete: true }
+      if (savedArchives.size !== observed.size) return {}
+    }
+  }
+  // Legacy bare lists cannot prove which archived receipts they cover.
+  const refs = Array.isArray(value) && archives.length === 0 ? value : isPlainObject(value) ? value.refs : undefined
+  if (!Array.isArray(refs) ||
+      !refs.every((entry): entry is string => typeof entry === 'string' && WORKLOG_EVENT_FILE.test(entry))) return {}
+  return { refs: new Set(refs), pendingArchive }
+}
+
+export function damagedReceiptState(configDir: string) {
+  const history = readArchiveHistory(configDir)
+  const archives = history ? damagedReceiptArchives(configDir) : []
+  const index = history ? readDamagedReceiptIndex(configDir, [...new Set([...history.names, ...archives])]) : {}
+  return { history: index.historyIncomplete ? undefined : history, archives, refs: index.refs, pendingArchive: index.pendingArchive }
+}
+
+export function readDamagedReceiptStatus(configDir: string) {
+  const { history, refs } = damagedReceiptState(configDir)
+  return { historyUnavailable: !history, refs }
+}
+
+/** Event files that a damaged receipt may refer to. Undefined when that cannot be told, including when the archive history is unavailable. */
+export function readDamagedReceiptRefs(configDir: string): Set<string> | undefined {
+  const { historyUnavailable, refs } = readDamagedReceiptStatus(configDir)
+  return historyUnavailable ? undefined : refs
 }
 
 export interface SessionRecords {
@@ -78,7 +218,11 @@ export function discardUnsentRecords(configDir: string, sessionId: string): Sess
   const release = acquireWorklogSyncLock(syncLockPath(configDir))
   try {
     const records = findSessionRecords(configDir, sessionId)
-    if (!records) throw new Error('Nothing was deleted: cannot tell which records are being sent because a sync receipt is damaged')
+    if (!records) {
+      const cause = readDamagedReceiptStatus(configDir).historyUnavailable
+        ? 'the list of archived damaged receipts (archive-history) cannot be read' : 'a sync receipt is damaged'
+      throw new Error(`Nothing was deleted: cannot tell which records are being sent because ${cause}`)
+    }
     for (const file of records.unsent) fs.rmSync(file, { force: true })
     for (const tool of ['claude_code', 'codex'] as const) forgetTranscriptEvidence(tool, sessionId, configDir)
     forgetArtifactState(configDir, sessionId)
