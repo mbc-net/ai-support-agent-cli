@@ -80,8 +80,8 @@ describe('docker/Dockerfile — Ubuntu 26.04 base', () => {
   })
 
   describe('Node.js runtime (replaces the node:24 base image)', () => {
-    it('pins Node 24 to an exact version', () => {
-      expect(content).toMatch(/^ARG NODE_VERSION=24\.\d+\.\d+$/m)
+    it('pins Node 26 to an exact version', () => {
+      expect(content).toMatch(/^ARG NODE_VERSION=26\.\d+\.\d+$/m)
     })
 
     it('pins a SHA-256 per architecture and verifies the tarball before extracting it', () => {
