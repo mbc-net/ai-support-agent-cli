@@ -8,19 +8,21 @@ import { getConfigDir } from '../config-manager'
 import { countSkippedGitLinks } from './artifact-git-link'
 import { clearArtifactStates, countDroppedArtifactLinks } from './artifact-transcript'
 import { atomicWriteFile } from '../utils'
-import { bindWorklogOwner, fetchWorklogIdentity, readWorklogOwner, requireWorklogOwner, WorklogIdentityError } from './account'
+import { bindWorklogOwner, fetchWorklogIdentity, readWorklogIdentityRetry, readWorklogOwner, requireWorklogOwner, WorklogIdentityError } from './account'
 import { loadWorklogCredential, saveWorklogCredential, WorklogCredentialUnavailableError } from './credentials'
 import { getWorklogDevice } from './device'
-import { isWorklogEventTimeUnverified, worklogApiOrigin } from './sync-command'
-import { readDamagedReceiptRefs } from './unsent-records'
+import { countDamagedWorklogReceipts, readDamagedReceiptStatus } from './unsent-records'
+import {
+  isWorklogEventTimeUnverified, readTenantWorklogCooldowns, readWorklogReceiptRetryWaits, worklogApiOrigin,
+} from './sync-command'
 import { projectCaptureTime, readCaptureClock, readServerClock } from './clock'
 import { isWorklogRetryPending, readWorklogRetry } from './sync-retry'
 import { acquireWorklogSyncLock } from './sync-lock'
 import { readWorklogRetention, WORKLOG_EVENT_FILE } from './spool-retention'
-import { readTranscriptSyncStatus } from './transcript-sync'
+import { readTranscriptStatusSnapshot } from './transcript-sync'
 import {
   endpointPath, hookMissingPath, isPlainObject, readSmallJsonFile,
-  deferredSyncDir, deferredSyncReceipts, ensureWorklogDir, schedulePath, spoolIncomingDir, spoolPendingDir, spoolRejectedDir, syncLockPath, syncStatePath,
+  deferredSyncReceipts, ensureWorklogDir, schedulePath, spoolIncomingDir, spoolPendingDir, spoolRejectedDir, syncLockPath, syncStatePath,
   userConfigPath, writeWorklogJson,
 } from './worklog-files'
 import { validateRuleFile } from './destination-config'
@@ -258,21 +260,40 @@ export function runWorklogStatus(): void {
   const endpoint = readSmallJsonFile(endpointPath(configDir))
   const retry = readWorklogRetry(configDir)
   const clock = readServerClock(configDir)
-  const serverNow = projectCaptureTime(clock, readCaptureClock()) ?? clock?.serverTime
-  const now = serverNow ?? Date.now()
-  const deferred = retry && endpoint.status === 'ok' && isPlainObject(endpoint.value) &&
-    endpoint.value.apiUrl === retry.origin && isWorklogRetryPending(retry, now)
-  const retryDate = deferred ? new Date(retry.retryAt) : undefined
+  const capture = readCaptureClock()
+  const projectedNow = projectCaptureTime(clock, capture)
+  const now = projectedNow ?? clock?.serverTime ?? Date.now()
+  const origin = endpoint.status === 'ok' && isPlainObject(endpoint.value) && typeof endpoint.value.apiUrl === 'string'
+    ? endpoint.value.apiUrl : undefined
+  const syncRetryAt = projectedNow !== undefined && retry && retry.origin === origin && isWorklogRetryPending(retry, projectedNow)
+    ? retry.retryAt : undefined
+  const identity = origin ? readWorklogIdentityRetry(configDir, origin, capture) : { remainingMs: 0 }
+  const identityRetryAt = identity?.remainingMs && !identity.rebase && projectedNow !== undefined
+    ? projectedNow + identity.remainingMs : undefined
+  const tenantWaits = origin && projectedNow !== undefined ? [...readTenantWorklogCooldowns(configDir, projectedNow)] : []
+  const batchWaits = origin && projectedNow !== undefined ? readWorklogReceiptRetryWaits(configDir, origin, projectedNow) : []
+  const { counts: transcriptCounts, waits: transcriptWaits } = origin
+    ? readTranscriptStatusSnapshot(configDir, origin, projectedNow)
+    : { counts: { waiting: 0, ready: 0, failed: 0, expiresBeforeRetry: 0 }, waits: [] }
+  const retryDates = [syncRetryAt, identityRetryAt, ...tenantWaits.map(([, deadline]) => deadline),
+    ...batchWaits.map(wait => wait.retryAt), ...transcriptWaits.map(wait => wait.retryAt)].filter((value): value is number => value !== undefined)
+  const formatTime = (time: number | undefined) => time === undefined ? null : new Date(time).toJSON()
   const incoming = spoolIncomingDir(configDir)
   const incomingEvents = fs.existsSync(incoming) ? fs.readdirSync(incoming).filter(name => WORKLOG_EVENT_FILE.test(name)) : []
-  const held = readDamagedReceiptRefs(configDir)
+  const { refs: held, historyUnavailable } = readDamagedReceiptStatus(configDir)
   let heldByDamagedReceipt = 0
+  // Nothing new is sent while the archive history cannot be read.
+  let pausedByArchiveHistory = 0
   let heldForUnverifiedTime = 0
   let pending = 0
   const pendingReasons = new Map<string, number>()
   const unmatchedDirectories = new Set<string>()
   const unverifiedDirectories = new Set<string>()
   for (const name of incomingEvents) {
+    if (historyUnavailable) {
+      pausedByArchiveHistory++
+      continue
+    }
     if (!held || held.has(name)) {
       heldByDamagedReceipt++
       continue
@@ -290,9 +311,7 @@ export function runWorklogStatus(): void {
       }
     }
   }
-  const deferredDir = deferredSyncDir(configDir)
-  const damagedReceipts = fs.lstatSync(deferredDir, { throwIfNoEntry: false })?.isDirectory()
-    ? fs.readdirSync(deferredDir, { withFileTypes: true }).filter(entry => entry.isFile() && /^[a-f0-9-]{36}\.damaged$/.test(entry.name)).length : 0
+  const damagedReceipts = countDamagedWorklogReceipts(configDir)
   const receipt = readSmallJsonFile(syncStatePath(configDir))
   const deferredBatches = deferredSyncReceipts(configDir).length
   const config = readSmallJsonFile(userConfigPath(configDir))
@@ -307,9 +326,11 @@ export function runWorklogStatus(): void {
     unmatched: user.status !== 'ok' ? null : user.file.default ? 'default' : user.file.unmatched ?? 'hold',
     endpointConfigured: endpoint.status === 'ok',
     scheduleConfigured: currentScheduleStatus(configDir),
-    queued: incomingEvents.length - pending - heldByDamagedReceipt - heldForUnverifiedTime,
+    queued: incomingEvents.length - pending - heldByDamagedReceipt - heldForUnverifiedTime - pausedByArchiveHistory,
     heldByDamagedReceipt,
-    damagedReceiptRefsInvalid: held === undefined,
+    damagedReceiptRefsInvalid: !historyUnavailable && held === undefined,
+    archiveHistoryUnavailable: historyUnavailable,
+    pausedByArchiveHistory,
     heldForUnverifiedTime,
     damagedReceipts,
     pending: pending + countJsonFiles(spoolPendingDir(configDir)),
@@ -327,8 +348,19 @@ export function runWorklogStatus(): void {
     ...(gitLinksSkipped.noDefaultBranch ? { gitLinksHint: 'run git remote set-head origin --auto in the repository to set its default branch' } : {}),
     rejected: countJsonFiles(spoolRejectedDir(configDir)),
     retentionDrops: readWorklogRetention(configDir),
-    transcripts: readTranscriptSyncStatus(configDir),
-    nextRetryAt: retryDate?.toJSON() ?? null,
+    transcripts: transcriptCounts,
+    nextRetryAt: formatTime(retryDates.length ? Math.min(...retryDates) : undefined),
+    retryWaits: {
+      serverTimeUnverified: origin !== undefined && projectedNow === undefined,
+      sync: formatTime(syncRetryAt),
+      identity: formatTime(identityRetryAt),
+      identityClockUnavailable: identity === undefined,
+      identityWaitRestartsOnSync: identity?.rebase === true,
+      identityRemainingMs: identity?.remainingMs ?? null,
+      tenantQuotas: tenantWaits.map(([scope, deadline]) => ({ scope, retryAt: formatTime(deadline) })),
+      batches: batchWaits.map(wait => ({ ...wait, retryAt: formatTime(wait.retryAt) })),
+      transcripts: transcriptWaits.map(wait => ({ ...wait, retryAt: formatTime(wait.retryAt) })),
+    },
     batches: Number(receipt.status === 'ok' && isPlainObject(receipt.value) && typeof receipt.value.batchId === 'string') + deferredBatches,
     deferredBatches,
     hookCliMissing: fs.existsSync(hookMissingPath(configDir)),

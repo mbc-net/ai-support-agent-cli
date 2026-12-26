@@ -22,7 +22,7 @@ import { countUnrecorded } from '../../src/worklog/unrecorded'
 import * as batchIds from '../../src/worklog/uuidv7'
 import { runWorklogSync, worklogApiOrigin } from '../../src/worklog/sync-command'
 import {
-  deferredSyncDir, deferredSyncReceipts, endpointPath, repoConfigPath, spoolIncomingDir, syncStatePath, userConfigPath, writeWorklogJson,
+  deferredSyncDir, deferredSyncReceipts, endpointPath, repoConfigPath, spoolIncomingDir, syncErrorsPath, syncStatePath, userConfigPath, writeWorklogJson,
 } from '../../src/worklog/worklog-files'
 
 jest.mock('../../src/config-manager', () => ({ getConfigDir: jest.fn() }))
@@ -40,6 +40,16 @@ describe('worklog sync', () => {
   function acceptBatch(id: string): Response {
     jest.mocked(batchIds.uuidv7).mockReturnValueOnce(id)
     return Response.json({ batchId: id }, { status: 202 })
+  }
+
+  function status(): Record<string, unknown> {
+    const output = jest.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    try {
+      runWorklogStatus()
+      return JSON.parse(String(output.mock.calls[0][0]))
+    } finally {
+      output.mockRestore()
+    }
   }
 
   beforeEach(() => {
@@ -1340,15 +1350,9 @@ describe('worklog sync', () => {
     expect(deferredSyncReceipts()).toHaveLength(0)
     expect(fs.readdirSync(deferredSyncDir()).some(name => name.endsWith('.damaged'))).toBe(true)
 
-    const output = jest.spyOn(process.stdout, 'write').mockImplementation(() => true)
-    try {
-      runWorklogStatus()
-      expect(JSON.parse(String(output.mock.calls[0][0]))).toMatchObject({
-        queued: 0, pending: 0, heldByDamagedReceipt: 1, damagedReceipts: 1,
-      })
-    } finally {
-      output.mockRestore()
-    }
+    expect(status()).toMatchObject({
+      queued: 0, pending: 0, heldByDamagedReceipt: 1, damagedReceipts: 1,
+    })
 
     const freshId = '00000000-0000-7000-8000-555555555555'
     writeWorklogJson(path.join(spoolIncomingDir(), freshId + '.json'), {
@@ -1359,6 +1363,392 @@ describe('worklog sync', () => {
     const post = fetchMock.mock.calls[1][1]
     expect(JSON.parse(gunzipSync(post?.body as Uint8Array).toString()).eventId).toBe(freshId)
     expect(fs.existsSync(eventPath)).toBe(true)
+  })
+
+  it.each(['damaged JSON', 'missing', 'directory', 'interrupted rebuild', 'legacy archive snapshot', 'stale archive snapshot'])('rebuilds %s hold metadata while processing an intact receipt', async problem => {
+    const metadata = path.join(deferredSyncDir(), 'damaged-event-refs.json')
+    if (problem === 'missing') {
+      writeWorklogJson(path.join(deferredSyncDir(), batchId + '.damaged'), {})
+    } else if (problem === 'interrupted rebuild') {
+      writeWorklogJson(path.join(deferredSyncDir(), batchId + '.refs-damaged'), {})
+    } else if (problem === 'legacy archive snapshot' || problem === 'stale archive snapshot') {
+      const oldArchive = batchId + '.damaged'
+      writeWorklogJson(path.join(deferredSyncDir(), oldArchive), {})
+      writeWorklogJson(path.join(deferredSyncDir(), eventId + '.damaged'), {})
+      writeWorklogJson(metadata, problem === 'legacy archive snapshot' ? [] : { refs: [], archives: [oldArchive] })
+    } else if (problem === 'directory') {
+      fs.mkdirSync(metadata, { recursive: true, mode: 0o700 })
+      fs.writeFileSync(path.join(metadata, 'preserved.txt'), 'diagnostic evidence')
+    } else {
+      writeWorklogJson(metadata, [])
+      fs.writeFileSync(metadata, '[')
+    }
+    const validId = '00000000-0000-7000-8000-444444444444'
+    const validEvent = '00000000-0000-7000-8000-333333333333'
+    const validPath = path.join(spoolIncomingDir(), validEvent + '.json')
+    writeWorklogJson(validPath, { eventId: validEvent, sessionId: 'synthetic-session', occurredAt, destination: { visibility: 'internal' } })
+    writeWorklogJson(path.join(deferredSyncDir(), validId + '.json'), {
+      batchId: validId, origin: endpoint, refs: [{ file: path.basename(validPath), hash: sha256Hex(fs.readFileSync(validPath)) }],
+    })
+
+    expect(status()).toMatchObject({ queued: 0, damagedReceiptRefsInvalid: true, heldByDamagedReceipt: 2 })
+    fetchMock.mockResolvedValueOnce(Response.json({ batchId: validId, status: 'ingested', eventCount: 1, skippedCount: 0 }))
+    await runWorklogSync()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fs.existsSync(validPath)).toBe(false)
+    expect(fs.existsSync(eventPath)).toBe(true)
+    expect(status()).toMatchObject({ queued: 0, damagedReceiptRefsInvalid: false, heldByDamagedReceipt: 1 })
+    if (problem === 'directory') {
+      const archives = fs.readdirSync(deferredSyncDir(), { withFileTypes: true })
+      const preserved = archives.find(entry => entry.isDirectory() && entry.name.endsWith('.refs-damaged'))
+      expect(preserved).toBeDefined()
+      expect(fs.readFileSync(path.join(deferredSyncDir(), preserved!.name, 'preserved.txt'), 'utf8')).toBe('diagnostic evidence')
+    }
+
+    const freshId = '00000000-0000-7000-8000-555555555555'
+    writeWorklogJson(path.join(spoolIncomingDir(), freshId + '.json'), {
+      eventId: freshId, sessionId: 'synthetic-session', occurredAt, destination: { visibility: 'internal' },
+    })
+    fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+    await runWorklogSync()
+    const post = fetchMock.mock.calls[1][1]
+    expect(JSON.parse(gunzipSync(post?.body as Uint8Array).toString()).eventId).toBe(freshId)
+  })
+
+  it('allows archive cleanup without holding unrelated queued work', async () => {
+    const oldReceipt = path.join(deferredSyncDir(), batchId + '.damaged')
+    writeWorklogJson(oldReceipt, {})
+    // Start with a valid index from before archive history was recorded separately.
+    writeWorklogJson(path.join(deferredSyncDir(), 'damaged-event-refs.json'), {
+      refs: [path.basename(eventPath)], archiveDigest: sha256Hex(Buffer.from(JSON.stringify([path.basename(oldReceipt)]))),
+    })
+    await runWorklogSync()
+    expect(status()).toMatchObject({ heldByDamagedReceipt: 1, damagedReceiptRefsInvalid: false, damagedReceipts: 1 })
+    fs.unlinkSync(oldReceipt)
+
+    const freshId = '00000000-0000-7000-8000-555555555555'
+    writeWorklogJson(path.join(spoolIncomingDir(), freshId + '.json'), {
+      eventId: freshId, sessionId: 'synthetic-session', occurredAt, destination: { visibility: 'internal' },
+    })
+    expect(status()).toMatchObject({ queued: 1, heldByDamagedReceipt: 1, damagedReceiptRefsInvalid: false, damagedReceipts: 0 })
+    fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+    await runWorklogSync()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const post = fetchMock.mock.calls[0][1]
+    expect(JSON.parse(gunzipSync(post?.body as Uint8Array).toString()).eventId).toBe(freshId)
+    expect(fs.existsSync(eventPath)).toBe(true)
+  })
+
+  it.each(['read error', 'invalid JSON', 'digest mismatch'])('preserves the hold list after an archive history %s', async problem => {
+    const root = deferredSyncDir()
+    const historyDir = path.join(root, 'archive-history')
+    const names = Array.from({ length: 300 }, (_, index) =>
+      '00000000-0000-7000-8000-' + index.toString(16).padStart(12, '0') + '.damaged')
+    for (const name of names) {
+      writeWorklogJson(path.join(historyDir, sha256Hex(Buffer.from(JSON.stringify([name]))) + '.json'), [name])
+    }
+    const metadata = path.join(root, 'damaged-event-refs.json')
+    writeWorklogJson(metadata, { refs: [path.basename(eventPath)], archiveDigest: sha256Hex(Buffer.from(JSON.stringify(names))) })
+    const before = fs.readFileSync(metadata, 'utf8')
+    const freshId = '00000000-0000-7000-8000-555555555555'
+    writeWorklogJson(path.join(spoolIncomingDir(), freshId + '.json'), {
+      eventId: freshId, sessionId: 'synthetic-session', occurredAt, destination: { visibility: 'internal' },
+    })
+    const legacyRecord = path.join(historyDir, fs.readdirSync(historyDir)[0])
+    const originalRecord = fs.readFileSync(legacyRecord)
+    const open = fs.openSync
+    const failure = problem === 'read error' ? jest.spyOn(fs, 'openSync').mockImplementation((...args) => {
+      if (String(args[0]).includes('/archive-history/')) throw Object.assign(new Error('temporary failure'), { code: 'EIO' })
+      return Reflect.apply(open, fs, args)
+    }) : undefined
+    if (problem === 'invalid JSON') fs.writeFileSync(legacyRecord, '[')
+    if (problem === 'digest mismatch') fs.writeFileSync(legacyRecord, '[]')
+    try {
+      await expect(runWorklogSync()).rejects.toThrow('Worklog archive history is unavailable; new uploads were paused')
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(fs.readFileSync(metadata, 'utf8')).toBe(before)
+      expect(status()).toMatchObject({
+        archiveHistoryUnavailable: true, damagedReceiptRefsInvalid: false, pausedByArchiveHistory: 2, queued: 0, heldByDamagedReceipt: 0,
+      })
+      const logEntry = JSON.parse(fs.readFileSync(syncErrorsPath(), 'utf8').trim())
+      expect(logEntry.error).toBe('archive_history_unavailable')
+    } finally {
+      failure?.mockRestore()
+      if (!failure) fs.writeFileSync(legacyRecord, originalRecord)
+    }
+    expect(status()).toMatchObject({ archiveHistoryUnavailable: false, queued: 1, heldByDamagedReceipt: 1 })
+    fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+    await runWorklogSync()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(gunzipSync(fetchMock.mock.calls[0][1]?.body as Uint8Array).toString()).eventId).toBe(freshId)
+    const files = fs.readdirSync(historyDir)
+    expect(files.length).toBeLessThanOrEqual(256)
+    expect(files.every(file => /^bucket-[0-9a-f]{2}\.json$/.test(file))).toBe(true)
+    expect(fs.readFileSync(metadata, 'utf8')).toBe(before)
+  })
+
+  it('logs missing history independently of a receipt failure and leaves the hold index unchanged', async () => {
+    const root = deferredSyncDir()
+    const metadata = path.join(root, 'damaged-event-refs.json')
+    const archive = batchId + '.damaged'
+    writeWorklogJson(path.join(root, archive), {})
+    writeWorklogJson(metadata, {
+      refs: [path.basename(eventPath)], archiveDigest: sha256Hex(Buffer.from(JSON.stringify([archive]))),
+    })
+    await runWorklogSync()
+    const before = fs.readFileSync(metadata, 'utf8')
+    fs.unlinkSync(path.join(root, archive))
+    const historyDir = path.join(root, 'archive-history')
+    const piece = path.join(historyDir, fs.readdirSync(historyDir)[0])
+    const backup = fs.readFileSync(piece)
+    fs.unlinkSync(piece)
+    const otherId = '00000000-0000-7000-8000-555555555555'
+    const otherPath = path.join(spoolIncomingDir(), otherId + '.json')
+    writeWorklogJson(otherPath, {
+      eventId: otherId, sessionId: 'synthetic-session', occurredAt, destination: { visibility: 'internal' },
+    })
+    writeWorklogJson(syncStatePath(), {
+      origin: endpoint, batchId: otherId, refs: [{ file: path.basename(otherPath), hash: sha256Hex(fs.readFileSync(otherPath)) }],
+    })
+
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 401 }))
+    await expect(runWorklogSync()).rejects.toThrow('HTTP 401')
+    expect(fs.readFileSync(metadata, 'utf8')).toBe(before)
+    expect(status()).toMatchObject({ archiveHistoryUnavailable: true, damagedReceiptRefsInvalid: false })
+    const errors = fs.readFileSync(syncErrorsPath(), 'utf8').trim().split('\n').map(line => JSON.parse(line).error)
+    expect(errors).toEqual(['archive_history_unavailable', 'sync_failed'])
+
+    fs.writeFileSync(piece, backup)
+    fetchMock.mockResolvedValueOnce(Response.json({ batchId: otherId, status: 'ingested', eventCount: 1, skippedCount: 0 }))
+    await runWorklogSync()
+    expect(fs.existsSync(otherPath)).toBe(false)
+    expect(fs.existsSync(eventPath)).toBe(true)
+    expect(status()).toMatchObject({ archiveHistoryUnavailable: false, heldByDamagedReceipt: 1 })
+  })
+
+  it('recognizes an interrupted archive append without rebuilding the hold list', async () => {
+    const root = deferredSyncDir()
+    const archive = batchId + '.damaged'
+    writeWorklogJson(path.join(root, archive), {})
+    const metadata = path.join(root, 'damaged-event-refs.json')
+    writeWorklogJson(metadata, {
+      refs: [path.basename(eventPath)],
+      archiveDigest: sha256Hex(Buffer.from('[]')),
+      pendingArchive: archive,
+    })
+    const freshId = '00000000-0000-7000-8000-555555555555'
+    writeWorklogJson(path.join(spoolIncomingDir(), freshId + '.json'), {
+      eventId: freshId, sessionId: 'synthetic-session', occurredAt, destination: { visibility: 'internal' },
+    })
+    fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+    await runWorklogSync()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(gunzipSync(fetchMock.mock.calls[0][1]?.body as Uint8Array).toString()).eventId).toBe(freshId)
+    expect(JSON.parse(fs.readFileSync(metadata, 'utf8'))).toEqual({
+      refs: [path.basename(eventPath)], archiveDigest: sha256Hex(Buffer.from(JSON.stringify([archive]))),
+    })
+  })
+
+  it('keeps the hold index readable after recovering an archive list larger than one MiB', async () => {
+    const archives = Array.from({ length: 25_000 }, (_, index) =>
+      '00000000-0000-7000-8000-' + index.toString(16).padStart(12, '0') + '.damaged')
+    const metadata = path.join(deferredSyncDir(), 'damaged-event-refs.json')
+    writeWorklogJson(metadata, { refs: [], archives })
+    expect(fs.statSync(metadata).size).toBeGreaterThan(1024 * 1024)
+    const fakeArchives = archives.map(name => ({ name, isFile: () => true }))
+    const realReaddir = fs.readdirSync
+    jest.spyOn(fs, 'readdirSync').mockImplementation((...args) => {
+      const entries = Reflect.apply(realReaddir, fs, args)
+      const options = args[1]
+      return String(args[0]).endsWith('/worklog/sync-deferred') &&
+          options && typeof options === 'object' && 'withFileTypes' in options && options.withFileTypes
+        ? [...entries, ...fakeArchives] : entries
+    })
+    await runWorklogSync()
+    expect(fs.statSync(metadata).size).toBeLessThan(1024)
+    expect(status()).toMatchObject({ damagedReceiptRefsInvalid: false, heldByDamagedReceipt: 1 })
+
+    const freshId = '00000000-0000-7000-8000-555555555555'
+    writeWorklogJson(path.join(spoolIncomingDir(), freshId + '.json'), {
+      eventId: freshId, sessionId: 'synthetic-session', occurredAt, destination: { visibility: 'internal' },
+    })
+    fetchMock.mockResolvedValueOnce(acceptBatch(batchId))
+    await runWorklogSync()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const post = fetchMock.mock.calls[0][1]
+    expect(JSON.parse(gunzipSync(post?.body as Uint8Array).toString()).eventId).toBe(freshId)
+  })
+
+  it('reports retained events with an unverified previous-boot capture time separately from the queue', async () => {
+    const serverTime = Date.now()
+    jest.spyOn(worklogClock, 'readCaptureClock').mockReturnValue({ bootId: 'current', elapsedMs: 2000 })
+    writeWorklogJson(eventPath, {
+      eventId, sessionId: 'synthetic-session',
+      occurredAt: new Date(serverTime - 35 * 24 * 60 * 60_000).toISOString(),
+      captureClock: { bootId: 'previous', elapsedMs: 1000 },
+      destination: { visibility: 'internal' },
+    })
+    jest.mocked(worklogAccount.fetchWorklogIdentity).mockResolvedValue({ userId: 'user-a', tokenId: 'token-a', serverTime })
+    await runWorklogSync()
+    expect(fs.existsSync(eventPath)).toBe(true)
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(status()).toMatchObject({ queued: 0, heldForUnverifiedTime: 1 })
+  })
+
+  it('reports identity, tenant quota and receipt retry waits with their scope', () => {
+    const start = Date.now()
+    const sample = { bootId: 'status-clock', elapsedMs: 1000 }
+    jest.spyOn(worklogClock, 'readCaptureClock').mockReturnValue(sample)
+    worklogClock.observeServerClock(dir, start, sample)
+    const root = path.dirname(deferredSyncDir())
+    writeWorklogJson(path.join(root, 'identity-retry.json'), {
+      origin: endpoint, bootId: sample.bootId, retryElapsedAt: sample.elapsedMs + 5 * 60_000, delay: 5 * 60_000,
+    })
+    writeWorklogJson(path.join(root, 'tenant-cooldowns-server.json'), {
+      clock: 'server', deadlines: { 'tenant:tenant-a': start + 2 * 60 * 60_000, 'tenant:expired': start - 1 },
+    })
+    writeWorklogJson(path.join(deferredSyncDir(), batchId + '.json'), {
+      origin: endpoint, batchId, retryServerAt: start + 10 * 60_000,
+      closeBatchId: batchId, closeRetryAt: start + 15 * 60_000,
+    })
+    writeWorklogJson(syncStatePath(), {
+      origin: 'https://different.example.test', batchId: eventId, retryServerAt: start + 60_000,
+    })
+    const isoAfter = (minutes: number) => new Date(start + minutes * 60_000).toISOString()
+    expect(status()).toMatchObject({
+      nextRetryAt: isoAfter(5),
+      retryWaits: {
+        identity: isoAfter(5),
+        identityClockUnavailable: false,
+        identityWaitRestartsOnSync: false,
+        tenantQuotas: [{ scope: 'tenant:tenant-a', retryAt: isoAfter(120) }],
+        batches: [
+          { batchId, operation: 'batch', retryAt: isoAfter(10) },
+          { batchId, operation: 'close', retryAt: isoAfter(15) },
+        ],
+      },
+    })
+  })
+
+  it('does not present stale server deadlines as pending after reboot', () => {
+    const start = Date.now()
+    const day = 24 * 60 * 60_000
+    const first = { bootId: 'before', elapsedMs: 1000 }
+    const capture = jest.spyOn(worklogClock, 'readCaptureClock').mockReturnValue(first)
+    worklogClock.observeServerClock(dir, start, first)
+    const root = path.dirname(deferredSyncDir())
+    const origin = 'https://dev-api.ai-support-agent.com'
+    const retryAt = start + 7200_000
+    writeWorklogJson(endpointPath(), { apiUrl: origin })
+    writeWorklogJson(path.join(root, 'sync-retry.json'), { origin, clock: 'server', attempts: 1, retryAt })
+    writeWorklogJson(path.join(root, 'tenant-cooldowns-server.json'), { clock: 'server', deadlines: { 'tenant:tenant-a': retryAt } })
+    writeWorklogJson(path.join(deferredSyncDir(), batchId + '.json'), { origin, batchId, retryServerAt: retryAt })
+    writeWorklogJson(path.join(root, 'transcript-state', 'a'.repeat(64) + '.json'), {
+      origin, clock: 'server', stage: 'complete', digest: 'b'.repeat(64), uploadId: batchId,
+      startedAt: start, lastStartedAt: start, retryAt, attempts: 1, conflicts: 0, unavailable: 0,
+    })
+    expect(status().nextRetryAt).toBe(new Date(retryAt).toISOString())
+    const afterReboot = { bootId: 'after', elapsedMs: 1000 }
+    capture.mockReturnValue(afterReboot)
+    jest.spyOn(Date, 'now').mockReturnValue(start + day)
+    expect(status()).toMatchObject({
+      nextRetryAt: null, retryWaits: { serverTimeUnverified: true, sync: null, tenantQuotas: [], batches: [], transcripts: [] },
+    })
+    worklogClock.observeServerClock(dir, start + day, afterReboot)
+    expect(status()).toMatchObject({ nextRetryAt: null, retryWaits: { serverTimeUnverified: false } })
+  })
+
+  it('reports an identity wait as a duration until the rebooted device has a current server clock', async () => {
+    const start = Date.now()
+    const day = 24 * 60 * 60_000
+    const capture = jest.spyOn(worklogClock, 'readCaptureClock').mockReturnValue({ bootId: 'before', elapsedMs: 1000 })
+    worklogClock.observeServerClock(dir, start, { bootId: 'before', elapsedMs: 1000 })
+    jest.mocked(worklogAccount.fetchWorklogIdentity).mockRejectedValueOnce(new TransientWorklogError('Identity rate limited', '7200'))
+    await expect(runWorklogSync()).rejects.toThrow('Identity rate limited')
+    jest.spyOn(Date, 'now').mockReturnValue(start + day)
+    capture.mockReturnValue({ bootId: 'after', elapsedMs: 10_000 })
+    expect(status()).toMatchObject({
+      nextRetryAt: null,
+      retryWaits: { identity: null, identityRemainingMs: 7200_000, identityWaitRestartsOnSync: true },
+    })
+    await runWorklogSync()
+    capture.mockReturnValue({ bootId: 'after', elapsedMs: 70_000 })
+    expect(status()).toMatchObject({
+      nextRetryAt: null,
+      retryWaits: { identity: null, identityRemainingMs: 7140_000, identityWaitRestartsOnSync: false },
+    })
+  })
+
+  it('reports transcript retry deadlines and counts for the current supported destination', () => {
+    const now = Date.now()
+    const origin = 'https://dev-api.ai-support-agent.com'
+    const capture = { bootId: 'transcript-status', elapsedMs: 1000 }
+    jest.spyOn(worklogClock, 'readCaptureClock').mockReturnValue(capture)
+    worklogClock.observeServerClock(dir, now, capture)
+    writeWorklogJson(endpointPath(), { apiUrl: origin })
+    const retryAt = now + 7200_000
+    writeWorklogJson(path.join(dir, 'worklog', 'transcript-state', 'a'.repeat(64) + '.json'), {
+      origin, clock: 'server', stage: 'complete', digest: 'b'.repeat(64), uploadId: batchId,
+      startedAt: now, lastStartedAt: now, retryAt, attempts: 1, conflicts: 0, unavailable: 0,
+    })
+    const otherStates = [
+      { origin: 'https://api.ai-support-agent.com' },
+      { origin, destination: { visibility: 'tenant', subjectTenantCode: 'tenant-a' } },
+    ]
+    for (const [index, other] of otherStates.entries()) {
+      writeWorklogJson(path.join(dir, 'worklog', 'transcript-state', String(index).repeat(64) + '.json'), {
+        clock: 'server', stage: 'complete', digest: 'b'.repeat(64), uploadId: batchId,
+        startedAt: now, lastStartedAt: now, retryAt: now + 60_000, attempts: 1, conflicts: 0, unavailable: 0, ...other,
+      })
+    }
+    const open = fs.openSync
+    const reads = new Map<string, number>()
+    jest.spyOn(fs, 'openSync').mockImplementation((...args) => {
+      const filename = String(args[0])
+      if (filename.includes('/transcript-state/')) reads.set(filename, (reads.get(filename) ?? 0) + 1)
+      return Reflect.apply(open, fs, args)
+    })
+    expect(status()).toMatchObject({
+      nextRetryAt: new Date(retryAt).toISOString(),
+      retryWaits: { transcripts: [{ stage: 'complete', retryAt: new Date(retryAt).toISOString() }] },
+      transcripts: { waiting: 1, ready: 0, failed: 0 },
+    })
+    expect([...reads.values()]).toEqual([1, 1, 1])
+  })
+
+  it.each([0, 1])('omits a transcript retry at or after expiration (offset %i)', offset => {
+    const now = Date.now()
+    const origin = 'https://dev-api.ai-support-agent.com'
+    const capture = { bootId: 'transcript-status', elapsedMs: 1000 }
+    const readClock = jest.spyOn(worklogClock, 'readCaptureClock').mockReturnValue(capture)
+    worklogClock.observeServerClock(dir, now, capture)
+    writeWorklogJson(endpointPath(), { apiUrl: origin })
+    const expiresAt = now + 60 * 60_000
+    const startedAt = expiresAt - 30 * 24 * 60 * 60_000
+    writeWorklogJson(path.join(dir, 'worklog', 'transcript-state', 'a'.repeat(64) + '.json'), {
+      origin, clock: 'server', stage: 'poll', digest: 'b'.repeat(64), uploadId: batchId,
+      startedAt, lastStartedAt: startedAt, retryAt: expiresAt + offset, attempts: 1, conflicts: 0, unavailable: 0,
+    })
+    const expected = {
+      nextRetryAt: null, retryWaits: { transcripts: [] },
+      transcripts: { waiting: 0, expiresBeforeRetry: 1, ready: 0, failed: 0 },
+    }
+    expect(status()).toMatchObject(expected)
+    readClock.mockReturnValue({ bootId: 'after-reboot', elapsedMs: 1000 })
+    expect(status()).toMatchObject(expected)
+  })
+
+  it('reports a server retry deadline longer than an hour even after a wall-clock jump', async () => {
+    const start = Date.now()
+    const sample = { bootId: 'test-status-clock', elapsedMs: 1000 }
+    const capture = jest.spyOn(worklogClock, 'readCaptureClock').mockReturnValue(sample)
+    jest.mocked(worklogAccount.fetchWorklogIdentity).mockResolvedValue({ userId: 'user-a', tokenId: 'token-a', serverTime: start })
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': '7200' } }))
+    await expect(runWorklogSync()).rejects.toThrow('HTTP 429')
+    jest.spyOn(Date, 'now').mockReturnValue(start + 24 * 60 * 60_000)
+    expect(status().nextRetryAt).toBe(new Date(start + 7200_000).toISOString())
+    capture.mockReturnValue({ ...sample, elapsedMs: sample.elapsedMs + 7200_000 })
+    expect(status().nextRetryAt).toBeNull()
   })
 
   it('backs off a failed identity lookup using elapsed time even after the wall clock jumps', async () => {
