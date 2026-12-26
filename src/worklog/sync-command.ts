@@ -22,7 +22,9 @@ import { pruneWorklogSpool, withinWorklogSendAge, WORKLOG_EVENT_FILE } from './s
 import { acknowledgeTranscriptEvent, listTranscriptEvidence, markTranscriptEvidenceGap } from './transcript-evidence'
 import { prepareWorklogTranscript } from './transcript-preparation'
 import { syncWorklogTranscripts } from './transcript-sync'
-import { damagedRefsPath, readDamagedReceiptRefs } from './unsent-records'
+import {
+  damagedReceiptState, damagedRefsPath, rememberDamagedArchives, writeDamagedReceiptRefs,
+} from './unsent-records'
 import { uuidv7, UUID_V7_PATTERN } from './uuidv7'
 import {
   appendJsonLine, deferredSyncDir, deferredSyncReceipts, endpointPath, ensureWorklogDir, isPlainObject, readSmallJsonFile,
@@ -83,6 +85,12 @@ class InvalidWorklogReceipt extends Error {
   }
 }
 
+class WorklogArchiveHistoryUnavailable extends Error {
+  constructor() {
+    super('Worklog archive history is unavailable; new uploads were paused')
+  }
+}
+
 class WorklogClockSkewError extends TransientWorklogError {}
 class WorklogBatchIdExpiredError extends WorklogClockSkewError {}
 class WorklogRateLimitError extends TransientWorklogError {}
@@ -94,10 +102,12 @@ function quotaScope(headers: DestinationHeaders): string {
     : 'internal'
 }
 
-function tenantCooldowns(configDir: string, now: () => number) {
-  const serverTime = now()
-  const file = path.join(worklogDir(configDir), 'tenant-cooldowns-server.json')
-  const stored = readSmallJsonFile(file)
+function tenantCooldownPath(configDir: string): string {
+  return path.join(worklogDir(configDir), 'tenant-cooldowns-server.json')
+}
+
+export function readTenantWorklogCooldowns(configDir: string, serverTime: number): Map<string, number> {
+  const stored = readSmallJsonFile(tenantCooldownPath(configDir))
   const values = new Map<string, number>()
   if (stored.status === 'ok' && isPlainObject(stored.value) &&
       stored.value.clock === 'server' && isPlainObject(stored.value.deadlines)) {
@@ -105,6 +115,11 @@ function tenantCooldowns(configDir: string, now: () => number) {
       if (typeof until === 'number' && Number.isFinite(until) && until > serverTime) values.set(scope, until)
     }
   }
+  return values
+}
+
+function tenantCooldowns(configDir: string, now: () => number) {
+  const values = readTenantWorklogCooldowns(configDir, now())
   return {
     waiting(headers: DestinationHeaders) {
       return (values.get(quotaScope(headers)) ?? 0) > now()
@@ -112,7 +127,7 @@ function tenantCooldowns(configDir: string, now: () => number) {
     defer(headers: DestinationHeaders, error: WorklogTenantQuotaError) {
       const serverTime = now()
       values.set(quotaScope(headers), serverTime + Math.max(5 * 60_000, retryAfterMs(error.retryAfter, serverTime)))
-      writeWorklogJson(file, { clock: 'server', deadlines: Object.fromEntries(values) })
+      writeWorklogJson(tenantCooldownPath(configDir), { clock: 'server', deadlines: Object.fromEntries(values) })
     },
   }
 }
@@ -328,6 +343,24 @@ function finishEvents(
     if (rejected) fs.renameSync(source, path.join(rejectedDir, ref.file))
     else fs.unlinkSync(source)
   }
+}
+
+export function readWorklogReceiptRetryWaits(configDir: string, origin: string, now: number) {
+  const waits: Array<{ batchId: string; operation: 'batch' | 'close'; retryAt: number }> = []
+  for (const file of [syncStatePath(configDir), ...deferredSyncReceipts(configDir)]) {
+    const result = readSmallJsonFile(file)
+    if (result.status !== 'ok' || !isPlainObject(result.value) || result.value.origin !== origin) continue
+    const { batchId, retryServerAt, closeBatchId, closeRetryAt } = result.value
+    if (typeof batchId === 'string' && UUID.test(batchId) &&
+        typeof retryServerAt === 'number' && Number.isSafeInteger(retryServerAt) && retryServerAt > now) {
+      waits.push({ batchId, operation: 'batch', retryAt: retryServerAt })
+    }
+    if (typeof closeBatchId === 'string' && UUID.test(closeBatchId) &&
+        typeof closeRetryAt === 'number' && Number.isSafeInteger(closeRetryAt) && closeRetryAt > now) {
+      waits.push({ batchId: closeBatchId, operation: 'close', retryAt: closeRetryAt })
+    }
+  }
+  return waits
 }
 
 async function acknowledge(configDir: string, apiUrl: string, credential: WorklogCredential, receiptPath: string, deferredRefs: Set<string>, cooldowns: ReturnType<typeof tenantCooldowns>, deferred = false, claimPoll = () => true): Promise<boolean> {
@@ -698,17 +731,35 @@ function linuxUptimeMs(): number | undefined {
 async function synchronizeQueue(configDir: string, apiUrl: string, retryFailed: boolean, credential: WorklogCredential, now: () => number): Promise<void> {
   const { token, tokenId, serverTime } = credential
   const cooldowns = tenantCooldowns(configDir, now)
-  const savedRefs = readDamagedReceiptRefs(configDir)
-  const held = savedRefs ?? new Set(eventFiles(configDir))
+  const { history, archives, refs: savedRefs, pendingArchive } = damagedReceiptState(configDir)
+  if (!history) {
+    // Record the pause before receipt or transcript processing can fail separately.
+    appendJsonLine(syncErrorsPath(configDir), { timestamp: new Date().toISOString(), error: 'archive_history_unavailable' })
+  }
+  const held = savedRefs ?? new Set<string>()
   // If the hold list was damaged, any existing event might already have been sent.
   // Recreate the hold before processing healthy receipts or allowing new sends.
-  if (!savedRefs) writeWorklogJson(damagedRefsPath(configDir), [...held])
+  if (history) {
+    if (!savedRefs) {
+      for (const event of eventFiles(configDir)) held.add(event)
+      const refsPath = damagedRefsPath(configDir)
+      if (fs.lstatSync(refsPath, { throwIfNoEntry: false })) {
+        // Leave a recovery signal even if the process stops before recreating the index.
+        const archive = uuidv7(serverTime) + '.refs-damaged'
+        fs.renameSync(refsPath, path.join(deferredSyncDir(configDir), archive))
+        archives.push(archive)
+      }
+    }
+    rememberDamagedArchives(configDir, history, archives)
+    if (!savedRefs || pendingArchive) writeDamagedReceiptRefs(configDir, held, history)
+  }
   const deferredRefs = new Set(held)
   const acknowledgeOrIsolate = async (file: string, deferred = false, claimPoll?: () => boolean): Promise<boolean> => {
     try {
       return await acknowledge(configDir, apiUrl, credential, file, deferredRefs, cooldowns, deferred, claimPoll)
     } catch (error) {
       if (!(error instanceof InvalidWorklogReceipt)) throw error
+      if (!history) return true
       const incoming = eventFiles(configDir)
       const present = new Set(incoming)
       for (const ref of held) if (!present.has(ref)) held.delete(ref)
@@ -717,9 +768,12 @@ async function synchronizeQueue(configDir: string, apiUrl: string, retryFailed: 
       for (const ref of error.refs?.map(ref => ref.file) ?? incoming) {
         if (present.has(ref)) held.add(ref)
       }
-      writeWorklogJson(damagedRefsPath(configDir), [...held])
+      const archive = uuidv7(serverTime) + '.damaged'
+      writeDamagedReceiptRefs(configDir, held, history, archive)
+      rememberDamagedArchives(configDir, history, [archive])
       for (const ref of held) deferredRefs.add(ref)
-      fs.renameSync(file, path.join(deferredSyncDir(configDir), uuidv7(serverTime) + '.damaged'))
+      fs.renameSync(file, path.join(deferredSyncDir(configDir), archive))
+      writeDamagedReceiptRefs(configDir, held, history)
       return true
     }
   }
@@ -734,6 +788,7 @@ async function synchronizeQueue(configDir: string, apiUrl: string, retryFailed: 
     .sort((first, second) => first.modifiedAt - second.modifiedAt)
   if (!(await acknowledgeOrIsolate(syncStatePath(configDir)))) {
     await syncWorklogTranscripts(apiUrl, token, [], configDir, { pollOnly: true, tokenId, now })
+    if (!history) throw new WorklogArchiveHistoryUnavailable()
     return
   }
   // Only a receipt that reaches a network request consumes the deferred poll for this run.
@@ -752,13 +807,14 @@ async function synchronizeQueue(configDir: string, apiUrl: string, retryFailed: 
       if (attempted && fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) fs.utimesSync(file, checkedAt, checkedAt)
     }
   }
-  const denied = await sendQueuedEvents(configDir, apiUrl, credential, deferredRefs, cooldowns)
+  const denied = history ? await sendQueuedEvents(configDir, apiUrl, credential, deferredRefs, cooldowns) : undefined
   const candidates = listTranscriptEvidence(configDir, serverTime).map(({ sessionId, transcriptPath, evidence }) => ({
     tool: evidence.tool,
     sessionId,
     prepare: () => prepareWorklogTranscript({ evidence, origin: apiUrl, sessionId, transcriptPath, now: serverTime }),
   }))
   await syncWorklogTranscripts(apiUrl, token, candidates, configDir, { retryFailed, tokenId, now })
+  if (!history) throw new WorklogArchiveHistoryUnavailable()
   if (denied) throw denied
 }
 
@@ -815,7 +871,9 @@ export async function runWorklogSync(options: { retryFailed?: boolean } = {}): P
   try {
     await sync(configDir, options.retryFailed === true)
   } catch (error) {
-    appendJsonLine(syncErrorsPath(configDir), { timestamp: new Date().toISOString(), error: 'sync_failed' })
+    if (!(error instanceof WorklogArchiveHistoryUnavailable)) {
+      appendJsonLine(syncErrorsPath(configDir), { timestamp: new Date().toISOString(), error: 'sync_failed' })
+    }
     throw error
   } finally {
     release()
