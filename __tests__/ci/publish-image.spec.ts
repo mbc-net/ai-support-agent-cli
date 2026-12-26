@@ -556,7 +556,7 @@ describe('ci-cd.yml: タグ run の再実行可能性', () => {
       expect(step.env?.PUBLISHED).toBe(`\${{ steps.${guard.id}.outputs.skip }}`)
     })
 
-    it('semver は npm ci 済みのリポジトリの node_modules から解決する（lockfile で 7.7.4 に固定）', () => {
+    it('semver は npm ci 済みのリポジトリの node_modules から解決する（lockfile で 7.8.6 に固定）', () => {
       const step = tagStep()
       expect(step.env?.NODE_PATH).toBeUndefined()
       expect(String(step.run)).not.toMatch(/npm (install|i) /)
@@ -567,7 +567,7 @@ describe('ci-cd.yml: タグ run の再実行可能性', () => {
       // dev 依存（semver は devDependencies）を落とすと解決できない。
       expect(String(all[ci].run)).not.toMatch(/--omit|--production|--only/)
       const lockfile = JSON.parse(readFileSync(join(__dirname, '..', '..', 'package-lock.json'), 'utf8'))
-      expect(lockfile.packages['node_modules/semver']?.version).toBe('7.7.4')
+      expect(lockfile.packages['node_modules/semver']?.version).toBe('7.8.6')
       const pkg = JSON.parse(readFileSync(join(__dirname, '..', '..', 'package.json'), 'utf8'))
       expect({ ...pkg.dependencies, ...pkg.devDependencies }.semver).toBeDefined()
       // スクリプトの位置から require('semver') すると、リポジトリ直下の node_modules に解決される。
