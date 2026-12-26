@@ -25,7 +25,7 @@ npm test
 
 ### Prerequisites
 
-- Node.js >= 20.0.0
+- Node.js 26.15.1 LTS (see `.nvmrc`)
 - npm
 
 ## Making Changes

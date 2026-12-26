@@ -78,18 +78,18 @@ RUN git config --system core.pager cat
 # Layer 1b: Node.js runtime + the `node` user (mirrors the former node:24 base)
 # =============================================================================
 # The image used to be `FROM node:24-slim`. Ubuntu 26.04's own nodejs package
-# is Node 22, so Node 24 is installed from the official nodejs.org release
-# tarball into /usr/local exactly like the node:24 images do: node/npm/npx/
-# corepack end up in /usr/local/bin and npm's global prefix stays /usr/local
+# is Node 22, so Node 26 is installed from the official nodejs.org release
+# tarball into /usr/local. node, npm and npx end up in /usr/local/bin
+# and npm's global prefix stays /usr/local
 # (Layer 6 and src/docker/docker-utils.ts rely on
 # /usr/local/lib/node_modules/@ai-support-agent/cli). Pinned and verified: the
 # SHA-256 values are the ones published in nodejs.org's SHASUMS256.txt for
 # this release and were cross-checked by downloading and hashing each tarball.
 # NODE_VERSION / YARN_VERSION are exported like the node images do, and Yarn
 # classic is installed because the node:24 images shipped it.
-ARG NODE_VERSION=24.22.2
-ARG NODE_SHA256_X64=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
-ARG NODE_SHA256_ARM64=eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8
+ARG NODE_VERSION=26.15.1
+ARG NODE_SHA256_X64=382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae
+ARG NODE_SHA256_ARM64=47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420
 ARG YARN_VERSION=1.22.22
 ENV NODE_VERSION=${NODE_VERSION} YARN_VERSION=${YARN_VERSION}
 RUN ARCH=$(dpkg --print-architecture) \
