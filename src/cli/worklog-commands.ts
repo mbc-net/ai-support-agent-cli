@@ -2,7 +2,7 @@ import { Command } from 'commander'
 import { createInterface } from 'node:readline/promises'
 
 import { getConfigDir } from '../config-manager'
-import { runWorklogArtifactAdd, runWorklogArtifactStatus, type WorklogArtifactAddOptions } from '../worklog/artifact-add-command'
+import { runWorklogArtifactAttach, runWorklogArtifactAdd, runWorklogArtifactStatus, type WorklogArtifactAddOptions } from '../worklog/artifact-add-command'
 import { readWorklogRepository } from '../worklog/git-repository'
 import { runWorklogHook } from '../worklog/hook-command'
 import { worklogHookNotice } from '../worklog/hook-notice'
@@ -86,6 +86,12 @@ export function registerWorklogCommands(program: Command): void {
     .option('--unchecked', 'Acknowledge that the PDF contents are unchecked')
     .option('--yes', 'Confirm the selected file and destination')
     .action((options: WorklogArtifactAddOptions) => reportFailure(() => runWorklogArtifactAdd(options, {
+      configDir: getConfigDir(), cwd: process.cwd(), confirm: confirmRepository,
+      out: line => process.stdout.write(`${line}\n`),
+    }))())
+  artifact.command('attach <candidate-id>')
+    .description('Review and submit a PDF suggested by a Codex work log')
+    .action((id: string) => reportFailure(() => runWorklogArtifactAttach(id, {
       configDir: getConfigDir(), cwd: process.cwd(), confirm: confirmRepository,
       out: line => process.stdout.write(`${line}\n`),
     }))())

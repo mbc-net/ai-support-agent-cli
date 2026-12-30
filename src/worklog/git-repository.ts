@@ -76,7 +76,7 @@ export function isRepositoryCertain(cwd: string, { repoRoot, gitRemoteUnknown }:
 }
 
 /** True only when no parent directory has a `.git`. Does not use Git, which may have failed. */
-function isOutsideGit(cwd: string): boolean {
+export function isOutsideGit(cwd: string): boolean {
   try {
     let directory = fs.realpathSync.native(cwd)
     for (;;) {
