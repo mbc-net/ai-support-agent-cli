@@ -5,6 +5,7 @@ import * as path from 'path'
 import { getConfigDir } from '../config-manager'
 import { addSkippedGitLinks, collectGitLinks, type GitLinks } from './artifact-git-link'
 import { artifactsEnabled, beginArtifactReply, collectArtifactLinks, type CollectedArtifactLinks, forgetArtifactState } from './artifact-transcript'
+import { collectCodexPdfs, type PdfSuggestion } from './artifact-pdf'
 import { limitCwdLabel, worklogCwdLabel } from './cwd-label'
 import { decideDestination, type DestinationDecision, loadDestinationSources, type ResolveDestinationInput, resolveEarlierFolder } from './destination'
 import { getWorklogDevice } from './device'
@@ -35,9 +36,11 @@ type WorklogTool = WorklogHookInput['tool']
 export interface WorklogHookOutcome {
   event: 'SessionStart' | 'UserPromptSubmit' | 'Stop'
   sessionId: string
+  turnId?: string
   /** Unknown for a session start. */
   tool?: WorklogTool
   decision: DestinationDecision
+  pdfSuggestions?: PdfSuggestion[]
 }
 
 const TOOLS = ['claude_code', 'codex'] as const
@@ -192,7 +195,7 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
     const config = readSmallJsonFile(userConfigPath(configDir))
     const excluded = excludedVariables.some(name => process.env[name] !== undefined)
     const sources = config.status === 'ok' && isPlainObject(config.value) ? config.value.hookSource : undefined
-    if (excluded || !isPlainObject(sources) || typeof sources.claude_code !== 'string') {
+    if (excluded || !isPlainObject(sources)) {
       // Not recorded. Another source than this one is different: its hook records the same event.
       if (isPlainObject(input) && isWorklogSessionId(input.session_id)) forgetArtifactState(configDir, input.session_id)
     }
@@ -204,7 +207,9 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
       return await sessionStartOutcome(configDir, tools, input)
     }
     const hook = parseWorklogHookInput(input)
-    if (!hook || sources[hook.tool] !== source) return undefined
+    if (!hook) return undefined
+    if (typeof sources[hook.tool] !== 'string') forgetArtifactState(configDir, hook.sessionId)
+    if (sources[hook.tool] !== source) return undefined
     undecided = hook
 
     const useArtifacts = artifactsEnabled(config.value)
@@ -221,7 +226,8 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
     })
     undecided = undefined
     const outcome: WorklogHookOutcome = {
-      event: hook.kind === 'prompt' ? 'UserPromptSubmit' : 'Stop', tool: hook.tool, sessionId: hook.sessionId, decision: target,
+      event: hook.kind === 'prompt' ? 'UserPromptSubmit' : 'Stop', tool: hook.tool,
+      sessionId: hook.sessionId, turnId: hook.turnId, decision: target,
     }
     if (target.status === 'skipped') {
       await withoutFailing(configDir, () => forgetArtifactState(configDir, hook.sessionId))
@@ -290,6 +296,13 @@ export async function runWorklogHook(source: string, input: unknown, configDir =
       artifacts?.commit()
       if (gitLinks) addSkippedGitLinks(configDir, gitLinks)
     })
+    if (useArtifacts && hook.tool === 'codex' && target.status === 'resolved' && target.destination.subjectProjectCode) {
+      const destination = target.destination
+      await withoutFailing(configDir, async () => {
+        if (!hasTranscriptEvidenceGap(hook.tool, hook.sessionId, configDir))
+          outcome.pdfSuggestions = await collectCodexPdfs(configDir, hook, destination, eventId, event.text, wallTime)
+      })
+    }
     return outcome
   } catch {
     try {

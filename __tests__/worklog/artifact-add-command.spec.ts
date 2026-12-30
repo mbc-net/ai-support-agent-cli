@@ -1,9 +1,15 @@
+import { execFileSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 
-import { runWorklogArtifactAdd, runWorklogArtifactStatus } from '../../src/worklog/artifact-add-command'
+import { runWorklogArtifactAttach, runWorklogArtifactAdd, runWorklogArtifactStatus } from '../../src/worklog/artifact-add-command'
+import { initI18n } from '../../src/i18n'
+import { runWorklogHook } from '../../src/worklog/hook-command'
+import { worklogHookNotice } from '../../src/worklog/hook-notice'
+import { saveWorklogLink } from '../../src/worklog/conversation-link'
 import * as account from '../../src/worklog/account'
+import * as git from '../../src/worklog/git-repository'
 import * as credentials from '../../src/worklog/credentials'
 import { setSessionTarget } from '../../src/worklog/session-targets'
 import { recordTranscriptEvent } from '../../src/worklog/transcript-evidence'
@@ -51,6 +57,176 @@ describe('worklog artifact add', () => {
   afterEach(() => {
     jest.restoreAllMocks()
     fs.rmSync(cwd, { recursive: true, force: true })
+  })
+
+  describe('Codex PDF suggestions', () => {
+    beforeAll(() => initI18n('ja'))
+    afterAll(() => initI18n('en'))
+    const sessionId = '11111111-2222-4333-8444-555555555555'
+    const pdf = Buffer.from('%PDF-1.7\nexample')
+    const filename = 'omotenashi-gift_WebARENA_20261230.pdf'
+    const confirm = jest.fn()
+    const attach = (id: string) => runWorklogArtifactAttach(id, { configDir, cwd, confirm, out, newId, sleep })
+
+    async function suggest(copy = true, contents = pdf, extra?: (original: string) => string, showLink = true) {
+      cwd = fs.realpathSync(cwd)
+      const home = path.join(cwd, 'home')
+      jest.spyOn(jest.requireActual<typeof os>('node:os'), 'homedir').mockReturnValue(home)
+      const downloads = path.join(home, 'Downloads')
+      fs.mkdirSync(downloads, { recursive: true })
+      writeWorklogJson(userConfigPath(configDir), {
+        version: 1, rules: [], showLink, hookSource: { codex: 'mbc' },
+      })
+      setSessionTarget(sessionId, {
+        visibility: 'internal', subjectTenantCode: '00000011', subjectProjectCode: 'OMOTENASHI_GIFT',
+      }, { configDir })
+      saveWorklogLink(configDir, { webUrl: 'https://app.example.test', operatorTenantCode: 'operator' })
+      const hook = { session_id: sessionId, turn_id: 'turn-1', cwd }
+      await runWorklogHook('mbc', { ...hook, hook_event_name: 'UserPromptSubmit', prompt: 'Create a report' }, configDir)
+      const original = path.join(cwd, filename)
+      fs.writeFileSync(original, pdf)
+      const link = copy ? path.join(downloads, filename) : original
+      if (copy) fs.writeFileSync(link, contents)
+      const additional = extra?.(original) ?? ''
+      const outcome = await runWorklogHook('mbc', {
+        ...hook, hook_event_name: 'Stop', last_assistant_message: `[PDF](${link})${additional}`,
+      }, configDir)
+      const notice = worklogHookNotice(outcome!, configDir)!
+      const id = notice.match(/worklog artifact attach ([a-f0-9-]+)/)?.[1]
+      return { notice, id, original }
+    }
+
+    it('offers the original once and submits it to the exact final event after confirmation', async () => {
+      const { notice, id } = await suggest()
+      expect(notice).toContain(filename)
+      expect(notice).toContain('OMOTENASHI_GIFT')
+      expect(notice).not.toContain(cwd)
+      expect(notice.match(/worklog artifact attach/g)).toHaveLength(1)
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(preflightMock).not.toHaveBeenCalled()
+      // The sync may have removed the local spool before the user runs the command.
+      const events = fs.readdirSync(spoolIncomingDir(configDir)).map(name => {
+        const file = path.join(spoolIncomingDir(configDir), name)
+        const event = JSON.parse(fs.readFileSync(file, 'utf8'))
+        fs.unlinkSync(file)
+        return event
+      })
+      confirm.mockResolvedValueOnce(true)
+      fetchMock.mockResolvedValueOnce(Response.json({ versionId }, { status: 202 }))
+      await attach(id!)
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining('unchecked PDF'))
+      const [ , request] = fetchMock.mock.calls[0]
+      const headers = new Headers(request.headers)
+      const meta = JSON.parse(Buffer.from(headers.get('x-work-log-artifact-meta')!, 'base64url').toString())
+      expect(meta).toMatchObject({ name: filename, eventId: events.find(event => event.kind === 'final').eventId, unchecked: true })
+      expect(headers.get('x-work-log-subject-project-code')).toBe('OMOTENASHI_GIFT')
+      expect(request.body).toEqual(pdf)
+    })
+
+    it('does not offer a different file with the same name', async () => {
+      expect((await suggest(true, Buffer.from('%PDF-1.7\nother'))).id).toBeUndefined()
+    })
+
+    it('deduplicates links, offers distinct PDFs, and ignores old and external files', async () => {
+      const { notice } = await suggest(true, pdf, original => {
+        fs.writeFileSync(path.join(cwd, 'second.pdf'), pdf)
+        fs.writeFileSync(path.join(cwd, 'old.pdf'), pdf)
+        fs.utimesSync(path.join(cwd, 'old.pdf'), 1, 1)
+        return ` [same](${original}) [old](old.pdf) [other](second.pdf) [external](https://example.com/a.pdf)`
+      })
+      expect(notice.match(/worklog artifact attach/g)).toHaveLength(2)
+      expect(notice).toContain('second.pdf')
+      expect(notice).not.toContain('old.pdf')
+      expect(notice).not.toContain('example.com/a.pdf')
+    })
+
+    it('recognizes balanced parentheses and encoded local filenames without following escaped paths', async () => {
+      const { notice } = await suggest(false, pdf, () => {
+        fs.writeFileSync(path.join(cwd, 'report(1).pdf'), pdf)
+        fs.writeFileSync(path.join(cwd, 'report (final).pdf'), pdf)
+        return ' [one](report(1).pdf) [two](report%20%28final%29.pdf) [bad](%2e%2e%2fother.pdf)'
+      })
+      expect(notice.match(/worklog artifact attach/g)).toHaveLength(3)
+    })
+
+    it('supports link titles and literal percent signs in local filenames', async () => {
+      const { notice } = await suggest(false, pdf, () => {
+        fs.writeFileSync(path.join(cwd, '100%.pdf'), pdf)
+        fs.writeFileSync(path.join(cwd, 'titled.pdf'), pdf)
+        return ' [ratio](100%.pdf) [report](titled.pdf "title")'
+      })
+      expect(notice.match(/worklog artifact attach/g)).toHaveLength(3)
+    })
+
+    it('finds a PDF at the end of a long answer while keeping the spool within its size limit', async () => {
+      const { notice } = await suggest(false, pdf, () => {
+        fs.writeFileSync(path.join(cwd, 'last.pdf'), pdf)
+        return '\n' + 'あ'.repeat(12000) + '\n[PDF](last.pdf)'
+      })
+      expect(notice).toContain('last.pdf')
+      const events = fs.readdirSync(spoolIncomingDir(configDir)).map(name =>
+        JSON.parse(fs.readFileSync(path.join(spoolIncomingDir(configDir), name), 'utf8')))
+      const reply = events.find(event => event.kind === 'final')
+      expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(32 * 1024)
+      expect(reply.text).not.toContain('last.pdf')
+    })
+
+    it('does not inspect Git through a symlink leading outside the workspace', async () => {
+      const runGit = jest.spyOn(git, 'runGit')
+      const external = fs.mkdtempSync(path.join(path.dirname(cwd), 'external-repo-'))
+      const { notice } = await suggest(false, pdf, () => {
+        fs.mkdirSync(path.join(external, '.git'))
+        fs.writeFileSync(path.join(external, 'other.pdf'), pdf)
+        fs.symlinkSync(external, path.join(cwd, 'reports'))
+        return ' [external](reports/other.pdf)'
+      }).finally(() => fs.rmSync(external, { recursive: true, force: true }))
+      expect(notice).not.toContain('other.pdf')
+      expect(runGit.mock.calls.some(([, args]) => args[0] === 'ls-files')).toBe(false)
+    })
+
+    it('rejects an unrelated workspace and a disabled folder', async () => {
+      const { id } = await suggest(false)
+      await expect(runWorklogArtifactAttach(id!, { cwd: path.dirname(cwd), configDir, confirm, out }))
+        .rejects.toThrow(/workspace/)
+      writeWorklogJson(userConfigPath(configDir), { version: 1, rules: [{ match: { path: cwd }, record: false }] })
+      await expect(attach(id!)).rejects.toThrow(/disabled/)
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('shows the candidate independently of the conversation URL setting', async () => {
+      const { notice, id } = await suggest(false, pdf, undefined, false)
+      expect(id).toBeDefined()
+      expect(notice).not.toContain('https://')
+    })
+
+    it('rejects a file added to Git while the confirmation is open', async () => {
+      const { id } = await suggest(false)
+      confirm.mockImplementationOnce(() => {
+        execFileSync('git', ['init', '-q'], { cwd })
+        execFileSync('git', ['add', '--', filename], { cwd })
+        return true
+      })
+      await expect(attach(id!)).rejects.toThrow(/tracked by Git/)
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('rejects changed contents and honors a later session opt-out', async () => {
+      const { id, original } = await suggest(false)
+      fs.writeFileSync(original, '%PDF-1.7\nchanged')
+      await expect(attach(id!)).rejects.toThrow(/changed/)
+      setSessionTarget(sessionId, { record: false }, { configDir })
+      await expect(attach(id!)).rejects.toThrow(/disabled/)
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('keeps a candidate available after an unsynced event and a canceled confirmation', async () => {
+      const { id } = await suggest(false)
+      preflightMock.mockResolvedValueOnce(new Response(null, { status: 404 }))
+      await expect(attach(id!)).rejects.toThrow(/404/)
+      confirm.mockResolvedValueOnce(false)
+      await expect(attach(id!)).rejects.toThrow(/canceled/)
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
   })
 
   it('discovers capability before attempting to transfer a local file', async () => {

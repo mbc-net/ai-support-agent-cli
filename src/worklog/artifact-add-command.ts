@@ -1,24 +1,20 @@
-import { constants, type Stats } from 'node:fs'
-import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 
 import { fetchWorklogIdentity, readWorklogOwner } from './account'
 import { artifactFingerprint, type ArtifactReceipt, withArtifactReceipts } from './artifact-add-receipts'
 import { loadWorklogCredential } from './credentials'
-import { findNoRecordRule, isNoRecord, validateDestinationSpec, validateRuleFile, worklogDestinationHeaders, type WorklogDestination } from './destination-config'
-import { redactLines } from './redaction'
+import { isNoRecord, validateDestinationSpec, worklogDestinationHeaders, type WorklogDestination } from './destination-config'
+import { checkFolderPolicy, prepareContent, readSelectedFile, selection } from './artifact-file'
+import { isUntrackedPdf, readPdfCandidate } from './artifact-pdf'
 import { isValidSessionId, lookupSessionTarget, readSessionTargets } from './session-targets'
 import { worklogApiOrigin } from './sync-command'
 import { retryAfterMs } from './sync-retry'
 import { hasTranscriptEventForSession } from './transcript-evidence'
 import { uuidv7, UUID_V7_PATTERN } from './uuidv7'
-import { endpointPath, isPlainObject, readSmallJsonFile, spoolIncomingDir, spoolPendingDir, spoolRejectedDir, userConfigPath } from './worklog-files'
+import { endpointPath, isPlainObject, readSmallJsonFile, spoolIncomingDir, spoolPendingDir, spoolRejectedDir } from './worklog-files'
 
-const MAX_BYTES = 10 * 1024 * 1024
 const FILE_TYPES = new Set(['md', 'mdx', 'txt', 'csv', 'tsv', 'pdf'])
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const SYSTEM_ROOTS = new Set(['bin', 'dev', 'etc', 'lib', 'lib64', 'proc', 'sbin', 'sys', 'system', 'usr', 'var'])
-const UNSAFE_SEGMENT = /[\p{C}/\\:]|^\.|^(?:node_modules|credentials?|secrets?)(?:[.-]|$)/iu
 const API_PATH = '/api/my/work-logs/artifacts'
 const MAX_REPLAY_AGE = 24 * 60 * 60 * 1000
 const NON_RETRYABLE = new Set([400, 409, 410, 413])
@@ -53,17 +49,6 @@ interface Dependencies {
   sleep?: (milliseconds: number) => Promise<void>
 }
 
-function checkFolderPolicy(configDir: string, directory: string): void {
-  const config = readSmallJsonFile(userConfigPath(configDir))
-  if (config.status === 'missing') return
-  if (config.status !== 'ok') throw new Error('Unable to read the worklog folder rules')
-  const rules = validateRuleFile(config.value, true)
-  if (!rules.ok) throw new Error('Invalid worklog folder rules')
-  const blocked = findNoRecordRule(rules.value.rules, { cwd: directory })
-  if (blocked.status === 'match') throw new Error('The selected folder has worklog recording disabled')
-  if (blocked.status === 'unknown') throw new Error('Unable to verify the worklog folder rules')
-}
-
 function checkSessionPolicy(configDir: string, eventId: string): void {
   const targets = readSessionTargets(configDir)
   if (targets.status === 'missing') return
@@ -95,86 +80,8 @@ async function preflightArtifact(
     redirect: 'error', signal: AbortSignal.timeout(15_000),
   }).catch(() => { throw new Error('Worklog artifact preflight request failed') })
   if (response.status !== 204)
-    throw new Error(`Worklog artifact preflight returned HTTP ${response.status}`)
-}
-
-function safeFileError(): Error {
-  return new Error('Choose a safe regular file in the current workspace (maximum 10 MiB)')
-}
-
-async function selection(cwd: string, file: string): Promise<{ candidate: string; displayPath: string }> {
-  const workspace = await fs.realpath(cwd)
-  const root = path.parse(workspace).root
-  const components = path.relative(root, workspace).split(path.sep)
-  const [top, second] = components.map(component => component.toLowerCase())
-  if (!top || SYSTEM_ROOTS.has(top) || (top === 'private' && second === 'etc') ||
-      components.some(component => component.startsWith('.'))) throw safeFileError()
-  const candidate = path.resolve(cwd, file)
-  const display = path.relative(path.resolve(cwd), candidate)
-  const segments = display.split(path.sep)
-  const segmentsInInput = file.split(path.sep)
-  if (!display || path.isAbsolute(display) ||
-      segmentsInInput.some(segment => segment === '..') ||
-      segments.some(segment => segment.trim() !== segment || UNSAFE_SEGMENT.test(segment))) {
-    throw safeFileError()
-  }
-  const displayPath = segments.join('/')
-  if (displayPath.length > 1024 || segments.at(-1)!.length > 255 ||
-      !segments.every(segment => redactLines([segment])[0] === segment)) throw safeFileError()
-  return { candidate: path.join(workspace, display), displayPath }
-}
-
-function matchesFile(first: Stats, second: Stats): boolean {
-  return second.isFile() && second.nlink === 1 && first.ino === second.ino &&
-    first.dev === second.dev && first.size === second.size &&
-    first.mtimeMs === second.mtimeMs && first.ctimeMs === second.ctimeMs
-}
-
-async function readSelectedFile(candidate: string): Promise<Buffer> {
-  try {
-    if (await fs.realpath(candidate) !== candidate) throw safeFileError()
-    const initial = await fs.lstat(candidate)
-    if (!initial.isFile() || initial.nlink !== 1 || initial.size < 1 || initial.size > MAX_BYTES)
-      throw safeFileError()
-    const file = await fs.open(candidate, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-    try {
-      if (!matchesFile(initial, await file.stat()) || await fs.realpath(candidate) !== candidate)
-        throw safeFileError()
-      const bytes = Buffer.alloc(initial.size + 1)
-      let offset = 0
-      while (offset < bytes.length) {
-        const result = await file.read(bytes, offset, bytes.length - offset, offset)
-        if (result.bytesRead === 0) break
-        offset += result.bytesRead
-      }
-      if (offset !== initial.size || !matchesFile(initial, await file.stat()) ||
-          await fs.realpath(candidate) !== candidate) throw safeFileError()
-      return bytes.subarray(0, offset)
-    } finally {
-      await file.close()
-    }
-  } catch {
-    throw safeFileError()
-  }
-}
-
-function prepareContent(bytes: Buffer, fileType: string): Buffer {
-  if (fileType === 'pdf') {
-    if (!bytes.subarray(0, 5).equals(Buffer.from('%PDF-'))) throw new Error('Invalid PDF header')
-    return bytes
-  }
-  let text: string
-  try {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-  } catch {
-    throw new Error('The selected text artifact must be UTF-8')
-  }
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(text))
-    throw new Error('The selected artifact contains unsupported text controls')
-  const content = Buffer.from(redactLines(text.split(/\r\n|\r|\n/)).join('\n'))
-  if (!content.length || content.length > MAX_BYTES) throw new Error('Invalid redacted artifact size')
-  return content
+    throw new Error(`Worklog artifact preflight returned HTTP ${response.status}` +
+      (response.status === 404 ? '. Check the destination and retry after worklog sync.' : ''))
 }
 
 async function sendArtifact(
@@ -183,11 +90,11 @@ async function sendArtifact(
   headers: Record<string, string>,
   body: Buffer,
   sleep: (milliseconds: number) => Promise<void>,
-  checkPolicy: () => void,
+  checkPolicy: () => Promise<void>,
   onFailure: (status: number | undefined, reason: unknown, retryAt: number | undefined) => void,
 ): Promise<void> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    checkPolicy()
+    await checkPolicy()
     const response = await fetch(url, {
       method: 'POST', headers, body: new Uint8Array(body),
       redirect: 'error', signal: AbortSignal.timeout(30_000),
@@ -268,6 +175,19 @@ export async function runWorklogArtifactStatus(
 }
 
 export async function runWorklogArtifactAdd(options: WorklogArtifactAddOptions, deps: Dependencies): Promise<void> {
+  return submitArtifact(options, deps)
+}
+
+/** Candidate submissions always require the interactive PDF confirmation. */
+export async function runWorklogArtifactAttach(id: string, deps: Dependencies): Promise<void> {
+  const candidate = readPdfCandidate(deps.configDir, id, deps.cwd)
+  const { file, eventId, tenant, project, visibility } = candidate
+  return submitArtifact({ file, eventId, unchecked: true, tenant, project, visibility }, deps, candidate)
+}
+
+async function submitArtifact(
+  options: WorklogArtifactAddOptions, deps: Dependencies, pdf?: ReturnType<typeof readPdfCandidate>,
+): Promise<void> {
   const { configDir, cwd, out, confirm, newId = uuidv7,
     sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)) } = deps
   const destination = parseDestination(options)
@@ -281,15 +201,23 @@ export async function runWorklogArtifactAdd(options: WorklogArtifactAddOptions, 
   if (!FILE_TYPES.has(fileType)) throw new Error('Select Markdown, text, CSV, TSV or PDF')
   if (fileType === 'pdf' && !options.unchecked) throw new Error('PDF requires explicit --unchecked acknowledgment')
   if (fileType !== 'pdf' && options.unchecked) throw new Error('--unchecked applies only to PDF')
-  const checkPolicy = () => {
+  const checkPolicy = async () => {
+    if (pdf && !await isUntrackedPdf(candidate)) throw new Error('The suggested PDF is now tracked by Git')
     checkFolderPolicy(configDir, path.dirname(candidate))
     checkSessionPolicy(configDir, eventId)
+    if (pdf) {
+      const current = readPdfCandidate(configDir, pdf.id, cwd)
+      if (current.eventId !== eventId || current.fingerprint !== pdf.fingerprint)
+        throw new Error('The PDF suggestion is no longer available')
+    }
   }
-  checkPolicy()
+  await checkPolicy()
   const content = prepareContent(await readSelectedFile(candidate), fileType)
+  if (pdf && artifactFingerprint(content) !== pdf.fingerprint)
+    throw new Error('The suggested PDF changed. Review the file and select it again.')
   if (!options.yes && !await confirm(
     `Submit ${displayPath} to ${options.tenant} / ${options.project} [${destination.visibility}] for Web confirmation (${fileType === 'pdf' ? 'unchecked PDF' : 'local redaction applied'})?`,
-  )) throw new Error('Artifact submission canceled; review the destination before using --yes')
+  )) throw new Error('Artifact submission canceled')
 
   const receiptKey = artifactFingerprint(JSON.stringify([
     origin, owner, candidate, eventId, destination,
@@ -349,7 +277,7 @@ export async function runWorklogArtifactAdd(options: WorklogArtifactAddOptions, 
         ...(fileType === 'pdf' ? { unchecked: true } : {}),
       }))
       if (metadata.length > 4 * 1024) throw new Error('Artifact metadata exceeds the allowed size')
-      checkPolicy()
+      await checkPolicy()
       save(receiptKey, receipt)
       await sendArtifact(origin + API_PATH, versionId, {
         authorization: `Bearer ${token}`,
