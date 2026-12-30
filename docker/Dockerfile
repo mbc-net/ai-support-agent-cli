@@ -192,13 +192,25 @@ RUN pip3 install --no-cache-dir --break-system-packages \
 # collection search paths regardless of the runtime user's $HOME — so the
 # collections are found no matter which UID the container ultimately runs as
 # (see docker/entrypoint.sh's dynamic passwd-entry handling for --user).
-RUN ansible-galaxy collection install \
-    'ansible.mysql:>=5.0.0,<6.0.0' \
-    'community.postgresql:>=4.0.0,<5.0.0' \
-    'ansible.posix:>=1.5.0,<2.0.0' \
-    'ansible.windows:3.8.0' \
-    'community.windows:3.3.0' \
-    -p /usr/share/ansible/collections \
+# During a Galaxy outage, install the same supported releases from their
+# upstream commits. All dependencies are listed (community.windows needs ansible.windows).
+RUN if [ "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' https://galaxy.ansible.com/api/)" = 503 ]; then \
+        ansible-galaxy collection install --no-deps \
+            'git+https://github.com/ansible-collections/ansible.mysql.git,86da141ecf82354a36515c82b624c2ab37a691b4' \
+            'git+https://github.com/ansible-collections/community.postgresql.git,3d87f8d53e47352902507db0faa1c18907621443' \
+            'git+https://github.com/ansible-collections/ansible.posix.git,31376a3ee6bda4ff735ce43bf76e808a6593873f' \
+            'git+https://github.com/ansible-collections/ansible.windows.git,ff0ac96011ee196742901f34c0dd134acddbe89a' \
+            'git+https://github.com/ansible-collections/community.windows.git,20464e72482c5d4c75af13a2fd62966339cf5ffc' \
+            -p /usr/share/ansible/collections; \
+    else \
+        ansible-galaxy collection install \
+            'ansible.mysql:>=5.0.0,<6.0.0' \
+            'community.postgresql:>=4.0.0,<5.0.0' \
+            'ansible.posix:>=1.5.0,<2.0.0' \
+            'ansible.windows:3.8.0' \
+            'community.windows:3.3.0' \
+            -p /usr/share/ansible/collections; \
+    fi \
     && chmod -R a+rX /usr/share/ansible/collections
 
 # =============================================================================
