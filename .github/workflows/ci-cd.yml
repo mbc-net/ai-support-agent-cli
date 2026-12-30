@@ -124,7 +124,14 @@ jobs:
       # directly and never runs the database role), but installed here to
       # mirror docker/Dockerfile's runtime environment as closely as possible.
       - name: Install Ansible collections (ansible.mysql, community.postgresql)
-        run: ansible-galaxy collection install ansible.mysql community.postgresql
+        run: |
+          if [ "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' https://galaxy.ansible.com/api/)" = 503 ]; then
+            ansible-galaxy collection install --no-deps \
+              'git+https://github.com/ansible-collections/ansible.mysql.git,86da141ecf82354a36515c82b624c2ab37a691b4' \
+              'git+https://github.com/ansible-collections/community.postgresql.git,3d87f8d53e47352902507db0faa1c18907621443'
+          else
+            ansible-galaxy collection install ansible.mysql community.postgresql
+          fi
 
       # Regression test for the json stdout callback's no_log censorship —
       # see ansible/callback_plugins/tests/test_json_callback.py's module

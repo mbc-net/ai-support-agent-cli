@@ -19,7 +19,7 @@ const ROOT = path.join(__dirname, '..', '..')
 
 function dockerfileCollections(): Record<string, string> {
   const dockerfile = readFileSync(path.join(ROOT, 'docker', 'Dockerfile'), 'utf8')
-  const match = dockerfile.match(/RUN ansible-galaxy collection install \\\n([\s\S]*?)\n\s+-p \/usr\/share\/ansible\/collections/)
+  const match = dockerfile.match(/ansible-galaxy collection install \\\n([\s\S]*?)\n\s+-p \/usr\/share\/ansible\/collections/)
   if (!match) throw new Error('ansible-galaxy collection install layer not found in docker/Dockerfile')
   const result: Record<string, string> = {}
   for (const spec of match[1].matchAll(/'([a-z0-9_]+\.[a-z0-9_]+):([^']+)'/g)) {
@@ -40,6 +40,26 @@ describe('Ansible collection pins', () => {
     const docker = dockerfileCollections()
     expect(Object.keys(docker).length).toBeGreaterThanOrEqual(5)
     expect(docker).toEqual(requirementsCollections())
+  })
+
+  it('uses the same pinned official Git sources in CI and the image when Galaxy is unavailable', () => {
+    const docker = readFileSync(path.join(ROOT, 'docker', 'Dockerfile'), 'utf8')
+    const workflow = readFileSync(path.join(ROOT, '.github', 'workflows', 'ci-cd.yml'), 'utf8')
+    const sources = (text: string) => Object.fromEntries(
+      Array.from(text.matchAll(/git\+https:\/\/github\.com\/ansible-collections\/([\w.]+)\.git,([0-9a-f]{40})/g),
+        ([, name, revision]) => [name, revision]),
+    )
+    const image = sources(docker)
+    expect(Object.keys(image).sort()).toEqual(Object.keys(requirementsCollections()).sort())
+    expect(sources(workflow)).toEqual({
+      'ansible.mysql': image['ansible.mysql'],
+      'community.postgresql': image['community.postgresql'],
+    })
+    for (const text of [docker, workflow]) {
+      expect(text).toContain('https://galaxy.ansible.com/api/')
+      expect(text).toContain('503')
+      expect(text).toContain('ansible-galaxy collection install --no-deps')
+    }
   })
 
   it('pins the Windows collections to exactly the versions in windows-guard.json', () => {
