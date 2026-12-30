@@ -13,7 +13,7 @@ import { countUnrecorded } from '../../src/worklog/unrecorded'
 import { hookErrorsPath, repoConfigPath, sessionsDir, sessionTargetsPath, spoolIncomingDir, userConfigPath, worklogDir, writeWorklogJson } from '../../src/worklog/worklog-files'
 
 const sessionId = '11111111-2222-4333-8444-555555555555'
-const fallback = { visibility: 'internal', subjectTenantCode: 'example', subjectProjectCode: 'EXAMPLE' }
+const fallback = { visibility: 'internal', subjectTenantCode: 'example', subjectProjectCode: 'EXAMPLE' } as const
 const rule = (folder: string, extra: object = { visibility: 'internal', subjectTenantCode: 'customer', subjectProjectCode: 'APP_01' }) =>
   ({ match: { path: folder }, ...extra })
 
@@ -191,6 +191,50 @@ describe('worklog hook notices', () => {
   })
 
   describe('after a reply', () => {
+    it('shows the next Codex turn immediately but suppresses duplicate Stop hooks for that turn', async () => {
+      configure({ showLink: true })
+      enableLink()
+      setSessionTarget(sessionId, fallback, { configDir })
+      await prompt({ turn_id: 'turn-1' })
+      expect(await stop({ turn_id: 'turn-1' })).toContain('AI作業履歴を開く')
+      await prompt({ turn_id: 'turn-2' })
+      fs.writeFileSync(path.join(folder, 'report.pdf'), '%PDF-1.7\n')
+      const reply = { turn_id: 'turn-2', last_assistant_message: '[PDF](report.pdf)' }
+      expect(await stop(reply)).toContain('worklog artifact attach')
+      expect(await stop(reply)).toBeUndefined()
+    })
+
+    it('delivers a PDF command once if a concurrent Stop already displayed the link', () => {
+      configure({ showLink: true })
+      enableLink()
+      const outcome = {
+        event: 'Stop', tool: 'codex', sessionId, turnId: 'turn-1',
+        decision: { status: 'resolved', source: 'session', destination: fallback },
+      } as const
+      expect(worklogHookNotice(outcome, configDir)).toContain('AI作業履歴を開く')
+      const withPdf = { ...outcome, pdfSuggestions: [{ file: 'report.pdf', id: sessionId }] }
+      const message = worklogHookNotice(withPdf, configDir)
+      expect(message).toContain('worklog artifact attach')
+      expect(message).not.toContain('AI作業履歴を開く')
+      expect(worklogHookNotice(withPdf, configDir)).toBeUndefined()
+    })
+
+    it('keeps all PDF commands within the plugin output limit for long names', () => {
+      configure({ showLink: true })
+      enableLink()
+      const message = worklogHookNotice({
+        event: 'Stop', tool: 'codex', sessionId,
+        decision: { status: 'resolved', source: 'session', destination: {
+          visibility: 'internal', subjectTenantCode: 'a'.repeat(64), subjectProjectCode: 'b'.repeat(128),
+        } },
+        pdfSuggestions: [1, 2, 3].map(index => ({
+          file: `reports/${'報'.repeat(200)}${index}.pdf`, id: `11111111-2222-4333-8444-55555555555${index}`,
+        })),
+      }, configDir)
+      expect(message?.match(/worklog artifact attach/g)).toHaveLength(3)
+      expect(Buffer.byteLength(JSON.stringify({ systemMessage: message }) + '\n')).toBeLessThanOrEqual(2048)
+    })
+
     it('shows the link of the conversation', async () => {
       configure({ showLink: true, rules: [rule(folder)] })
       enableLink()

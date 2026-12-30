@@ -103,7 +103,7 @@ export interface CollectedArtifactLinks {
   release(): void
 }
 
-function stateDirectory(configDir: string): string {
+export function stateDirectory(configDir: string): string {
   return path.join(worklogDir(configDir), 'artifacts', 'state')
 }
 
@@ -207,6 +207,16 @@ function lockState(file: string): (() => void) | undefined {
 /** Forget the position, so that nothing up to the next prompt is read. */
 export function forgetArtifactState(configDir: string, sessionId: string): void {
   fs.rmSync(statePath(configDir, sessionId), { force: true })
+  const directory = stateDirectory(configDir)
+  fs.rmSync(path.join(directory, `codex-${sessionId}.json`), { force: true })
+  if (!fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return
+  for (const name of fs.readdirSync(directory)) {
+    if (!name.startsWith('pdf-')) continue
+    const file = path.join(directory, name)
+    const result = readSmallJsonFile(file)
+    if (result.status === 'ok' && isPlainObject(result.value) && result.value.sessionId === sessionId)
+      fs.rmSync(file, { force: true })
+  }
 }
 
 /** Forget everything when recording is turned off. */
@@ -220,7 +230,8 @@ export function pruneArtifactState(configDir: string, now: number): void {
   for (const name of fs.readdirSync(directory)) {
     const file = path.join(directory, name)
     const stat = fs.lstatSync(file, { throwIfNoEntry: false })
-    if (stat?.isFile() && stat.mtimeMs < now - RETENTION_MS) fs.rmSync(file, { force: true })
+    const retention = name.startsWith('pdf-') ? 7 * 24 * 60 * 60_000 : RETENTION_MS
+    if (stat?.isFile() && stat.mtimeMs < now - retention) fs.rmSync(file, { force: true })
   }
 }
 

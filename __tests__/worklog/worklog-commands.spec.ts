@@ -35,6 +35,13 @@ describe('worklog commands', () => {
     }, expect.objectContaining({ cwd: process.cwd() }))
   })
 
+  it('requires interactive confirmation for a suggested artifact', async () => {
+    const attach = jest.spyOn(artifact, 'runWorklogArtifactAttach').mockResolvedValue()
+    await run(['artifact', 'attach', 'candidate-id'])
+    expect(attach).toHaveBeenCalledWith('candidate-id', expect.objectContaining({ cwd: process.cwd() }))
+    expect(await attach.mock.calls[0][1].confirm('submit?')).toBe(false)
+  })
+
   it('routes a version and exact destination to artifact status', async () => {
     const status = jest.spyOn(artifact, 'runWorklogArtifactStatus').mockResolvedValue()
     await run(['artifact', 'status', '--version-id', 'version-a', '--tenant', 'tenant-a',

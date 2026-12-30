@@ -3,10 +3,11 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 
 import { t } from '../i18n'
+import { artifactsEnabled } from './artifact-transcript'
 import { buildConversationUrl, readWorklogLink } from './conversation-link'
 import type { DestinationDecision, PendingReason } from './destination'
 import type { WorklogHookOutcome } from './hook-command'
-import { ensureWorklogDir, isPlainObject, readSmallJsonFile, sessionsDir, userConfigPath, WORKLOG_FILE_MODE } from './worklog-files'
+import { ensureWorklogDir, isPlainObject, readSmallFile, readSmallJsonFile, sessionsDir, userConfigPath, WORKLOG_FILE_MODE } from './worklog-files'
 
 /** Hooks of the same event run in parallel; a real second event of a session comes later than this. */
 const DUPLICATE_WINDOW_MS = 5000
@@ -17,11 +18,10 @@ const DUPLICATE_WINDOW_MS = 5000
  * decides on its own and never connects to the network.
  */
 export function worklogHookNotice(outcome: WorklogHookOutcome, configDir: string): string | undefined {
-  const message = outcome.event === 'SessionStart' ? startMessage(outcome)
-    : outcome.event === 'Stop' ? stopMessage(outcome, configDir) : undefined
-  if (message === undefined) return undefined
   try {
-    return claimNotice(configDir, outcome) ? message : undefined
+    if (outcome.event === 'SessionStart') return claimNotice(configDir, outcome) ? startMessage(outcome) : undefined
+    if (outcome.event === 'Stop') return stopMessage(outcome, configDir)
+    return undefined
   } catch {
     return undefined
   }
@@ -47,14 +47,34 @@ function startMessage({ decision, sessionId }: WorklogHookOutcome): string {
     : t('worklog.notice.recorded', { destination })
 }
 
-function stopMessage({ decision, sessionId, tool }: WorklogHookOutcome, configDir: string): string | undefined {
+function stopMessage(outcome: WorklogHookOutcome, configDir: string): string | undefined {
+  const { decision, sessionId, tool, pdfSuggestions } = outcome
   if (decision.status === 'skipped' || tool === undefined) return undefined
   const config = readSmallJsonFile(userConfigPath(configDir))
-  if (config.status !== 'ok' || !isPlainObject(config.value) || config.value.showLink !== true) return undefined
-  const link = readWorklogLink(configDir)
-  if (!link) return undefined
-  if (decision.status === 'pending') return pendingMessage(decision, sessionId)
-  return t('worklog.notice.link', { url: buildConversationUrl(link, tool, sessionId, decision.destination) })
+  if (config.status !== 'ok' || !isPlainObject(config.value)) return undefined
+  const link = config.value.showLink === true ? readWorklogLink(configDir) : undefined
+  const showLink = link && claimNotice(configDir, outcome)
+  if (decision.status === 'pending') return showLink ? pendingMessage(decision, sessionId) : undefined
+  const messages: string[] = []
+  const { subjectTenantCode, subjectProjectCode, visibility } = decision.destination
+  // A parallel Stop may have displayed the link before PDF discovery finished.
+  if (artifactsEnabled(config.value) && pdfSuggestions?.length && claimNotice(configDir, outcome, 'pdf')) {
+    const destination = `${subjectTenantCode} / ${subjectProjectCode} (${visibility})`
+    messages.push(t('worklog.notice.pdf', { destination }))
+    for (const { id, file } of pdfSuggestions) {
+      const label = path.posix.basename(file).replace(/[^\p{L}\p{N}. _-]/gu, '�')
+      const name = [...label].length > 60 ? `…${[...label].slice(-59).join('')}` : label
+      messages.push(`${name}  \`ai-support-agent worklog artifact attach ${id}\``)
+    }
+  }
+  if (link && showLink) {
+    const url = buildConversationUrl(link, tool, sessionId, decision.destination)
+    const message = t('worklog.notice.link', { url })
+    // The plugin discards the whole JSON line if it exceeds 2 KiB.
+    const combined = [message, ...messages].join('\n')
+    if (Buffer.byteLength(JSON.stringify({ systemMessage: combined }) + '\n') <= 2048) return combined
+  }
+  return messages.length ? messages.join('\n') : undefined
 }
 
 function pendingMessage(decision: Extract<DestinationDecision, { status: 'pending' }>, sessionId: string): string {
@@ -76,12 +96,14 @@ function pendingMessage(decision: Extract<DestinationDecision, { status: 'pendin
  * True for one of the hooks that report the same event. A session start does
  * not identify the tool, so two plugins (or both hosts' settings) may report it.
  */
-function claimNotice(configDir: string, { event, sessionId }: WorklogHookOutcome): boolean {
+function claimNotice(
+  configDir: string, { event, sessionId, turnId = '' }: WorklogHookOutcome, kind: string = event,
+): boolean {
   const directory = sessionsDir(configDir)
   ensureWorklogDir(directory)
-  const file = path.join(directory, `${sessionId}.${event}.notice`)
-  if (createClaim(file)) return true
-  if (isRecent(file)) return false
+  const file = path.join(directory, `${sessionId}.${kind}.notice`)
+  if (createClaim(file, turnId)) return true
+  if (isRecent(file, turnId)) return false
   // Only one process can move the old claim away. Check it again: another hook may have just renewed it.
   const old = `${file}.${randomUUID()}`
   try {
@@ -89,14 +111,14 @@ function claimNotice(configDir: string, { event, sessionId }: WorklogHookOutcome
   } catch {
     return false
   }
-  const renewed = isRecent(old)
+  const renewed = isRecent(old, turnId)
   fs.rmSync(old, { force: true })
-  return !renewed && createClaim(file)
+  return !renewed && createClaim(file, turnId)
 }
 
-function createClaim(file: string): boolean {
+function createClaim(file: string, turnId: string): boolean {
   try {
-    fs.writeFileSync(file, '', { flag: 'wx', mode: WORKLOG_FILE_MODE })
+    fs.writeFileSync(file, turnId, { flag: 'wx', mode: WORKLOG_FILE_MODE })
     return true
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
@@ -104,7 +126,10 @@ function createClaim(file: string): boolean {
   }
 }
 
-function isRecent(file: string): boolean {
+function isRecent(file: string, turnId: string): boolean {
   const stat = fs.lstatSync(file, { throwIfNoEntry: false })
-  return stat !== undefined && Math.abs(Date.now() - stat.mtimeMs) < DUPLICATE_WINDOW_MS
+  if (!stat || Math.abs(Date.now() - stat.mtimeMs) >= DUPLICATE_WINDOW_MS) return false
+  // Codex can finish two distinct turns inside the duplicate window. Keep one marker per session.
+  const previous = readSmallFile(file, 256)
+  return previous.status === 'ok' && previous.raw.toString('utf8') === turnId
 }
