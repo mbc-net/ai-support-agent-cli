@@ -275,12 +275,16 @@ export function runWorklogStatus(): void {
   const { counts: transcriptCounts, waits: transcriptWaits } = origin
     ? readTranscriptStatusSnapshot(configDir, origin, projectedNow)
     : { counts: { waiting: 0, ready: 0, failed: 0, expiresBeforeRetry: 0 }, waits: [] }
-  const retryDates = [syncRetryAt, identityRetryAt, ...tenantWaits.map(([, deadline]) => deadline),
-    ...batchWaits.map(wait => wait.retryAt), ...transcriptWaits.map(wait => wait.retryAt)].filter((value): value is number => value !== undefined)
+  // A sync or identity wait stops the whole sync: the next attempt is when the longest one ends,
+  // and no individual wait can be retried before then.
+  const gates = [syncRetryAt, identityRetryAt].filter((value): value is number => value !== undefined)
+  const individualWaits = [...tenantWaits.map(([, deadline]) => deadline),
+    ...batchWaits.map(wait => wait.retryAt), ...transcriptWaits.map(wait => wait.retryAt)]
+  const nextRetry = gates.length ? Math.max(...gates) : individualWaits.length ? Math.min(...individualWaits) : undefined
   const formatTime = (time: number | undefined) => time === undefined ? null : new Date(time).toJSON()
   const incoming = spoolIncomingDir(configDir)
   const incomingEvents = fs.existsSync(incoming) ? fs.readdirSync(incoming).filter(name => WORKLOG_EVENT_FILE.test(name)) : []
-  const { refs: held, historyUnavailable } = readDamagedReceiptStatus(configDir)
+  const { refs: held, historyUnavailable, unavailableReason } = readDamagedReceiptStatus(configDir)
   let heldByDamagedReceipt = 0
   // Nothing new is sent while the archive history cannot be read.
   let pausedByArchiveHistory = 0
@@ -331,6 +335,7 @@ export function runWorklogStatus(): void {
     damagedReceiptRefsInvalid: !historyUnavailable && held === undefined,
     archiveHistoryUnavailable: historyUnavailable,
     pausedByArchiveHistory,
+    ...(unavailableReason ? { archiveHistoryUnavailableReason: unavailableReason } : {}),
     heldForUnverifiedTime,
     damagedReceipts,
     pending: pending + countJsonFiles(spoolPendingDir(configDir)),
@@ -349,7 +354,7 @@ export function runWorklogStatus(): void {
     rejected: countJsonFiles(spoolRejectedDir(configDir)),
     retentionDrops: readWorklogRetention(configDir),
     transcripts: transcriptCounts,
-    nextRetryAt: formatTime(retryDates.length ? Math.min(...retryDates) : undefined),
+    nextRetryAt: formatTime(nextRetry),
     retryWaits: {
       serverTimeUnverified: origin !== undefined && projectedNow === undefined,
       sync: formatTime(syncRetryAt),

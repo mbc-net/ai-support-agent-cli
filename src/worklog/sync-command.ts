@@ -86,8 +86,8 @@ class InvalidWorklogReceipt extends Error {
 }
 
 class WorklogArchiveHistoryUnavailable extends Error {
-  constructor() {
-    super('Worklog archive history is unavailable; new uploads were paused')
+  constructor(reason: string | undefined) {
+    super(`Worklog archive history is unavailable; new uploads were paused${reason ? ` (${reason})` : ''}`)
   }
 }
 
@@ -345,11 +345,19 @@ function finishEvents(
   }
 }
 
+/** A parked receipt whose events retention already removed is deleted on the next sync without a request. */
+function receiptEventsGone(configDir: string, refs: Array<{ file: string }>): boolean {
+  return refs.every(ref => !fs.lstatSync(path.join(spoolIncomingDir(configDir), ref.file), { throwIfNoEntry: false }))
+}
+
 export function readWorklogReceiptRetryWaits(configDir: string, origin: string, now: number) {
   const waits: Array<{ batchId: string; operation: 'batch' | 'close'; retryAt: number }> = []
-  for (const file of [syncStatePath(configDir), ...deferredSyncReceipts(configDir)]) {
+  const current = syncStatePath(configDir)
+  for (const file of [current, ...deferredSyncReceipts(configDir)]) {
     const result = readSmallJsonFile(file)
     if (result.status !== 'ok' || !isPlainObject(result.value) || result.value.origin !== origin) continue
+    const { refs } = result.value
+    if (file !== current && Array.isArray(refs) && refs.length && refs.every(isRef) && receiptEventsGone(configDir, refs)) continue
     const { batchId, retryServerAt, closeBatchId, closeRetryAt } = result.value
     if (typeof batchId === 'string' && UUID.test(batchId) &&
         typeof retryServerAt === 'number' && Number.isSafeInteger(retryServerAt) && retryServerAt > now) {
@@ -372,9 +380,7 @@ async function acknowledge(configDir: string, apiUrl: string, credential: Worklo
     throw new InvalidWorklogReceipt('Invalid worklog upload receipt')
   }
   if (typeof origin !== 'string') throw new InvalidWorklogReceipt('Invalid worklog upload receipt origin', refs)
-  if (deferred && refs.every(ref => !fs.lstatSync(
-    path.join(spoolIncomingDir(configDir), ref.file), { throwIfNoEntry: false },
-  ))) {
+  if (deferred && receiptEventsGone(configDir, refs)) {
     // The spool has already applied retention. This receipt no longer protects local events.
     fs.unlinkSync(receiptPath)
     return true
@@ -731,10 +737,12 @@ function linuxUptimeMs(): number | undefined {
 async function synchronizeQueue(configDir: string, apiUrl: string, retryFailed: boolean, credential: WorklogCredential, now: () => number): Promise<void> {
   const { token, tokenId, serverTime } = credential
   const cooldowns = tenantCooldowns(configDir, now)
-  const { history, archives, refs: savedRefs, pendingArchive } = damagedReceiptState(configDir)
+  const { history, unavailableReason, archives, refs: savedRefs, pendingArchive } = damagedReceiptState(configDir)
   if (!history) {
     // Record the pause before receipt or transcript processing can fail separately.
-    appendJsonLine(syncErrorsPath(configDir), { timestamp: new Date().toISOString(), error: 'archive_history_unavailable' })
+    appendJsonLine(syncErrorsPath(configDir), {
+      timestamp: new Date().toISOString(), error: 'archive_history_unavailable', reason: unavailableReason,
+    })
   }
   const held = savedRefs ?? new Set<string>()
   // If the hold list was damaged, any existing event might already have been sent.
@@ -788,7 +796,7 @@ async function synchronizeQueue(configDir: string, apiUrl: string, retryFailed: 
     .sort((first, second) => first.modifiedAt - second.modifiedAt)
   if (!(await acknowledgeOrIsolate(syncStatePath(configDir)))) {
     await syncWorklogTranscripts(apiUrl, token, [], configDir, { pollOnly: true, tokenId, now })
-    if (!history) throw new WorklogArchiveHistoryUnavailable()
+    if (!history) throw new WorklogArchiveHistoryUnavailable(unavailableReason)
     return
   }
   // Only a receipt that reaches a network request consumes the deferred poll for this run.
@@ -807,14 +815,18 @@ async function synchronizeQueue(configDir: string, apiUrl: string, retryFailed: 
       if (attempted && fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) fs.utimesSync(file, checkedAt, checkedAt)
     }
   }
-  const denied = history ? await sendQueuedEvents(configDir, apiUrl, credential, deferredRefs, cooldowns) : undefined
+  if (!history) {
+    // Only check uploads already in progress: a new transcript is a new upload.
+    await syncWorklogTranscripts(apiUrl, token, [], configDir, { pollOnly: true, tokenId, now })
+    throw new WorklogArchiveHistoryUnavailable(unavailableReason)
+  }
+  const denied = await sendQueuedEvents(configDir, apiUrl, credential, deferredRefs, cooldowns)
   const candidates = listTranscriptEvidence(configDir, serverTime).map(({ sessionId, transcriptPath, evidence }) => ({
     tool: evidence.tool,
     sessionId,
     prepare: () => prepareWorklogTranscript({ evidence, origin: apiUrl, sessionId, transcriptPath, now: serverTime }),
   }))
   await syncWorklogTranscripts(apiUrl, token, candidates, configDir, { retryFailed, tokenId, now })
-  if (!history) throw new WorklogArchiveHistoryUnavailable()
   if (denied) throw denied
 }
 
