@@ -165,7 +165,8 @@ export function repoConfigPath(repoRoot: string): string {
 
 export type ReadConfigResult =
   | { status: 'missing' }
-  | { status: 'invalid'; error: string }
+  /** `unreadable`: the file could not be opened or read, which says nothing about its contents. */
+  | { status: 'invalid'; error: string; unreadable?: true }
   | { status: 'ok'; raw: Buffer }
 
 /**
@@ -181,7 +182,7 @@ export function readSmallFile(filePath: string, maxBytes: number = MAX_CONFIG_FI
     const code = (error as NodeJS.ErrnoException).code
     if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 'missing' }
     if (code === 'ELOOP') return { status: 'invalid', error: 'symbolic link is not allowed' }
-    return { status: 'invalid', error: `cannot open (${String(code)})` }
+    return { status: 'invalid', error: `cannot open (${String(code)})`, unreadable: true }
   }
   try {
     const stat = fs.fstatSync(fd)
@@ -189,10 +190,10 @@ export function readSmallFile(filePath: string, maxBytes: number = MAX_CONFIG_FI
     if (stat.size > maxBytes) return { status: 'invalid', error: `larger than ${maxBytes} bytes` }
     const buffer = Buffer.alloc(stat.size)
     const read = stat.size === 0 ? 0 : fs.readSync(fd, buffer, 0, stat.size, 0)
-    if (read !== stat.size) return { status: 'invalid', error: 'incomplete read' }
+    if (read !== stat.size) return { status: 'invalid', error: 'incomplete read', unreadable: true }
     return { status: 'ok', raw: buffer }
   } catch (error) {
-    return { status: 'invalid', error: `cannot read (${String((error as NodeJS.ErrnoException).code)})` }
+    return { status: 'invalid', error: `cannot read (${String((error as NodeJS.ErrnoException).code)})`, unreadable: true }
   } finally {
     try { fs.closeSync(fd) } catch { /* Preserve the read result on close failure. */ }
   }
@@ -200,7 +201,7 @@ export function readSmallFile(filePath: string, maxBytes: number = MAX_CONFIG_FI
 
 export type ReadJsonResult =
   | { status: 'missing' }
-  | { status: 'invalid'; error: string }
+  | { status: 'invalid'; error: string; unreadable?: true }
   | { status: 'ok'; raw: Buffer; value: unknown }
 
 export function readSmallJsonFile(filePath: string, maxBytes?: number): ReadJsonResult {
