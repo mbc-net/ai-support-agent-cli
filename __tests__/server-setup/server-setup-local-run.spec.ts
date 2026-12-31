@@ -218,6 +218,32 @@ describe('parseBodyTasks', () => {
   it('throws a clear error on invalid YAML', () => {
     expect(() => parseBodyTasks('- a\n  b: [')).toThrow('not valid YAML')
   })
+
+  it('resolves anchors, aliases and merge keys in the task list', () => {
+    const tasks = parseBodyTasks([
+      '- &base',
+      '  name: "common : Install packages"',
+      '  become: true',
+      '- <<: *base',
+      '  name: "common : Install packages again"',
+    ].join('\n'))
+    expect(tasks).toEqual([
+      { name: 'common : Install packages', become: true },
+      { name: 'common : Install packages again', become: true },
+    ])
+  })
+
+  it('rejects a duplicated mapping key as invalid YAML', () => {
+    expect(() => parseBodyTasks('- name: first\n  name: second')).toThrow(
+      /not valid YAML: duplicated mapping key/,
+    )
+  })
+
+  it('rejects JavaScript-specific tags instead of evaluating them', () => {
+    expect(() => parseBodyTasks('- name: !!js/function "function () {}"')).toThrow(
+      /not valid YAML: unknown tag/,
+    )
+  })
 })
 
 describe('parseExtraVars', () => {
