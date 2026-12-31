@@ -49,37 +49,39 @@ interface ArchiveHistory {
   legacyFiles: string[]
 }
 
-function readArchiveHistory(configDir: string): ArchiveHistory | undefined {
+type ArchiveHistoryRead = { history: ArchiveHistory } | { unavailable: string }
+
+function readArchiveHistory(configDir: string): ArchiveHistoryRead {
   const directory = archiveHistoryDir(configDir)
   const history: ArchiveHistory = { names: new Set(), bucketed: new Set(), buckets: new Map(), legacyFiles: [] }
   try {
     const stat = fs.lstatSync(directory, { throwIfNoEntry: false })
-    if (!stat) return history
-    if (!stat.isDirectory()) return undefined
+    if (!stat) return { history }
+    if (!stat.isDirectory()) return { unavailable: 'archive-history is not a directory' }
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       const bucket = /^bucket-([a-f0-9]{2})\.json$/.exec(entry.name)?.[1]
       if (!bucket && !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue
       const filename = path.join(directory, entry.name)
       const result = readSmallJsonFile(filename, 2 * 1024 * 1024)
       // A damaged or unreadable record is not proof that its archives are absent.
-      if (result.status !== 'ok') return undefined
+      if (result.status !== 'ok') return { unavailable: `archive-history/${entry.name}: ${result.status === 'missing' ? 'missing' : result.error}` }
       const value = result.value
       const names = bucket && isPlainObject(value) ? value.archives : value
-      if (!Array.isArray(names) || !names.every(isDamagedArchiveName)) return undefined
+      if (!Array.isArray(names) || !names.every(isDamagedArchiveName)) return { unavailable: `archive-history/${entry.name}: invalid archive list` }
       const digest = damagedArchiveDigest(names)
       if (bucket) {
-        if (!isPlainObject(value) || value.digest !== digest) return undefined
+        if (!isPlainObject(value) || value.digest !== digest) return { unavailable: `archive-history/${entry.name}: digest mismatch` }
         history.buckets.set(bucket, new Set(names))
         for (const name of names) history.bucketed.add(name)
       } else {
-        if (entry.name !== digest + '.json') return undefined
+        if (entry.name !== digest + '.json') return { unavailable: `archive-history/${entry.name}: digest mismatch` }
         history.legacyFiles.push(filename)
       }
       for (const name of names) history.names.add(name)
     }
-    return history
-  } catch {
-    return undefined
+    return { history }
+  } catch (error) {
+    return { unavailable: `archive-history cannot be read (${String((error as NodeJS.ErrnoException).code)})` }
   }
 }
 
@@ -116,29 +118,37 @@ export function countDamagedWorklogReceipts(configDir: string): number {
   return damagedWorklogEntries(configDir).filter(entry => entry.isFile() && /^[a-f0-9-]{36}\.damaged$/.test(entry.name)).length
 }
 
+const SHA256 = /^[a-f0-9]{64}$/
+
 function readDamagedReceiptIndex(configDir: string, archives: string[]): {
-  refs?: Set<string>; historyIncomplete?: boolean; pendingArchive?: string
+  refs?: Set<string>; unavailable?: string; pendingArchive?: string
 } {
   const result = readSmallJsonFile(damagedRefsPath(configDir), MAX_DAMAGED_REFS_BYTES)
   if (result.status === 'missing') return { refs: archives.length ? undefined : new Set() }
-  if (result.status !== 'ok') return {}
+  // A failed read says nothing about the contents: keep the index and pause instead of rebuilding it.
+  if (result.status !== 'ok') return result.unreadable ? { unavailable: `damaged-event-refs.json: ${result.error}` } : {}
   const value = result.value
   let pendingArchive: string | undefined
   if (isPlainObject(value)) {
-    if (typeof value.archiveDigest === 'string') {
+    if (typeof value.archiveDigest === 'string' && SHA256.test(value.archiveDigest)) {
       pendingArchive = isDamagedArchiveName(value.pendingArchive) ? value.pendingArchive : undefined
       if (value.archiveDigest !== damagedArchiveDigest(archives)) {
         // Only a recorded, interrupted append may change a fingerprint without
         // proving that part of the history is missing.
         if (!pendingArchive || value.archiveDigest !== damagedArchiveDigest(archives.filter(name => name !== pendingArchive))) {
-          return { historyIncomplete: true }
+          return { unavailable: 'damaged-event-refs.json does not match the archive history' }
         }
       }
+    } else if (value.archiveDigest !== undefined) {
+      // A malformed fingerprint is a damaged index, not evidence of missing history.
+      return {}
     } else {
       if (!Array.isArray(value.archives) || !value.archives.every(isDamagedArchiveName)) return {}
       const savedArchives = new Set(value.archives)
       const observed = new Set(archives)
-      if ([...savedArchives].some(archive => !observed.has(archive))) return { historyIncomplete: true }
+      if ([...savedArchives].some(archive => !observed.has(archive))) {
+        return { unavailable: 'damaged-event-refs.json names archives that are missing' }
+      }
       if (savedArchives.size !== observed.size) return {}
     }
   }
@@ -149,16 +159,25 @@ function readDamagedReceiptIndex(configDir: string, archives: string[]): {
   return { refs: new Set(refs), pendingArchive }
 }
 
-export function damagedReceiptState(configDir: string) {
-  const history = readArchiveHistory(configDir)
-  const archives = history ? damagedReceiptArchives(configDir) : []
-  const index = history ? readDamagedReceiptIndex(configDir, [...new Set([...history.names, ...archives])]) : {}
-  return { history: index.historyIncomplete ? undefined : history, archives, refs: index.refs, pendingArchive: index.pendingArchive }
+/**
+ * The hold list and the archive history together. `history` is undefined when they cannot be trusted:
+ * new uploads must then pause, and `unavailableReason` says why.
+ */
+export function damagedReceiptState(configDir: string): {
+  history?: ArchiveHistory; unavailableReason?: string; archives: string[]; refs?: Set<string>; pendingArchive?: string
+} {
+  const read = readArchiveHistory(configDir)
+  if ('unavailable' in read) return { unavailableReason: read.unavailable, archives: [] }
+  const { history } = read
+  const archives = damagedReceiptArchives(configDir)
+  const index = readDamagedReceiptIndex(configDir, [...new Set([...history.names, ...archives])])
+  if (index.unavailable) return { unavailableReason: index.unavailable, archives }
+  return { history, archives, refs: index.refs, pendingArchive: index.pendingArchive }
 }
 
 export function readDamagedReceiptStatus(configDir: string) {
-  const { history, refs } = damagedReceiptState(configDir)
-  return { historyUnavailable: !history, refs }
+  const { history, refs, unavailableReason } = damagedReceiptState(configDir)
+  return { historyUnavailable: !history, unavailableReason, refs }
 }
 
 /** Event files that a damaged receipt may refer to. Undefined when that cannot be told, including when the archive history is unavailable. */
