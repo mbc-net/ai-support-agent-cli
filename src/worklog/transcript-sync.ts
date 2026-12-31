@@ -189,6 +189,62 @@ async function transition(
   }
 }
 
+function onServerClock(state: TranscriptState, now: number): TranscriptState {
+  if (state.clock === 'server') return state
+  // Preserve the elapsed age and remaining wait when moving legacy timestamps to server time.
+  const wallTime = Math.max(Date.now(), state.startedAt, state.lastStartedAt)
+  const translate = (timestamp: number) => Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, now + (timestamp - wallTime)))
+  return {
+    ...state, clock: 'server',
+    startedAt: translate(state.startedAt),
+    lastStartedAt: translate(state.lastStartedAt),
+    retryAt: state.retryAt === 0 ? 0 : translate(state.retryAt),
+  }
+}
+
+function transcriptStateFiles(dir: string): string[] {
+  try {
+    return fs.readdirSync(dir).filter(name => /^[a-f0-9]{64}\.json$/.test(name))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
+  }
+}
+
+export function readTranscriptStatusSnapshot(configDir?: string, origin?: string, now?: number) {
+  const waits: Array<{ stage: 'issue' | 'complete' | 'poll'; retryAt: number }> = []
+  const counts = { waiting: 0, failed: 0, ready: 0, expiresBeforeRetry: 0 }
+  if (origin !== undefined && !supportsWorklogTranscriptOrigin(origin)) return { counts, waits }
+  const dir = path.join(worklogDir(configDir), 'transcript-state')
+  for (const name of transcriptStateFiles(dir)) {
+    try {
+      const state = readState(path.join(dir, name))
+      if (!state || (origin !== undefined && state.origin !== origin)) continue
+      if (state.stage === 'failed' || state.stage === 'ready') {
+        counts[state.stage]++
+        continue
+      }
+      if (origin === undefined) {
+        counts.waiting++
+        continue
+      }
+      if (state.destination?.visibility === 'tenant') continue
+      const timing = now === undefined ? state : onServerClock(state, now)
+      if (timing.retryAt - timing.startedAt >= MAX_AGE) {
+        counts.expiresBeforeRetry++
+        continue
+      }
+      counts.waiting++
+      if (now !== undefined && timing.retryAt > now && now - timing.startedAt < MAX_AGE) {
+        waits.push({ stage: state.stage, retryAt: timing.retryAt })
+      }
+    } catch {
+      counts.failed++
+    }
+  }
+  return { counts, waits }
+}
+
 export async function syncWorklogTranscripts(
   apiOrigin: string, token: string, candidates: WorklogTranscriptCandidate[], configDir?: string, options: { retryFailed?: boolean; pollOnly?: boolean; tokenId?: string; now?: () => number } = {},
 ): Promise<void> {
@@ -198,7 +254,7 @@ export async function syncWorklogTranscripts(
   const transport = new WorklogTranscriptTransport(apiOrigin, token, now)
   ensureWorklogDir(dir)
   const byFile = new Map(candidates.map(candidate => [stateName(apiOrigin, candidate), candidate]))
-  const stateFiles = fs.readdirSync(dir).filter(file => /^[a-f0-9]{64}\.json$/.test(file))
+  const stateFiles = transcriptStateFiles(dir)
   for (const name of new Set([...stateFiles, ...byFile.keys()])) {
     const file = path.join(dir, name)
     let state: TranscriptState | undefined
@@ -218,15 +274,7 @@ export async function syncWorklogTranscripts(
     const candidate = byFile.get(name)
     const currentTime = now()
     if (state?.origin === apiOrigin && state.clock !== 'server' && options.now) {
-      // Preserve the elapsed age and remaining wait when moving legacy timestamps to server time.
-      const wallTime = Math.max(Date.now(), state.startedAt, state.lastStartedAt)
-      const translate = (timestamp: number) => Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, currentTime + (timestamp - wallTime)))
-      state = {
-        ...state, clock: 'server',
-        startedAt: translate(state.startedAt),
-        lastStartedAt: translate(state.lastStartedAt),
-        retryAt: state.retryAt === 0 ? 0 : translate(state.retryAt),
-      }
+      state = onServerClock(state, currentTime)
       save(file, state)
     }
     const credentialChanged = state?.error === 'transcript_unauthorized' && options.tokenId !== undefined &&
@@ -257,22 +305,6 @@ export async function syncWorklogTranscripts(
 }
 
 export function readTranscriptSyncStatus(configDir?: string): { waiting: number; failed: number; ready: number } {
-  const dir = path.join(worklogDir(configDir), 'transcript-state')
-  const counts = { waiting: 0, failed: 0, ready: 0 }
-  let files: string[]
-  try {
-    files = fs.readdirSync(dir)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return counts
-    throw error
-  }
-  for (const name of files.filter(file => /^[a-f0-9]{64}\.json$/.test(file))) {
-    try {
-      const state = readState(path.join(dir, name))
-      if (state) counts[state.stage === 'failed' || state.stage === 'ready' ? state.stage : 'waiting']++
-    } catch {
-      counts.failed++
-    }
-  }
-  return counts
+  const { counts } = readTranscriptStatusSnapshot(configDir)
+  return { waiting: counts.waiting, failed: counts.failed, ready: counts.ready }
 }

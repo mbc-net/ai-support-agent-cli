@@ -1,3 +1,4 @@
+import { createHash } from 'crypto'
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
@@ -223,6 +224,26 @@ describe('worklog target --folder and --no-record', () => {
       await run({ session: 's1', record: false, discardUnsent: true })
       expect(names(spoolIncomingDir(dir))).toContain(`${id(1)}.json`)
       expect(names(spoolIncomingDir(dir))).not.toContain(`${id(2)}.json`)
+    })
+
+    it('keeps records held by a hold list that records the archive history', async () => {
+      const emptyHistory = createHash('sha256').update(JSON.stringify([])).digest('hex')
+      writeWorklogJson(path.join(deferredSyncDir(dir), 'damaged-event-refs.json'), { refs: [`${id(1)}.json`], archiveDigest: emptyHistory })
+      expect(await run({ session: 's1', record: false, discardUnsent: true })).toBe(0)
+      expect(names(spoolIncomingDir(dir))).toContain(`${id(1)}.json`)
+      expect(names(spoolIncomingDir(dir))).not.toContain(`${id(2)}.json`)
+    })
+
+    it.each([
+      ['the archive history cannot be read', () => fs.writeFileSync(path.join(deferredSyncDir(dir), 'archive-history'), '')],
+      ['the hold list was written for another archive history', () => writeWorklogJson(
+        path.join(deferredSyncDir(dir), 'damaged-event-refs.json'), { refs: [], archiveDigest: '0'.repeat(64) })],
+    ])('discards nothing when %s', async (_label, damage) => {
+      ensureWorklogDir(deferredSyncDir(dir))
+      damage()
+      expect(await run({ session: 's1', record: false, discardUnsent: true })).toBe(1)
+      expect(lines.join('\n')).toContain('cannot tell which records are being sent because the list of archived damaged receipts')
+      expect(names(spoolIncomingDir(dir))).toHaveLength(5)
     })
 
     it('does not run while a sync holds the queue, but still stops recording', async () => {

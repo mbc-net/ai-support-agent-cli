@@ -71,7 +71,7 @@ describe('worklog-files', () => {
     fs.chmodSync(file, 0o000)
     const expected = process.getuid?.() === 0
       ? { status: 'ok', raw: Buffer.from('{}') }
-      : { status: 'invalid', error: 'cannot open (EACCES)' }
+      : { status: 'invalid', error: 'cannot open (EACCES)', unreadable: true }
     expect(readSmallFile(file)).toEqual(expected)
   })
 
