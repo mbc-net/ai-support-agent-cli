@@ -114,6 +114,10 @@
   "overrides": {
     "@modelcontextprotocol/sdk": {
       "@hono/node-server": "2.1.13"
+    },
+    "glob": "15.0.21",
+    "test-exclude": {
+      "glob": "7.2.3"
     }
   }
 }
